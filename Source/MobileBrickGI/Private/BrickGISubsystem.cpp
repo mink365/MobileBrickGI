@@ -71,6 +71,14 @@ TAutoConsoleVariable<int32> CVarBrickGIHDDAOpt(
 	TEXT("r.BrickGI.HDDAOpt"), 1,
 	TEXT("0=Baseline SIGGRAPH 2024 3D Opacity+FloatDiv HDDA, 1=VoxelRT Integer-Bitmask+256KB 64-bit Leaf VoxelBitMask HDDA."), ECVF_RenderThreadSafe);
 
+TAutoConsoleVariable<int32> CVarBrickGIL1SH(
+	TEXT("r.BrickGI.L1SH"), 1,
+	TEXT("0=Isotropic scalar Screen Probe irradiance, 1=Brixelizer-inspired L1 SH directional Screen Probes (Geomerics non-linear anti-ringing)."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIHalfRes(
+	TEXT("r.BrickGI.HalfRes"), 1,
+	TEXT("0=Full-res Screen Probe Integrate & TemporalDenoise, 1=Half-res (-75% pixels/VRAM) + Full-res 2x2 depth/normal bilateral upsample."), ECVF_RenderThreadSafe);
+
 void UBrickGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);

@@ -141,3 +141,5 @@ extern TAutoConsoleVariable<float> CVarBrickGIVoxelSizeCm;
 extern TAutoConsoleVariable<float> CVarBrickGITemporalAlpha;
 extern TAutoConsoleVariable<int32> CVarBrickGIForceReset;
 extern TAutoConsoleVariable<int32> CVarBrickGIHDDAOpt;
+extern TAutoConsoleVariable<int32> CVarBrickGIL1SH;
+extern TAutoConsoleVariable<int32> CVarBrickGIHalfRes;

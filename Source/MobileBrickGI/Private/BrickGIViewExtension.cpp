@@ -94,14 +94,16 @@ void FBrickGIViewExtension::DumpStatsToLog() const
 	UE_LOG(LogMobileBrickGI, Display, TEXT("  VisFacesEmisAtlas   : %.3f MB (1024x1024 R11G11B10F)"), double(M.VisFacesEmissiveBytes) / (1024.0 * 1024.0));
 	UE_LOG(LogMobileBrickGI, Display, TEXT("VoxelRT Core Net VRAM : %.3f MB (saves %.3f MB vs 28.094 MB baseline when legacy Opacity/BrickBitMask retired)"),
 		M.GetVoxelRTOptCoreMB(), M.GetCore9TexturesMB() - M.GetVoxelRTOptCoreMB());
-	UE_LOG(LogMobileBrickGI, Display, TEXT("Screen Probe History  : %.3f MB (View %dx%d, ProbeGrid %dx%d)"),
-		M.GetScreenProbeMB(), GPUPool.LastViewSize.X, GPUPool.LastViewSize.Y, GPUPool.LastProbeGridSize.X, GPUPool.LastProbeGridSize.Y);
+	UE_LOG(LogMobileBrickGI, Display, TEXT("Screen Probe History  : %.3f MB (View %dx%d, ProbeGrid %dx%d, HalfRes=%d, L1SH=%d)"),
+		M.GetScreenProbeMB(), GPUPool.LastViewSize.X, GPUPool.LastViewSize.Y, GPUPool.LastProbeGridSize.X, GPUPool.LastProbeGridSize.Y,
+		CVarBrickGIHalfRes.GetValueOnAnyThread(), CVarBrickGIL1SH.GetValueOnAnyThread());
 	UE_LOG(LogMobileBrickGI, Display, TEXT("Active Bricks: %d / %d | VisFace Pages: %d / %d | Pending Queue: %d"),
 		ActiveBricks, BrickGIConstants::MaxActiveBricks, AllocPages, BrickGIConstants::MaxVisFacePages, Pending);
-	UE_LOG(LogMobileBrickGI, Display, TEXT("CVars: Enable=%d Radiosity=%d QuarterRate=%d DebugView=%d HDDAOpt=%d VoxelSize=%.1fcm"),
+	UE_LOG(LogMobileBrickGI, Display, TEXT("CVars: Enable=%d Radiosity=%d QuarterRate=%d DebugView=%d HDDAOpt=%d L1SH=%d HalfRes=%d VoxelSize=%.1fcm"),
 		CVarBrickGIEnable.GetValueOnAnyThread(), CVarBrickGIRadiosity.GetValueOnAnyThread(),
 		CVarBrickGIQuarterRate.GetValueOnAnyThread(), CVarBrickGIDebugView.GetValueOnAnyThread(),
-		CVarBrickGIHDDAOpt.GetValueOnAnyThread(), CVarBrickGIVoxelSizeCm.GetValueOnAnyThread());
+		CVarBrickGIHDDAOpt.GetValueOnAnyThread(), CVarBrickGIL1SH.GetValueOnAnyThread(),
+		CVarBrickGIHalfRes.GetValueOnAnyThread(), CVarBrickGIVoxelSizeCm.GetValueOnAnyThread());
 	UE_LOG(LogMobileBrickGI, Display, TEXT("======================================================"));
 }
 
@@ -709,23 +711,34 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 	// ========================================================================
 	RDG_EVENT_SCOPE(GraphBuilder, "BrickGI.FinalGather");
 
+	const bool bUseL1SH = (CVarBrickGIL1SH.GetValueOnRenderThread() != 0);
+	const bool bUseHalfRes = (CVarBrickGIHalfRes.GetValueOnRenderThread() != 0);
+	const uint32 HalfResShift = bUseHalfRes ? 1u : 0u;
+
 	const FIntPoint ViewSize = ViewRect.Size();
+	const FIntPoint GIMapSize = bUseHalfRes
+		? FIntPoint(FMath::DivideAndRoundUp(ViewSize.X, 2), FMath::DivideAndRoundUp(ViewSize.Y, 2))
+		: ViewSize;
 	const FIntPoint ProbeGridSize(
 		FMath::DivideAndRoundUp(ViewSize.X, BrickGIConstants::ScreenProbeTileSize),
 		FMath::DivideAndRoundUp(ViewSize.Y, BrickGIConstants::ScreenProbeTileSize));
 	const FIntPoint MipSize(FMath::Max(1, ProbeGridSize.X >> 1), FMath::Max(1, ProbeGridSize.Y >> 1));
 	const FIntPoint ProbeAtlasSize = ProbeGridSize * BrickGIConstants::ScreenProbeOctDim;
+	const FIntPoint SHExtent = bUseL1SH ? ProbeGridSize : FIntPoint(1, 1);
+	const FIntPoint SHMipExtent = bUseL1SH ? MipSize : FIntPoint(1, 1);
 
 	const ETextureCreateFlags TexFlags = TexCreate_ShaderResource | TexCreate_UAV;
 	const FRDGTextureDesc ProbePosDesc  = FRDGTextureDesc::Create2D(ProbeGridSize, PF_A32B32G32R32F, FClearValueBinding::None, TexFlags);
 	const FRDGTextureDesc ProbeNormDesc = FRDGTextureDesc::Create2D(ProbeGridSize, PF_FloatRGBA,     FClearValueBinding::None, TexFlags);
 	const FRDGTextureDesc ProbeIrrDesc  = FRDGTextureDesc::Create2D(ProbeGridSize, PF_FloatR11G11B10,FClearValueBinding::None, TexFlags);
+	const FRDGTextureDesc ProbeSHDesc   = FRDGTextureDesc::Create2D(SHExtent,      PF_FloatRGBA,     FClearValueBinding::None, TexFlags);
 	const FRDGTextureDesc ProbeRadDesc  = FRDGTextureDesc::Create2D(ProbeAtlasSize,PF_FloatR11G11B10,FClearValueBinding::None, TexFlags);
 	const FRDGTextureDesc MipIrrDesc    = FRDGTextureDesc::Create2D(MipSize,       PF_FloatR11G11B10,FClearValueBinding::None, TexFlags);
 	const FRDGTextureDesc MipPosDesc    = FRDGTextureDesc::Create2D(MipSize,       PF_A32B32G32R32F, FClearValueBinding::None, TexFlags);
 	const FRDGTextureDesc MipNormDesc   = FRDGTextureDesc::Create2D(MipSize,       PF_FloatRGBA,     FClearValueBinding::None, TexFlags);
-	const FRDGTextureDesc IndirectDesc  = FRDGTextureDesc::Create2D(ViewSize,      PF_FloatR11G11B10,FClearValueBinding::None, TexFlags);
-	const FRDGTextureDesc HistoryDesc   = FRDGTextureDesc::Create2D(ViewSize,      PF_FloatRGBA,     FClearValueBinding::None, TexFlags);
+	const FRDGTextureDesc MipSHDesc     = FRDGTextureDesc::Create2D(SHMipExtent,   PF_FloatRGBA,     FClearValueBinding::None, TexFlags);
+	const FRDGTextureDesc IndirectDesc  = FRDGTextureDesc::Create2D(GIMapSize,     PF_FloatR11G11B10,FClearValueBinding::None, TexFlags);
+	const FRDGTextureDesc HistoryDesc   = FRDGTextureDesc::Create2D(GIMapSize,     PF_FloatRGBA,     FClearValueBinding::None, TexFlags);
 
 	FRDGTextureRef ProbeWorldPosDepth      = GraphBuilder.CreateTexture(ProbePosDesc,  TEXT("BrickGI.ProbeWorldPosDepth"));
 	FRDGTextureRef ProbeNormalState        = GraphBuilder.CreateTexture(ProbeNormDesc, TEXT("BrickGI.ProbeNormalState"));
@@ -733,7 +746,21 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 	FRDGTextureRef ProbeIrradianceReproj   = GraphBuilder.CreateTexture(ProbeIrrDesc,  TEXT("BrickGI.ProbeIrradianceReproj"));
 	FRDGTextureRef ProbeIrradiance         = GraphBuilder.CreateTexture(ProbeIrrDesc,  TEXT("BrickGI.ProbeIrradiance"));
 	FRDGTextureRef ProbeIrradianceFiltered = GraphBuilder.CreateTexture(ProbeIrrDesc,  TEXT("BrickGI.ProbeIrradianceFiltered"));
-	FRDGTextureRef ProbeRadianceAtlas      = GraphBuilder.CreateTexture(ProbeRadDesc,  TEXT("BrickGI.ProbeRadianceAtlas"));
+
+	FRDGTextureRef ProbeSHReproj_R   = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHReproj_R"));
+	FRDGTextureRef ProbeSHReproj_G   = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHReproj_G"));
+	FRDGTextureRef ProbeSHReproj_B   = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHReproj_B"));
+	FRDGTextureRef ProbeSH_R         = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSH_R"));
+	FRDGTextureRef ProbeSH_G         = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSH_G"));
+	FRDGTextureRef ProbeSH_B         = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSH_B"));
+	FRDGTextureRef ProbeSHFiltered_R = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHFiltered_R"));
+	FRDGTextureRef ProbeSHFiltered_G = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHFiltered_G"));
+	FRDGTextureRef ProbeSHFiltered_B = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHFiltered_B"));
+	FRDGTextureRef ProbeSHMip_R      = GraphBuilder.CreateTexture(MipSHDesc,   TEXT("BrickGI.ProbeSHMip_R"));
+	FRDGTextureRef ProbeSHMip_G      = GraphBuilder.CreateTexture(MipSHDesc,   TEXT("BrickGI.ProbeSHMip_G"));
+	FRDGTextureRef ProbeSHMip_B      = GraphBuilder.CreateTexture(MipSHDesc,   TEXT("BrickGI.ProbeSHMip_B"));
+
+	FRDGTextureRef ProbeRadianceAtlas = GraphBuilder.CreateTexture(ProbeRadDesc,  TEXT("BrickGI.ProbeRadianceAtlas"));
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(ProbeRadianceAtlas), FLinearColor::Black);
 	FRDGTextureRef ProbeIrradianceMip = GraphBuilder.CreateTexture(MipIrrDesc,    TEXT("BrickGI.ProbeIrradianceMip"));
 	FRDGTextureRef ProbeWorldPosMip   = GraphBuilder.CreateTexture(MipPosDesc,    TEXT("BrickGI.ProbeWorldPosMip"));
@@ -751,15 +778,24 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 
 	const bool bHistoryMatches = ViewHist.bHasValidHistory &&
 		ViewHist.LastViewSize == ViewSize &&
+		ViewHist.LastGIMapSize == GIMapSize &&
 		ViewHist.LastProbeGridSize == ProbeGridSize &&
+		ViewHist.bLastL1SH == bUseL1SH &&
 		ViewHist.PrevProbeWorldPosDepth.IsValid() &&
 		ViewHist.PrevProbeNormalState.IsValid() &&
 		ViewHist.PrevProbeIrradiance.IsValid() &&
+		(!bUseL1SH || (ViewHist.PrevProbeSH_R.IsValid() && ViewHist.PrevProbeSH_G.IsValid() && ViewHist.PrevProbeSH_B.IsValid())) &&
 		ViewHist.PrevIndirectHistory.IsValid();
 
 	FRDGTextureRef PrevProbePos  = bHistoryMatches ? GraphBuilder.RegisterExternalTexture(ViewHist.PrevProbeWorldPosDepth) : GraphBuilder.CreateTexture(ProbePosDesc,  TEXT("BrickGI.DummyPrevPos"));
 	FRDGTextureRef PrevProbeNorm = bHistoryMatches ? GraphBuilder.RegisterExternalTexture(ViewHist.PrevProbeNormalState)   : GraphBuilder.CreateTexture(ProbeNormDesc, TEXT("BrickGI.DummyPrevNorm"));
 	FRDGTextureRef PrevProbeIrr  = bHistoryMatches ? GraphBuilder.RegisterExternalTexture(ViewHist.PrevProbeIrradiance)    : GraphBuilder.CreateTexture(ProbeIrrDesc,  TEXT("BrickGI.DummyPrevIrr"));
+	// L1 SH resources are only bound in L1SH mode; the L1SH=0 shader permutations never reference them,
+	// and binding an SRV without a producer pass trips RDG validation. In L1SH mode without history the
+	// shader still samples these, so cleared dummy textures are bound instead of null.
+	FRDGTextureRef PrevProbeSH_R = !bUseL1SH ? nullptr : (bHistoryMatches ? GraphBuilder.RegisterExternalTexture(ViewHist.PrevProbeSH_R) : GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.DummyPrevSH_R")));
+	FRDGTextureRef PrevProbeSH_G = !bUseL1SH ? nullptr : (bHistoryMatches ? GraphBuilder.RegisterExternalTexture(ViewHist.PrevProbeSH_G) : GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.DummyPrevSH_G")));
+	FRDGTextureRef PrevProbeSH_B = !bUseL1SH ? nullptr : (bHistoryMatches ? GraphBuilder.RegisterExternalTexture(ViewHist.PrevProbeSH_B) : GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.DummyPrevSH_B")));
 	FRDGTextureRef PrevIndirect  = bHistoryMatches ? GraphBuilder.RegisterExternalTexture(ViewHist.PrevIndirectHistory)    : GraphBuilder.CreateTexture(HistoryDesc,   TEXT("BrickGI.DummyPrevIndir"));
 
 	if (!bHistoryMatches)
@@ -767,6 +803,12 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(PrevProbePos),  FLinearColor::Transparent);
 		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(PrevProbeNorm), FLinearColor::Transparent);
 		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(PrevProbeIrr),  FLinearColor::Black);
+		if (bUseL1SH)
+		{
+			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(PrevProbeSH_R), FLinearColor::Transparent);
+			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(PrevProbeSH_G), FLinearColor::Transparent);
+			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(PrevProbeSH_B), FLinearColor::Transparent);
+		}
 		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(PrevIndirect),  FLinearColor::Transparent);
 	}
 
@@ -812,23 +854,34 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->PrevProbeWorldPosDepthTex = PrevProbePos;
 		Params->PrevProbeNormalStateTex = PrevProbeNorm;
 		Params->PrevProbeIrradianceTex = PrevProbeIrr;
+		Params->PrevProbeSH_RTex = PrevProbeSH_R;
+		Params->PrevProbeSH_GTex = PrevProbeSH_G;
+		Params->PrevProbeSH_BTex = PrevProbeSH_B;
 		Params->RWProbeNormalState = GraphBuilder.CreateUAV(ProbeNormalStateReproj);
 		Params->RWProbeIrradiance = GraphBuilder.CreateUAV(ProbeIrradianceReproj);
+		Params->RWProbeSH_R = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSHReproj_R) : nullptr;
+		Params->RWProbeSH_G = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSHReproj_G) : nullptr;
+		Params->RWProbeSH_B = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSHReproj_B) : nullptr;
 		Params->WorldToPrevClip = WorldToPrevClip;
 		Params->ViewRectMinSize = ViewRectMinSize;
 		Params->ProbeGridSize = ProbeGridSize;
-		TShaderMapRef<FReprojectScreenProbesCS> CS(ShaderMap);
+		FReprojectScreenProbesCS::FPermutationDomain Perm;
+		Perm.Set<FReprojectScreenProbesCS::FUseL1SHDim>(bUseL1SH);
+		TShaderMapRef<FReprojectScreenProbesCS> CS(ShaderMap, Perm);
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("ReprojectScreenProbes"), CS, Params,
 			FIntVector(FMath::DivideAndRoundUp(ProbeGridSize.X, 8), FMath::DivideAndRoundUp(ProbeGridSize.Y, 8), 1));
 		ProbeNormalState = ProbeNormalStateReproj;
 	}
 
-	// 3C. Trace Active & Disoccluded Screen Probes via 2-Level 64-bit HDDA (64 stratified R2 rays + Probe Temporal Accum)
+	// 3C. Trace Active & Disoccluded Screen Probes via 5-Level 64-bit HDDA (64 stratified R2 rays + L1 SH / Probe Temporal Accum)
 	{
 		auto* Params = GraphBuilder.AllocParameters<FTraceScreenProbesHDDACS::FParameters>();
 		Params->ProbeWorldPosDepthTex = ProbeWorldPosDepth;
 		Params->ProbeNormalStateTex = ProbeNormalState;
 		Params->ProbeIrradianceReprojTex = ProbeIrradianceReproj;
+		Params->ProbeSHReproj_RTex = bUseL1SH ? ProbeSHReproj_R : nullptr;
+		Params->ProbeSHReproj_GTex = bUseL1SH ? ProbeSHReproj_G : nullptr;
+		Params->ProbeSHReproj_BTex = bUseL1SH ? ProbeSHReproj_B : nullptr;
 		Params->BrickGroupBitMask = BrickGroupBitMask;
 		Params->BrickTexture = BrickTexture;
 		Params->BrickBitMask = BrickBitMask;
@@ -838,6 +891,9 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->BrickVisFacesLighting = VisFacesLighting;
 		Params->RWProbeRadianceAtlas = GraphBuilder.CreateUAV(ProbeRadianceAtlas);
 		Params->RWProbeIrradiance = GraphBuilder.CreateUAV(ProbeIrradiance);
+		Params->RWProbeSH_R = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSH_R) : nullptr;
+		Params->RWProbeSH_G = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSH_G) : nullptr;
+		Params->RWProbeSH_B = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSH_B) : nullptr;
 		Params->ProbeGridSize = ProbeGridSize;
 		Params->WorldOriginCm = Upload->WorldOriginCm;
 		Params->VoxelSizeCm = Upload->VoxelSizeCm;
@@ -847,6 +903,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->DebugViewMode = DebugView;
 		FTraceScreenProbesHDDACS::FPermutationDomain Perm;
 		Perm.Set<FTraceScreenProbesHDDACS::FUseVoxelRTHDDADim>(bUseVoxelRTHDDAFinal);
+		Perm.Set<FTraceScreenProbesHDDACS::FUseL1SHDim>(bUseL1SH);
 		TShaderMapRef<FTraceScreenProbesHDDACS> CS(ShaderMap, Perm);
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("TraceScreenProbesHDDA"), CS, Params,
 			FIntVector(ProbeGridSize.X, ProbeGridSize.Y, 1));
@@ -858,9 +915,17 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->ProbeWorldPosDepthTex = ProbeWorldPosDepth;
 		Params->ProbeNormalStateTex = ProbeNormalState;
 		Params->ProbeIrradianceTex = ProbeIrradiance;
+		Params->ProbeSH_RTex = bUseL1SH ? ProbeSH_R : nullptr;
+		Params->ProbeSH_GTex = bUseL1SH ? ProbeSH_G : nullptr;
+		Params->ProbeSH_BTex = bUseL1SH ? ProbeSH_B : nullptr;
 		Params->RWProbeIrradianceFiltered = GraphBuilder.CreateUAV(ProbeIrradianceFiltered);
+		Params->RWProbeSHFiltered_R = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSHFiltered_R) : nullptr;
+		Params->RWProbeSHFiltered_G = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSHFiltered_G) : nullptr;
+		Params->RWProbeSHFiltered_B = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSHFiltered_B) : nullptr;
 		Params->ProbeGridSize = ProbeGridSize;
-		TShaderMapRef<FFilterScreenProbesCS> CS(ShaderMap);
+		FFilterScreenProbesCS::FPermutationDomain Perm;
+		Perm.Set<FFilterScreenProbesCS::FUseL1SHDim>(bUseL1SH);
+		TShaderMapRef<FFilterScreenProbesCS> CS(ShaderMap, Perm);
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("FilterScreenProbes"), CS, Params,
 			FIntVector(FMath::DivideAndRoundUp(ProbeGridSize.X, 8), FMath::DivideAndRoundUp(ProbeGridSize.Y, 8), 1));
 	}
@@ -871,16 +936,24 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->ProbeWorldPosDepthTex = ProbeWorldPosDepth;
 		Params->ProbeNormalStateTex = ProbeNormalState;
 		Params->ProbeIrradianceTex = ProbeIrradianceFiltered;
+		Params->ProbeSH_RTex = bUseL1SH ? ProbeSHFiltered_R : nullptr;
+		Params->ProbeSH_GTex = bUseL1SH ? ProbeSHFiltered_G : nullptr;
+		Params->ProbeSH_BTex = bUseL1SH ? ProbeSHFiltered_B : nullptr;
 		Params->RWProbeIrradianceMip = GraphBuilder.CreateUAV(ProbeIrradianceMip);
 		Params->RWProbeWorldPosMip = GraphBuilder.CreateUAV(ProbeWorldPosMip);
 		Params->RWProbeNormalMip = GraphBuilder.CreateUAV(ProbeNormalMip);
+		Params->RWProbeSHMip_R = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSHMip_R) : nullptr;
+		Params->RWProbeSHMip_G = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSHMip_G) : nullptr;
+		Params->RWProbeSHMip_B = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSHMip_B) : nullptr;
 		Params->ProbeGridSize = ProbeGridSize;
-		TShaderMapRef<FBuildScreenProbeMipmapCS> CS(ShaderMap);
+		FBuildScreenProbeMipmapCS::FPermutationDomain Perm;
+		Perm.Set<FBuildScreenProbeMipmapCS::FUseL1SHDim>(bUseL1SH);
+		TShaderMapRef<FBuildScreenProbeMipmapCS> CS(ShaderMap, Perm);
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("BuildScreenProbeMipmap"), CS, Params,
 			FIntVector(FMath::DivideAndRoundUp(MipSize.X, 8), FMath::DivideAndRoundUp(MipSize.Y, 8), 1));
 	}
 
-	// 3E. Integrate Screen Probes -> RG11B10F Indirect Diffuse (Bit-shift + 3x3 PLANE_WEIGHTING)
+	// 3E. Integrate Screen Probes -> RG11B10F Indirect Diffuse (Full-Res or Half-Res -75% px + optional L1 SH)
 	{
 		auto* Params = GraphBuilder.AllocParameters<FIntegrateScreenProbesCS::FParameters>();
 		Params->SceneDepthTex = SceneDepthTex;
@@ -891,6 +964,12 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->ProbeIrradianceMipTex = ProbeIrradianceMip;
 		Params->ProbeWorldPosMipTex = ProbeWorldPosMip;
 		Params->ProbeNormalMipTex = ProbeNormalMip;
+		Params->ProbeSH_RTex = bUseL1SH ? ProbeSHFiltered_R : nullptr;
+		Params->ProbeSH_GTex = bUseL1SH ? ProbeSHFiltered_G : nullptr;
+		Params->ProbeSH_BTex = bUseL1SH ? ProbeSHFiltered_B : nullptr;
+		Params->ProbeSHMip_RTex = bUseL1SH ? ProbeSHMip_R : nullptr;
+		Params->ProbeSHMip_GTex = bUseL1SH ? ProbeSHMip_G : nullptr;
+		Params->ProbeSHMip_BTex = bUseL1SH ? ProbeSHMip_B : nullptr;
 		Params->BrickTexture = BrickTexture;
 		Params->BrickMappingAtlas = BrickMappingAtlas;
 		Params->BrickVisFacesLighting = VisFacesLighting;
@@ -900,6 +979,8 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->ViewRectMinSize = ViewRectMinSize;
 		Params->InvDeviceZToWorldZTransform = InvZTransform;
 		Params->ProbeGridSize = ProbeGridSize;
+		Params->GIMapSize = GIMapSize;
+		Params->HalfResShift = HalfResShift;
 		Params->WorldOriginCm = Upload->WorldOriginCm;
 		Params->VoxelSizeCm = Upload->VoxelSizeCm;
 		Params->SkyAmbientColor = SkyCol;
@@ -907,12 +988,14 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->NormalDecodeMode = NormalDecodeMode;
 		Params->DebugViewMode = DebugView;
 		Params->IndirectIntensity = CVarBrickGIIndirectIntensity.GetValueOnRenderThread();
-		TShaderMapRef<FIntegrateScreenProbesCS> CS(ShaderMap);
+		FIntegrateScreenProbesCS::FPermutationDomain Perm;
+		Perm.Set<FIntegrateScreenProbesCS::FUseL1SHDim>(bUseL1SH);
+		TShaderMapRef<FIntegrateScreenProbesCS> CS(ShaderMap, Perm);
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("IntegrateScreenProbes"), CS, Params,
-			FIntVector(FMath::DivideAndRoundUp(ViewSize.X, 8), FMath::DivideAndRoundUp(ViewSize.Y, 8), 1));
+			FIntVector(FMath::DivideAndRoundUp(GIMapSize.X, 8), FMath::DivideAndRoundUp(GIMapSize.Y, 8), 1));
 	}
 
-	// 3F. Temporal Denoise
+	// 3F. Temporal Denoise (Full-Res or Half-Res -75% px/VRAM with exact half-texel alignment)
 	{
 		auto* Params = GraphBuilder.AllocParameters<FTemporalDenoiseCS::FParameters>();
 		Params->SceneDepthTex = SceneDepthTex;
@@ -924,11 +1007,13 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->WorldToPrevClip = WorldToPrevClip;
 		Params->ViewRectMinSize = ViewRectMinSize;
 		Params->InvDeviceZToWorldZTransform = InvZTransform;
+		Params->GIMapSize = GIMapSize;
+		Params->HalfResShift = HalfResShift;
 		Params->DebugViewMode = DebugView;
 		Params->TemporalAlpha = CVarBrickGITemporalAlpha.GetValueOnRenderThread();
 		TShaderMapRef<FTemporalDenoiseCS> CS(ShaderMap);
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("TemporalDenoise"), CS, Params,
-			FIntVector(FMath::DivideAndRoundUp(ViewSize.X, 8), FMath::DivideAndRoundUp(ViewSize.Y, 8), 1));
+			FIntVector(FMath::DivideAndRoundUp(GIMapSize.X, 8), FMath::DivideAndRoundUp(GIMapSize.Y, 8), 1));
 	}
 
 	// 3G. Composite into SceneColorTarget via Pixel Shader (zero UAV requirement on SceneColor!)
@@ -944,17 +1029,29 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		auto* Params = GraphBuilder.AllocParameters<FBrickGICompositePS::FParameters>();
 		Params->SceneColorTex = SceneColorCopy;
 		Params->SceneDepthTex = SceneDepthTex;
+		Params->GBufferATex = SafeGBufferA;
 		Params->GBufferCTex = SafeGBufferC;
 		Params->ProbeRadianceAtlasTex = ProbeRadianceAtlas;
 		Params->PrevIndirectHistoryTex = IndirectHistoryOut;
+		Params->ProbeWorldPosDepthTex = ProbeWorldPosDepth;
+		Params->ProbeSH_RTex = bUseL1SH ? ProbeSHFiltered_R : nullptr;
+		Params->ProbeSH_GTex = bUseL1SH ? ProbeSHFiltered_G : nullptr;
+		Params->ProbeSH_BTex = bUseL1SH ? ProbeSHFiltered_B : nullptr;
+		Params->ClipToWorld = ClipToWorld;
 		Params->ViewRectMinSize = ViewRectMinSize;
+		Params->InvDeviceZToWorldZTransform = InvZTransform;
 		Params->ProbeGridSize = ProbeGridSize;
+		Params->GIMapSize = GIMapSize;
+		Params->NormalDecodeMode = NormalDecodeMode;
 		Params->HasGBufferC = GBufferCTex ? 1u : 0u;
 		Params->DebugViewMode = DebugView;
 		Params->RenderTargets[0] = FRenderTargetBinding(SceneColorTarget, ERenderTargetLoadAction::ELoad);
 
 		TShaderMapRef<FBrickGICompositeVS> VS(ShaderMap);
-		TShaderMapRef<FBrickGICompositePS> PS(ShaderMap);
+		FBrickGICompositePS::FPermutationDomain CompPerm;
+		CompPerm.Set<FBrickGICompositePS::FUseHalfResDim>(bUseHalfRes);
+		CompPerm.Set<FBrickGICompositePS::FUseL1SHDim>(bUseL1SH);
+		TShaderMapRef<FBrickGICompositePS> PS(ShaderMap, CompPerm);
 
 		GraphBuilder.AddPass(
 			RDG_EVENT_NAME("BrickGIComposite"),
@@ -985,17 +1082,30 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 	if (DebugView != 6u)
 	{
 		GraphBuilder.QueueTextureExtraction(ProbeIrradiance, &ViewHist.PrevProbeIrradiance);
+		if (bUseL1SH)
+		{
+			GraphBuilder.QueueTextureExtraction(ProbeSH_R, &ViewHist.PrevProbeSH_R);
+			GraphBuilder.QueueTextureExtraction(ProbeSH_G, &ViewHist.PrevProbeSH_G);
+			GraphBuilder.QueueTextureExtraction(ProbeSH_B, &ViewHist.PrevProbeSH_B);
+		}
 	}
 	GraphBuilder.QueueTextureExtraction(IndirectHistoryOut, &ViewHist.PrevIndirectHistory);
 
 	ViewHist.LastViewSize = ViewSize;
+	ViewHist.LastGIMapSize = GIMapSize;
 	ViewHist.LastProbeGridSize = ProbeGridSize;
+	ViewHist.bLastL1SH = bUseL1SH;
 	ViewHist.PrevWorldToClip = WorldToClip;
 	ViewHist.bHasValidHistory = true;
 
 	GPUPool.LastViewSize = ViewSize;
 	GPUPool.LastProbeGridSize = ProbeGridSize;
-	GPUPool.MemoryStats.ScreenProbeAtlasBytes =
+	uint64 ScreenProbeBytes =
 		CalcTexBytes(ProbePosDesc) + CalcTexBytes(ProbeNormDesc) + CalcTexBytes(ProbeIrrDesc) * 2 +
 		CalcTexBytes(ProbeRadDesc) + CalcTexBytes(IndirectDesc) + CalcTexBytes(HistoryDesc);
+	if (bUseL1SH)
+	{
+		ScreenProbeBytes += CalcTexBytes(ProbeSHDesc) * 3 * 3 + CalcTexBytes(MipSHDesc) * 3;
+	}
+	GPUPool.MemoryStats.ScreenProbeAtlasBytes = ScreenProbeBytes;
 }

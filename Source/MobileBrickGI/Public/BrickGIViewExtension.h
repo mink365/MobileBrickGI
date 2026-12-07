@@ -10,14 +10,19 @@ class UWorld;
 struct FBrickGIViewHistory
 {
 	FIntPoint LastViewSize = FIntPoint::ZeroValue;
+	FIntPoint LastGIMapSize = FIntPoint::ZeroValue;
 	FIntPoint LastProbeGridSize = FIntPoint::ZeroValue;
 	FMatrix44f PrevWorldToClip = FMatrix44f::Identity;
 	uint32 RenderFrameCounter = 0;
 	bool bHasValidHistory = false;
+	bool bLastL1SH = false;
 
 	TRefCountPtr<IPooledRenderTarget> PrevProbeWorldPosDepth;
 	TRefCountPtr<IPooledRenderTarget> PrevProbeNormalState;
 	TRefCountPtr<IPooledRenderTarget> PrevProbeIrradiance;
+	TRefCountPtr<IPooledRenderTarget> PrevProbeSH_R;
+	TRefCountPtr<IPooledRenderTarget> PrevProbeSH_G;
+	TRefCountPtr<IPooledRenderTarget> PrevProbeSH_B;
 	TRefCountPtr<IPooledRenderTarget> PrevIndirectHistory;
 
 	void Release()
@@ -25,6 +30,9 @@ struct FBrickGIViewHistory
 		PrevProbeWorldPosDepth.SafeRelease();
 		PrevProbeNormalState.SafeRelease();
 		PrevProbeIrradiance.SafeRelease();
+		PrevProbeSH_R.SafeRelease();
+		PrevProbeSH_G.SafeRelease();
+		PrevProbeSH_B.SafeRelease();
 		PrevIndirectHistory.SafeRelease();
 		bHasValidHistory = false;
 	}
