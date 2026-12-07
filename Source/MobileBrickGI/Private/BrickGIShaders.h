@@ -314,8 +314,9 @@ public:
 	class FUseVoxelRTHDDADim : SHADER_PERMUTATION_BOOL("BRICKGI_VOXELRT_HDDA");
 	class FUseL1SHDim : SHADER_PERMUTATION_BOOL("BRICKGI_L1_SH");
 	class FUseOctaDim : SHADER_PERMUTATION_BOOL("BRICKGI_OCTA");
+	class FUseOctaSHConvDim : SHADER_PERMUTATION_BOOL("BRICKGI_OCTA_SH_CONV");
 	class FUseUniformDim : SHADER_PERMUTATION_BOOL("BRICKGI_UNIFORM");
-	using FPermutationDomain = TShaderPermutationDomain<FUseVoxelRTHDDADim, FUseL1SHDim, FUseOctaDim, FUseUniformDim>;
+	using FPermutationDomain = TShaderPermutationDomain<FUseVoxelRTHDDADim, FUseL1SHDim, FUseOctaDim, FUseOctaSHConvDim, FUseUniformDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
@@ -353,8 +354,10 @@ public:
 		FPermutationDomain Perm(Parameters.PermutationId);
 		const bool bL1SH = Perm.Get<FUseL1SHDim>();
 		const bool bOcta = Perm.Get<FUseOctaDim>();
+		const bool bOctaSHConv = Perm.Get<FUseOctaSHConvDim>();
 		const bool bUniform = Perm.Get<FUseUniformDim>();
 		if (bL1SH && bOcta) return false;
+		if (bOctaSHConv && !bOcta) return false;
 		if (bUniform && (bL1SH || bOcta)) return false;
 		return true;
 	}
@@ -462,7 +465,8 @@ public:
 
 	class FUseL1SHDim : SHADER_PERMUTATION_BOOL("BRICKGI_L1_SH");
 	class FUseOctaDim : SHADER_PERMUTATION_BOOL("BRICKGI_OCTA");
-	using FPermutationDomain = TShaderPermutationDomain<FUseL1SHDim, FUseOctaDim>;
+	class FUseOctaStochasticDim : SHADER_PERMUTATION_BOOL("BRICKGI_OCTA_STOCHASTIC");
+	using FPermutationDomain = TShaderPermutationDomain<FUseL1SHDim, FUseOctaDim, FUseOctaStochasticDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
@@ -497,6 +501,7 @@ public:
 		SHADER_PARAMETER(float, SkyIntensity)
 		SHADER_PARAMETER(uint32, NormalDecodeMode)
 		SHADER_PARAMETER(uint32, DebugViewMode)
+		SHADER_PARAMETER(uint32, FrameIndex)
 		SHADER_PARAMETER(float, IndirectIntensity)
 		SHADER_PARAMETER_SAMPLER(SamplerState, LinearClampSampler)
 	END_SHADER_PARAMETER_STRUCT()
@@ -504,7 +509,12 @@ public:
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
 		FPermutationDomain Perm(Parameters.PermutationId);
-		return !(Perm.Get<FUseL1SHDim>() && Perm.Get<FUseOctaDim>());
+		const bool bL1SH = Perm.Get<FUseL1SHDim>();
+		const bool bOcta = Perm.Get<FUseOctaDim>();
+		const bool bOctaStoch = Perm.Get<FUseOctaStochasticDim>();
+		if (bL1SH && bOcta) return false;
+		if (bOctaStoch && !bOcta) return false;
+		return true;
 	}
 };
 

@@ -87,6 +87,14 @@ TAutoConsoleVariable<float> CVarBrickGIOctaTemporalAlpha(
 	TEXT("r.BrickGI.OctaTemporalAlpha"), 0.14f,
 	TEXT("Temporal accumulation weight for world-space pre-convolved Irradiance Octahedron probes (matches scalar probe alpha 0.14)."), ECVF_RenderThreadSafe);
 
+TAutoConsoleVariable<int32> CVarBrickGIOctaSHConv(
+	TEXT("r.BrickGI.OctaSHConv"), 0,
+	TEXT("Spec 004 Lumen-inspired opt: 0=direct 64-ray cosine convolution per 8x8 texel, 1=O(N+M) SH3 tree reduction -> 6x6+1px Octa irradiance expansion."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIOctaStochastic(
+	TEXT("r.BrickGI.OctaStochastic"), 0,
+	TEXT("Spec 004 Lumen-inspired opt: 0=deterministic 3x3 (<=9-tap) Octa integrate, 1=Lumen-style 2x2 stochastic 1-probe (1-tap) Octa integrate."), ECVF_RenderThreadSafe);
+
 TAutoConsoleVariable<int32> CVarBrickGIUniformSampling(
 	TEXT("r.BrickGI.UniformSampling"), 0,
 	TEXT("Diagnostic (Spec 004): 1 = scalar Screen Probes trace with uniform hemisphere sampling + explicit cosine weights instead of cosine importance sampling."), ECVF_RenderThreadSafe);

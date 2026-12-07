@@ -13,6 +13,14 @@
 #define BRICKGI_OCTA 0
 #endif
 
+#ifndef BRICKGI_OCTA_SH_CONV
+#define BRICKGI_OCTA_SH_CONV 0
+#endif
+
+#ifndef BRICKGI_OCTA_STOCHASTIC
+#define BRICKGI_OCTA_STOCHASTIC 0
+#endif
+
 // Diagnostic (Spec 004): scalar probes sampled uniformly instead of cosine-weighted.
 #ifndef BRICKGI_UNIFORM
 #define BRICKGI_UNIFORM 0
@@ -275,6 +283,40 @@ float3 SampleIrradianceOcta(Texture2D<float3> AtlasTex, uint2 ProbeCoord, float3
 	float2 OctUV = OctEncode(WorldNormal);
 	float2 TilePx = float2(ProbeCoord * SCREEN_PROBE_OCT_DIM) + (1.0 + OctUV * 6.0);
 	return AtlasTex.SampleLevel(LinearClampSampler, TilePx * InvAtlasSize, 0);
+}
+
+// Lumen-matching 3-band SH basis & cosine diffuse transfer (SHCommon.ush constants)
+struct FBrickGISH3
+{
+	float4 V0;
+	float4 V1;
+	float  V2;
+};
+
+FBrickGISH3 BrickGISH3Basis(float3 D)
+{
+	FBrickGISH3 R;
+	R.V0.x = 0.282095;
+	R.V0.y = -0.488603 * D.y;
+	R.V0.z =  0.488603 * D.z;
+	R.V0.w = -0.488603 * D.x;
+	float3 D2 = D * D;
+	R.V1.x =  1.092548 * D.x * D.y;
+	R.V1.y = -1.092548 * D.y * D.z;
+	R.V1.z =  0.315392 * (3.0 * D2.z - 1.0);
+	R.V1.w = -1.092548 * D.x * D.z;
+	R.V2   =  0.546274 * (D2.x - D2.y);
+	return R;
+}
+
+FBrickGISH3 BrickGIDiffuseTransferSH3(float3 N)
+{
+	FBrickGISH3 T = BrickGISH3Basis(N);
+	T.V0.x   *= 3.14159265;  // L0 = PI
+	T.V0.yzw *= 2.09439510;  // L1 = 2*PI/3
+	T.V1     *= 0.78539816;  // L2 = PI/4
+	T.V2     *= 0.78539816;
+	return T;
 }
 
 // ============================================================================
@@ -615,9 +657,14 @@ groupshared float4 SharedSH_G[64];
 groupshared float4 SharedSH_B[64];
 groupshared float  SharedSteps[64];
 #elif BRICKGI_OCTA
+#if BRICKGI_OCTA_SH_CONV
+groupshared float3 SharedSH3[9][64];
+groupshared float  SharedSteps[64];
+#else
 groupshared float3 SharedRayDir[64];
 groupshared float3 SharedRayRad[64];
 groupshared float  SharedSteps[64];
+#endif
 #else
 groupshared float4 SharedIrradiance[64];
 #endif
@@ -783,6 +830,100 @@ void TraceScreenProbesHDDACS(
 		RWProbeIrradiance[ProbeCoord] = EvalL1SH_Geomerics(OutSH_R, OutSH_G, OutSH_B, WorldNorm);
 	}
 #elif BRICKGI_OCTA
+#if BRICKGI_OCTA_SH_CONV
+	// Spec 004 Lumen-inspired O(N+M) Probe-level pre-convolution:
+	// 64 rays -> parallel tree reduction to 9-coeff RGB SH3 -> 64 threads expand 6x6+1px Octa irradiance!
+	FBrickGISH3 RayB = BrickGISH3Basis(RayDir);
+	SharedSH3[0][GroupIndex] = RayRadiance * RayB.V0.x;
+	SharedSH3[1][GroupIndex] = RayRadiance * RayB.V0.y;
+	SharedSH3[2][GroupIndex] = RayRadiance * RayB.V0.z;
+	SharedSH3[3][GroupIndex] = RayRadiance * RayB.V0.w;
+	SharedSH3[4][GroupIndex] = RayRadiance * RayB.V1.x;
+	SharedSH3[5][GroupIndex] = RayRadiance * RayB.V1.y;
+	SharedSH3[6][GroupIndex] = RayRadiance * RayB.V1.z;
+	SharedSH3[7][GroupIndex] = RayRadiance * RayB.V1.w;
+	SharedSH3[8][GroupIndex] = RayRadiance * RayB.V2;
+	SharedSteps[GroupIndex]  = float(Hit.StepCount);
+	GroupMemoryBarrierWithGroupSync();
+
+	[unroll]
+	for (uint stride = 32u; stride > 0u; stride >>= 1u)
+	{
+		if (GroupIndex < stride)
+		{
+			[unroll]
+			for (uint c = 0u; c < 9u; ++c)
+			{
+				SharedSH3[c][GroupIndex] += SharedSH3[c][GroupIndex + stride];
+			}
+			SharedSteps[GroupIndex] += SharedSteps[GroupIndex + stride];
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+
+	// Uniform hemisphere MC scale: 2*PI / 64 = 0.09817477
+	const float SH3HemiScale = 0.09817477;
+	float3 CellDir = DecodeIrradianceOctaCellDir(GroupThreadId.xy);
+	FBrickGISH3 CellT = BrickGIDiffuseTransferSH3(CellDir);
+	float3 RawSHIrr =
+		SharedSH3[0][0] * CellT.V0.x +
+		SharedSH3[1][0] * CellT.V0.y +
+		SharedSH3[2][0] * CellT.V0.z +
+		SharedSH3[3][0] * CellT.V0.w +
+		SharedSH3[4][0] * CellT.V1.x +
+		SharedSH3[5][0] * CellT.V1.y +
+		SharedSH3[6][0] * CellT.V1.z +
+		SharedSH3[7][0] * CellT.V1.w +
+		SharedSH3[8][0] * CellT.V2;
+	// Compensate upper-hemisphere solid-angle overlap for tilted normal-map directions (1.0 at WorldNorm)
+	float HemiOverlap = max(0.5 * (1.0 + dot(CellDir, WorldNorm)), 0.25);
+	float3 NewCellIrr = max(RawSHIrr * (SH3HemiScale / HemiOverlap), float3(0.0, 0.0, 0.0));
+
+	float3 OutCellIrr = NewCellIrr;
+	if (NormStat.w >= 2.5)
+	{
+		float3 PrevCellIrr = OctaReprojTex.Load(int3(AtlasPx, 0));
+		float3 SafeNew = min(NewCellIrr, max(PrevCellIrr * 2.5 + 0.5, float3(1.5, 1.5, 1.5)));
+		OutCellIrr = lerp(PrevCellIrr, SafeNew, saturate(OctaTemporalAlpha));
+	}
+	RWOctaTemporal[AtlasPx] = OutCellIrr;
+
+	if (GroupIndex == 0u)
+	{
+		if (DebugViewMode == 6u)
+		{
+			float AvgSteps = SharedSteps[0] * (1.0 / 64.0);
+			float t = saturate(AvgSteps * (1.0 / 32.0));
+			RWProbeIrradiance[ProbeCoord] = float3(
+				saturate(t * 2.0 - 0.5),
+				saturate(1.5 - abs(t * 2.0 - 1.0) * 1.5),
+				saturate(1.0 - t * 2.0));
+			return;
+		}
+		FBrickGISH3 NormT = BrickGIDiffuseTransferSH3(WorldNorm);
+		float3 ScalarSH =
+			SharedSH3[0][0] * NormT.V0.x +
+			SharedSH3[1][0] * NormT.V0.y +
+			SharedSH3[2][0] * NormT.V0.z +
+			SharedSH3[3][0] * NormT.V0.w +
+			SharedSH3[4][0] * NormT.V1.x +
+			SharedSH3[5][0] * NormT.V1.y +
+			SharedSH3[6][0] * NormT.V1.z +
+			SharedSH3[7][0] * NormT.V1.w +
+			SharedSH3[8][0] * NormT.V2;
+		float3 NewIrr = max(ScalarSH * SH3HemiScale, float3(0.0, 0.0, 0.0));
+		if (NormStat.w >= 2.5)
+		{
+			float3 PrevIrr = ProbeIrradianceReprojTex.Load(int3(ProbeCoord, 0));
+			float3 SafeNewS = min(NewIrr, max(PrevIrr * 2.5 + 0.5, float3(1.5, 1.5, 1.5)));
+			RWProbeIrradiance[ProbeCoord] = lerp(PrevIrr, SafeNewS, saturate(OctaTemporalAlpha));
+		}
+		else
+		{
+			RWProbeIrradiance[ProbeCoord] = NewIrr;
+		}
+	}
+#else
 	// Spec 004 v2: Shared-memory world-space exact cosine convolution into 6x6+1px Irradiance Octahedron!
 	SharedRayDir[GroupIndex] = RayDir;
 	SharedRayRad[GroupIndex] = RayRadiance;
@@ -853,6 +994,7 @@ void TraceScreenProbesHDDACS(
 			RWProbeIrradiance[ProbeCoord] = NewIrr;
 		}
 	}
+#endif
 #else
 #if BRICKGI_UNIFORM
 	SharedIrradiance[GroupIndex] = float4(RayRadiance * dot(RayDir, WorldNorm), float(Hit.StepCount));
@@ -1134,11 +1276,107 @@ void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 #if BRICKGI_OCTA
 	if (DebugViewMode != 6u)
 	{
+		float2 InvAtlasSize  = 1.0 / float2(ProbeGridSize * SCREEN_PROBE_OCT_DIM);
+		float2 OctInTilePx   = 1.0 + OctEncode(WorldNorm) * 6.0;
+		float3 FinalIrr;
+
+#if BRICKGI_OCTA_STOCHASTIC
+		// Spec 004 Lumen-inspired 2x2 Stochastic 1-Probe Interpolation (LumenScreenProbeGather.usf):
+		// Evaluates only 4 geometric probe weights + picks 1 probe via spatiotemporal IGN -> EXACTLY 1 SampleLevel!
+		int2   BaseProbe = int2(floor(ProbeCoordF));
+		float2 FracP     = saturate(ProbeCoordF - float2(BaseProbe));
+		int2   CandPC[4];
+		float  CandW[4];
+		float  OctaWeightSum = 0.0;
+
+		[unroll]
+		for (int dy = 0; dy <= 1; ++dy)
+		{
+			[unroll]
+			for (int dx = 0; dx <= 1; ++dx)
+			{
+				int idx = dy * 2 + dx;
+				int2 PC = clamp(BaseProbe + int2(dx, dy), int2(0, 0), int2(ProbeGridSize) - 1);
+				CandPC[idx] = PC;
+				float4 PD = ProbeWorldPosDepthTex.Load(int3(PC, 0));
+				float4 NS = ProbeNormalStateTex.Load(int3(PC, 0));
+				float W = 0.0;
+				if (PD.w > 0.0)
+				{
+					float BilinW    = ((dx == 0) ? (1.0 - FracP.x) : FracP.x) * ((dy == 0) ? (1.0 - FracP.y) : FracP.y);
+					float PlaneDist = abs(dot(WorldPos - PD.xyz, WorldNorm));
+					float PlaneW    = exp2(-PlaneDist * InvPlaneScale);
+					float NormDot   = saturate(dot(WorldNorm, NS.xyz));
+					float NormW     = NormDot * NormDot;
+					W = max(BilinW, 0.05) * PlaneW * NormW;
+				}
+				CandW[idx] = W;
+				OctaWeightSum += W;
+			}
+		}
+
+		int2 PickedPC = CenterProbe;
+		bool bFoundProbe = (OctaWeightSum >= 1e-3);
+		if (bFoundProbe)
+		{
+			// Spatiotemporal Interleaved Gradient Noise (blue-noise-like pattern absorbed by TemporalDenoise)
+			float2 IgnPos = float2(GIPx) + 5.588238 * float(FrameIndex & 63u);
+			float Rnd = min(frac(52.9829189 * frac(dot(IgnPos, float2(0.06711056, 0.00583715)))), 0.999) * OctaWeightSum;
+			if (Rnd >= CandW[0] + CandW[1] + CandW[2])      { PickedPC = CandPC[3]; }
+			else if (Rnd >= CandW[0] + CandW[1])            { PickedPC = CandPC[2]; }
+			else if (Rnd >= CandW[0])                       { PickedPC = CandPC[1]; }
+			else                                            { PickedPC = CandPC[0]; }
+		}
+		else
+		{
+			// Rare (<0.5%) thin-strip rescue (e.g. narrow top ceiling strip): check immediate 4-neighbors before Mipmap
+			const int2 RescueOff[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+			float BestW = 1e-4;
+			[unroll]
+			for (int r = 0; r < 4; ++r)
+			{
+				int2 PC = clamp(CenterProbe + RescueOff[r], int2(0, 0), int2(ProbeGridSize) - 1);
+				float4 PD = ProbeWorldPosDepthTex.Load(int3(PC, 0));
+				float4 NS = ProbeNormalStateTex.Load(int3(PC, 0));
+				if (PD.w > 0.0)
+				{
+					float PlaneW  = exp2(-abs(dot(WorldPos - PD.xyz, WorldNorm)) * InvPlaneScale);
+					float NormDot = saturate(dot(WorldNorm, NS.xyz));
+					float W = PlaneW * NormDot * NormDot;
+					if (W > BestW)
+					{
+						BestW = W;
+						PickedPC = PC;
+						bFoundProbe = true;
+					}
+				}
+			}
+		}
+
+		if (bFoundProbe)
+		{
+			float2 SampleUV = (float2(uint2(PickedPC) * SCREEN_PROBE_OCT_DIM) + OctInTilePx) * InvAtlasSize;
+			FinalIrr = OctaFilteredTex.SampleLevel(LinearClampSampler, SampleUV, 0);
+		}
+		else
+		{
+			uint2 MipSize = max(ProbeGridSize >> 1u, uint2(1, 1));
+			uint2 MipCoord = min((LocalFullPx >> (SCREEN_PROBE_TILE_SHIFT + 1u)), MipSize - 1u);
+			float4 MipPD = ProbeWorldPosMipTex.Load(int3(MipCoord, 0));
+			float4 MipNS = ProbeNormalMipTex.Load(int3(MipCoord, 0));
+			if (MipPD.w > 0.0 && MipNS.w > 0.5)
+			{
+				FinalIrr = ProbeIrradianceMipTex.Load(int3(MipCoord, 0));
+			}
+			else
+			{
+				FinalIrr = SkyAmbientColor * SkyIntensity * 3.14159265;
+			}
+		}
+#else
 		// Spec 004 v2: 3x3 Gaussian probe footprint (eliminates ceiling 16px stripe artifact!)
 		// + 1-tap hardware bilinear lookup into pre-convolved world-space 6x6+1px Irradiance Octahedron!
 		// Cuts per-pixel texture fetches from 64 taps down to <= 9 taps with zero quantization steps.
-		float2 InvAtlasSize  = 1.0 / float2(ProbeGridSize * SCREEN_PROBE_OCT_DIM);
-		float2 OctInTilePx   = 1.0 + OctEncode(WorldNorm) * 6.0;
 		float3 OctaAccum     = float3(0.0, 0.0, 0.0);
 		float  OctaWeightSum = 0.0;
 
@@ -1175,7 +1413,6 @@ void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			}
 		}
 
-		float3 FinalIrr;
 		if (OctaWeightSum >= 1e-3)
 		{
 			FinalIrr = OctaAccum / OctaWeightSum;
@@ -1195,6 +1432,7 @@ void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 				FinalIrr = SkyAmbientColor * SkyIntensity * 3.14159265;
 			}
 		}
+#endif
 
 		RWIndirectDiffuse[GIPx] = FinalIrr * IndirectIntensity;
 		return;

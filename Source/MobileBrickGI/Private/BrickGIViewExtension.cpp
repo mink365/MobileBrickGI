@@ -713,6 +713,8 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 
 	// Spec 004: direction-level Octa probes supersede L1 SH (both are directional storage; Octa wins).
 	const bool bUseOcta = (CVarBrickGIOcta.GetValueOnRenderThread() != 0);
+	const bool bUseOctaSHConv = bUseOcta && (CVarBrickGIOctaSHConv.GetValueOnRenderThread() != 0);
+	const bool bUseOctaStochastic = bUseOcta && (CVarBrickGIOctaStochastic.GetValueOnRenderThread() != 0);
 	const bool bUseL1SH = !bUseOcta && (CVarBrickGIL1SH.GetValueOnRenderThread() != 0);
 	const bool bUseHalfRes = (CVarBrickGIHalfRes.GetValueOnRenderThread() != 0);
 	const uint32 HalfResShift = bUseHalfRes ? 1u : 0u;
@@ -941,6 +943,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		FTraceScreenProbesHDDACS::FPermutationDomain Perm;
 		Perm.Set<FTraceScreenProbesHDDACS::FUseVoxelRTHDDADim>(bUseVoxelRTHDDAFinal);
 		Perm.Set<FTraceScreenProbesHDDACS::FUseOctaDim>(bUseOcta);
+		Perm.Set<FTraceScreenProbesHDDACS::FUseOctaSHConvDim>(bUseOctaSHConv);
 		Perm.Set<FTraceScreenProbesHDDACS::FUseUniformDim>(bUseUniform);
 		Perm.Set<FTraceScreenProbesHDDACS::FUseL1SHDim>(bUseL1SH);
 		TShaderMapRef<FTraceScreenProbesHDDACS> CS(ShaderMap, Perm);
@@ -1040,10 +1043,12 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->SkyIntensity = SkyIntensity;
 		Params->NormalDecodeMode = NormalDecodeMode;
 		Params->DebugViewMode = DebugView;
+		Params->FrameIndex = ViewFrameIdx;
 		Params->IndirectIntensity = CVarBrickGIIndirectIntensity.GetValueOnRenderThread();
 		FIntegrateScreenProbesCS::FPermutationDomain Perm;
 		Perm.Set<FIntegrateScreenProbesCS::FUseL1SHDim>(bUseL1SH);
 		Perm.Set<FIntegrateScreenProbesCS::FUseOctaDim>(bUseOcta);
+		Perm.Set<FIntegrateScreenProbesCS::FUseOctaStochasticDim>(bUseOctaStochastic);
 		Params->LinearClampSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 		TShaderMapRef<FIntegrateScreenProbesCS> CS(ShaderMap, Perm);
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("IntegrateScreenProbes"), CS, Params,
