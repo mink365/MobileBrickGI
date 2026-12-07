@@ -94,16 +94,17 @@ void FBrickGIViewExtension::DumpStatsToLog() const
 	UE_LOG(LogMobileBrickGI, Display, TEXT("  VisFacesEmisAtlas   : %.3f MB (1024x1024 R11G11B10F)"), double(M.VisFacesEmissiveBytes) / (1024.0 * 1024.0));
 	UE_LOG(LogMobileBrickGI, Display, TEXT("VoxelRT Core Net VRAM : %.3f MB (saves %.3f MB vs 28.094 MB baseline when legacy Opacity/BrickBitMask retired)"),
 		M.GetVoxelRTOptCoreMB(), M.GetCore9TexturesMB() - M.GetVoxelRTOptCoreMB());
-	UE_LOG(LogMobileBrickGI, Display, TEXT("Screen Probe History  : %.3f MB (View %dx%d, ProbeGrid %dx%d, HalfRes=%d, L1SH=%d, Octa=%d)"),
+	UE_LOG(LogMobileBrickGI, Display, TEXT("Screen Probe History  : %.3f MB (View %dx%d, ProbeGrid %dx%d, HalfRes=%d, L1SH=%d, Octa=%d, Adaptive=%d)"),
 		M.GetScreenProbeMB(), GPUPool.LastViewSize.X, GPUPool.LastViewSize.Y, GPUPool.LastProbeGridSize.X, GPUPool.LastProbeGridSize.Y,
-		CVarBrickGIHalfRes.GetValueOnAnyThread(), CVarBrickGIL1SH.GetValueOnAnyThread(), CVarBrickGIOcta.GetValueOnAnyThread());
+		CVarBrickGIHalfRes.GetValueOnAnyThread(), CVarBrickGIL1SH.GetValueOnAnyThread(), CVarBrickGIOcta.GetValueOnAnyThread(), CVarBrickGIAdaptiveProbes.GetValueOnAnyThread());
 	UE_LOG(LogMobileBrickGI, Display, TEXT("Active Bricks: %d / %d | VisFace Pages: %d / %d | Pending Queue: %d"),
 		ActiveBricks, BrickGIConstants::MaxActiveBricks, AllocPages, BrickGIConstants::MaxVisFacePages, Pending);
-	UE_LOG(LogMobileBrickGI, Display, TEXT("CVars: Enable=%d Radiosity=%d QuarterRate=%d DebugView=%d HDDAOpt=%d L1SH=%d HalfRes=%d Octa=%d VoxelSize=%.1fcm"),
+	UE_LOG(LogMobileBrickGI, Display, TEXT("CVars: Enable=%d Radiosity=%d QuarterRate=%d DebugView=%d HDDAOpt=%d L1SH=%d HalfRes=%d Octa=%d Adaptive=%d VoxelSize=%.1fcm"),
 		CVarBrickGIEnable.GetValueOnAnyThread(), CVarBrickGIRadiosity.GetValueOnAnyThread(),
 		CVarBrickGIQuarterRate.GetValueOnAnyThread(), CVarBrickGIDebugView.GetValueOnAnyThread(),
 		CVarBrickGIHDDAOpt.GetValueOnAnyThread(), CVarBrickGIL1SH.GetValueOnAnyThread(),
-		CVarBrickGIHalfRes.GetValueOnAnyThread(), CVarBrickGIOcta.GetValueOnAnyThread(), CVarBrickGIVoxelSizeCm.GetValueOnAnyThread());
+		CVarBrickGIHalfRes.GetValueOnAnyThread(), CVarBrickGIOcta.GetValueOnAnyThread(),
+		CVarBrickGIAdaptiveProbes.GetValueOnAnyThread(), CVarBrickGIVoxelSizeCm.GetValueOnAnyThread());
 	UE_LOG(LogMobileBrickGI, Display, TEXT("======================================================"));
 }
 
@@ -715,6 +716,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 	const bool bUseOcta = (CVarBrickGIOcta.GetValueOnRenderThread() != 0);
 	const bool bUseOctaSHConv = bUseOcta && (CVarBrickGIOctaSHConv.GetValueOnRenderThread() != 0);
 	const bool bUseOctaStochastic = bUseOcta && (CVarBrickGIOctaStochastic.GetValueOnRenderThread() != 0);
+	const bool bUseAdaptiveProbes = (CVarBrickGIAdaptiveProbes.GetValueOnRenderThread() != 0);
 	const bool bUseL1SH = !bUseOcta && (CVarBrickGIL1SH.GetValueOnRenderThread() != 0);
 	const bool bUseHalfRes = (CVarBrickGIHalfRes.GetValueOnRenderThread() != 0);
 	const uint32 HalfResShift = bUseHalfRes ? 1u : 0u;
@@ -726,17 +728,22 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 	const FIntPoint ProbeGridSize(
 		FMath::DivideAndRoundUp(ViewSize.X, BrickGIConstants::ScreenProbeTileSize),
 		FMath::DivideAndRoundUp(ViewSize.Y, BrickGIConstants::ScreenProbeTileSize));
+	const int32 AdaptiveRows = bUseAdaptiveProbes ? FMath::Max(1, FMath::DivideAndRoundUp(ProbeGridSize.Y, 4)) : 0;
+	const FIntPoint ProbeAtlasGridSize(ProbeGridSize.X, ProbeGridSize.Y + AdaptiveRows);
+	const uint32 NumUniformProbes = uint32(ProbeGridSize.X * ProbeGridSize.Y);
+	const uint32 MaxAdaptiveProbes = uint32(ProbeGridSize.X * AdaptiveRows);
+
 	const FIntPoint MipSize(FMath::Max(1, ProbeGridSize.X >> 1), FMath::Max(1, ProbeGridSize.Y >> 1));
-	const FIntPoint ProbeAtlasSize = ProbeGridSize * BrickGIConstants::ScreenProbeOctDim;
-	const FIntPoint SHExtent = bUseL1SH ? ProbeGridSize : FIntPoint(1, 1);
+	const FIntPoint ProbeAtlasSize = ProbeAtlasGridSize * BrickGIConstants::ScreenProbeOctDim;
+	const FIntPoint SHExtent = bUseL1SH ? ProbeAtlasGridSize : FIntPoint(1, 1);
 	const FIntPoint SHMipExtent = bUseL1SH ? MipSize : FIntPoint(1, 1);
 
 	const ETextureCreateFlags TexFlags = TexCreate_ShaderResource | TexCreate_UAV;
-	const FRDGTextureDesc ProbePosDesc  = FRDGTextureDesc::Create2D(ProbeGridSize, PF_A32B32G32R32F, FClearValueBinding::None, TexFlags);
-	const FRDGTextureDesc ProbeNormDesc = FRDGTextureDesc::Create2D(ProbeGridSize, PF_FloatRGBA,     FClearValueBinding::None, TexFlags);
-	const FRDGTextureDesc ProbeIrrDesc  = FRDGTextureDesc::Create2D(ProbeGridSize, PF_FloatR11G11B10,FClearValueBinding::None, TexFlags);
-	const FRDGTextureDesc ProbeSHDesc   = FRDGTextureDesc::Create2D(SHExtent,      PF_FloatRGBA,     FClearValueBinding::None, TexFlags);
-	const FRDGTextureDesc ProbeRadDesc  = FRDGTextureDesc::Create2D(ProbeAtlasSize,PF_FloatR11G11B10,FClearValueBinding::None, TexFlags);
+	const FRDGTextureDesc ProbePosDesc  = FRDGTextureDesc::Create2D(ProbeAtlasGridSize, PF_A32B32G32R32F, FClearValueBinding::None, TexFlags);
+	const FRDGTextureDesc ProbeNormDesc = FRDGTextureDesc::Create2D(ProbeAtlasGridSize, PF_FloatRGBA,     FClearValueBinding::None, TexFlags);
+	const FRDGTextureDesc ProbeIrrDesc  = FRDGTextureDesc::Create2D(ProbeAtlasGridSize, PF_FloatR11G11B10,FClearValueBinding::None, TexFlags);
+	const FRDGTextureDesc ProbeSHDesc   = FRDGTextureDesc::Create2D(SHExtent,           PF_FloatRGBA,     FClearValueBinding::None, TexFlags);
+	const FRDGTextureDesc ProbeRadDesc  = FRDGTextureDesc::Create2D(ProbeAtlasSize,     PF_FloatR11G11B10,FClearValueBinding::None, TexFlags);
 	const FRDGTextureDesc MipIrrDesc    = FRDGTextureDesc::Create2D(MipSize,       PF_FloatR11G11B10,FClearValueBinding::None, TexFlags);
 	const FRDGTextureDesc MipPosDesc    = FRDGTextureDesc::Create2D(MipSize,       PF_A32B32G32R32F, FClearValueBinding::None, TexFlags);
 	const FRDGTextureDesc MipNormDesc   = FRDGTextureDesc::Create2D(MipSize,       PF_FloatRGBA,     FClearValueBinding::None, TexFlags);
@@ -790,8 +797,10 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		ViewHist.LastViewSize == ViewSize &&
 		ViewHist.LastGIMapSize == GIMapSize &&
 		ViewHist.LastProbeGridSize == ProbeGridSize &&
+		ViewHist.LastAtlasGridSize == ProbeAtlasGridSize &&
 		ViewHist.bLastL1SH == bUseL1SH &&
 		ViewHist.bLastOcta == bUseOcta &&
+		ViewHist.bLastAdaptiveProbes == bUseAdaptiveProbes &&
 		ViewHist.PrevProbeWorldPosDepth.IsValid() &&
 		ViewHist.PrevProbeNormalState.IsValid() &&
 		ViewHist.PrevProbeIrradiance.IsValid() &&
@@ -863,10 +872,105 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 			FIntVector(FMath::DivideAndRoundUp(ProbeGridSize.X, 8), FMath::DivideAndRoundUp(ProbeGridSize.Y, 8), 1));
 	}
 
+	// 3A.5 (Spec 005). Mobile-friendly Lumen Adaptive Screen Probes (1D Buffer atomics, +25% slots, <= 6 UAVs)
+	FRDGBufferRef AdaptiveProbeCountBuf = nullptr;
+	FRDGBufferRef AdaptiveProbeScreenPosBuf = nullptr;
+	FRDGBufferRef TileAdaptiveHeaderBuf = nullptr;
+	FRDGBufferRef TileAdaptiveIndicesBuf = nullptr;
+	FRDGBufferRef ProbeIndirectArgsBuf = nullptr;
+	FRDGBufferSRVRef AdaptiveProbeCountSRV = nullptr;
+	FRDGBufferSRVRef AdaptiveProbeScreenPosSRV = nullptr;
+	FRDGBufferSRVRef TileAdaptiveHeaderSRV = nullptr;
+	FRDGBufferSRVRef TileAdaptiveIndicesSRV = nullptr;
+	uint64 AdaptiveBufferBytes = 0;
+
+	if (bUseAdaptiveProbes)
+	{
+		AdaptiveProbeCountBuf     = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1), TEXT("BrickGI.AdaptiveProbeCount"));
+		AdaptiveProbeScreenPosBuf = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), FMath::Max<uint32>(MaxAdaptiveProbes, 1u)), TEXT("BrickGI.AdaptiveProbeScreenPos"));
+		TileAdaptiveHeaderBuf     = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), FMath::Max<uint32>(NumUniformProbes, 1u)), TEXT("BrickGI.TileAdaptiveHeader"));
+		TileAdaptiveIndicesBuf    = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), FMath::Max<uint32>(NumUniformProbes * 4u, 1u)), TEXT("BrickGI.TileAdaptiveIndices"));
+		FRDGBufferRef AdaptiveMarkMaskBuf = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), FMath::Max<uint32>(NumUniformProbes, 1u)), TEXT("BrickGI.AdaptiveMarkMask"));
+		ProbeIndirectArgsBuf      = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateIndirectDesc<FRHIDispatchIndirectParameters>(2), TEXT("BrickGI.ProbeIndirectArgs"));
+
+		AdaptiveBufferBytes =
+			sizeof(uint32) * (1 + FMath::Max<uint32>(MaxAdaptiveProbes, 1u) + FMath::Max<uint32>(NumUniformProbes, 1u) * 6u) +
+			sizeof(FRHIDispatchIndirectParameters) * 2;
+
+		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(AdaptiveProbeCountBuf, PF_R32_UINT), 0u);
+		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(TileAdaptiveHeaderBuf, PF_R32_UINT), 0u);
+
+		// Pass 3A.5a: Mark 2x2 sub-tile candidates not covered by 2x2 uniform probes (plane + normal)
+		{
+			auto* Params = GraphBuilder.AllocParameters<FAdaptiveProbeMarkCS::FParameters>();
+			Params->SceneDepthTex = SceneDepthTex;
+			Params->GBufferATex = SafeGBufferA;
+			Params->ProbeWorldPosDepthTex = ProbeWorldPosDepth;
+			Params->ProbeNormalStateTex = ProbeNormalState;
+			Params->RWAdaptiveMarkMask = GraphBuilder.CreateUAV(AdaptiveMarkMaskBuf, PF_R32_UINT);
+			Params->ClipToWorld = ClipToWorld;
+			Params->ViewRectMinSize = ViewRectMinSize;
+			Params->InvDeviceZToWorldZTransform = InvZTransform;
+			Params->ProbeGridSize = ProbeGridSize;
+			Params->NormalDecodeMode = NormalDecodeMode;
+			TShaderMapRef<FAdaptiveProbeMarkCS> CS(ShaderMap);
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("AdaptiveProbeMark"), CS, Params,
+				FIntVector(FMath::DivideAndRoundUp(ProbeGridSize.X * 2, 8), FMath::DivideAndRoundUp(ProbeGridSize.Y * 2, 8), 1));
+		}
+
+		// Pass 3A.5b: Spawn deduplicated adaptive probes per uniform tile into atlas rows below uniform grid (6 UAVs)
+		{
+			auto* Params = GraphBuilder.AllocParameters<FAdaptiveProbeSpawnCS::FParameters>();
+			Params->SceneDepthTex = SceneDepthTex;
+			Params->GBufferATex = SafeGBufferA;
+			Params->AdaptiveMarkMaskSRV = GraphBuilder.CreateSRV(AdaptiveMarkMaskBuf, PF_R32_UINT);
+			Params->RWProbeWorldPosDepth = GraphBuilder.CreateUAV(ProbeWorldPosDepth);
+			Params->RWProbeNormalState = GraphBuilder.CreateUAV(ProbeNormalState);
+			Params->RWAdaptiveProbeCount = GraphBuilder.CreateUAV(AdaptiveProbeCountBuf, PF_R32_UINT);
+			Params->RWAdaptiveProbeScreenPos = GraphBuilder.CreateUAV(AdaptiveProbeScreenPosBuf, PF_R32_UINT);
+			Params->RWTileAdaptiveHeader = GraphBuilder.CreateUAV(TileAdaptiveHeaderBuf, PF_R32_UINT);
+			Params->RWTileAdaptiveIndices = GraphBuilder.CreateUAV(TileAdaptiveIndicesBuf, PF_R32_UINT);
+			Params->ClipToWorld = ClipToWorld;
+			Params->ViewRectMinSize = ViewRectMinSize;
+			Params->InvDeviceZToWorldZTransform = InvZTransform;
+			Params->ProbeGridSize = ProbeGridSize;
+			Params->MaxAdaptiveProbes = MaxAdaptiveProbes;
+			Params->NormalDecodeMode = NormalDecodeMode;
+			TShaderMapRef<FAdaptiveProbeSpawnCS> CS(ShaderMap);
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("AdaptiveProbeSpawn"), CS, Params,
+				FIntVector(FMath::DivideAndRoundUp(ProbeGridSize.X, 8), FMath::DivideAndRoundUp(ProbeGridSize.Y, 8), 1));
+		}
+
+		// Pass 3A.5c: Build DispatchIndirect args for (Uniform + NumAdaptive) active probe rows
+		{
+			auto* Params = GraphBuilder.AllocParameters<FSetupAdaptiveProbeIndirectArgsCS::FParameters>();
+			Params->AdaptiveProbeCountSRV = GraphBuilder.CreateSRV(AdaptiveProbeCountBuf, PF_R32_UINT);
+			Params->RWProbeIndirectArgs = GraphBuilder.CreateUAV(ProbeIndirectArgsBuf, PF_R32_UINT);
+			Params->ProbeGridSize = ProbeGridSize;
+			Params->MaxAdaptiveProbes = MaxAdaptiveProbes;
+			TShaderMapRef<FSetupAdaptiveProbeIndirectArgsCS> CS(ShaderMap);
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("SetupAdaptiveProbeIndirectArgs"), CS, Params, FIntVector(1, 1, 1));
+		}
+
+		AdaptiveProbeCountSRV     = GraphBuilder.CreateSRV(AdaptiveProbeCountBuf, PF_R32_UINT);
+		AdaptiveProbeScreenPosSRV = GraphBuilder.CreateSRV(AdaptiveProbeScreenPosBuf, PF_R32_UINT);
+		TileAdaptiveHeaderSRV     = GraphBuilder.CreateSRV(TileAdaptiveHeaderBuf, PF_R32_UINT);
+		TileAdaptiveIndicesSRV    = GraphBuilder.CreateSRV(TileAdaptiveIndicesBuf, PF_R32_UINT);
+	}
+	else
+	{
+		// Tiny 4-byte zero dummy SRV satisfies RDG validation on shared uniform/adaptive shaders without extra permutations
+		FRDGBufferRef DummyZeroBuf = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1), TEXT("BrickGI.DummyAdaptiveZero"));
+		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(DummyZeroBuf, PF_R32_UINT), 0u);
+		AdaptiveProbeCountSRV     = GraphBuilder.CreateSRV(DummyZeroBuf, PF_R32_UINT);
+		AdaptiveProbeScreenPosSRV = AdaptiveProbeCountSRV;
+	}
+
 	// 3B. Reproject History Screen Probes -> Current Frame (ALWAYS runs so active probes also accumulate history!)
 	{
 		FRDGTextureRef ProbeNormalStateReproj = GraphBuilder.CreateTexture(ProbeNormDesc, TEXT("BrickGI.ProbeNormalStateReproj"));
 		auto* Params = GraphBuilder.AllocParameters<FReprojectScreenProbesCS::FParameters>();
+		Params->IndirectArgs = bUseAdaptiveProbes ? ProbeIndirectArgsBuf : nullptr;
 		Params->ProbeWorldPosDepthTex = ProbeWorldPosDepth;
 		Params->ProbeNormalStateTex = ProbeNormalState;
 		Params->PrevProbeWorldPosDepthTex = PrevProbePos;
@@ -875,6 +979,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->PrevProbeSH_RTex = PrevProbeSH_R;
 		Params->PrevProbeSH_GTex = PrevProbeSH_G;
 		Params->PrevProbeSH_BTex = PrevProbeSH_B;
+		Params->AdaptiveProbeCountSRV = AdaptiveProbeCountSRV;
 		Params->RWProbeNormalState = GraphBuilder.CreateUAV(ProbeNormalStateReproj);
 		Params->RWProbeIrradiance = GraphBuilder.CreateUAV(ProbeIrradianceReproj);
 		Params->RWProbeSH_R = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSHReproj_R) : nullptr;
@@ -883,11 +988,21 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->WorldToPrevClip = WorldToPrevClip;
 		Params->ViewRectMinSize = ViewRectMinSize;
 		Params->ProbeGridSize = ProbeGridSize;
+		Params->ProbeAtlasGridSize = ProbeAtlasGridSize;
+		Params->MaxAdaptiveProbes = MaxAdaptiveProbes;
 		FReprojectScreenProbesCS::FPermutationDomain Perm;
 		Perm.Set<FReprojectScreenProbesCS::FUseL1SHDim>(bUseL1SH);
 		TShaderMapRef<FReprojectScreenProbesCS> CS(ShaderMap, Perm);
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("ReprojectScreenProbes"), CS, Params,
-			FIntVector(FMath::DivideAndRoundUp(ProbeGridSize.X, 8), FMath::DivideAndRoundUp(ProbeGridSize.Y, 8), 1));
+		if (bUseAdaptiveProbes)
+		{
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("ReprojectScreenProbes"), CS, Params,
+				ProbeIndirectArgsBuf, sizeof(FRHIDispatchIndirectParameters));
+		}
+		else
+		{
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("ReprojectScreenProbes"), CS, Params,
+				FIntVector(FMath::DivideAndRoundUp(ProbeGridSize.X, 8), FMath::DivideAndRoundUp(ProbeGridSize.Y, 8), 1));
+		}
 		ProbeNormalState = ProbeNormalStateReproj;
 	}
 
@@ -895,22 +1010,34 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 	if (bUseOcta)
 	{
 		auto* Params = GraphBuilder.AllocParameters<FOctaReprojectCS::FParameters>();
+		Params->IndirectArgs = bUseAdaptiveProbes ? ProbeIndirectArgsBuf : nullptr;
 		Params->ProbeWorldPosDepthTex = ProbeWorldPosDepth;
 		Params->ProbeNormalStateTex = ProbeNormalState;
 		Params->PrevProbeWorldPosDepthTex = PrevProbePos;
 		Params->PrevProbeNormalStateTex = PrevProbeNorm;
 		Params->PrevOctaTex = PrevOcta;
+		Params->AdaptiveProbeCountSRV = AdaptiveProbeCountSRV;
 		Params->RWOctaReproj = GraphBuilder.CreateUAV(OctaReproj);
 		Params->WorldToPrevClip = WorldToPrevClip;
 		Params->ViewRectMinSize = ViewRectMinSize;
 		Params->ProbeGridSize = ProbeGridSize;
+		Params->ProbeAtlasGridSize = ProbeAtlasGridSize;
+		Params->MaxAdaptiveProbes = MaxAdaptiveProbes;
 		TShaderMapRef<FOctaReprojectCS> CS(ShaderMap);
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("OctaReproject"), CS, Params, FIntVector(ProbeGridSize.X, ProbeGridSize.Y, 1));
+		if (bUseAdaptiveProbes)
+		{
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("OctaReproject"), CS, Params, ProbeIndirectArgsBuf, 0);
+		}
+		else
+		{
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("OctaReproject"), CS, Params, FIntVector(ProbeGridSize.X, ProbeGridSize.Y, 1));
+		}
 	}
 
 	// 3C. Trace Active & Disoccluded Screen Probes via 5-Level 64-bit HDDA (64 stratified R2 rays + L1 SH / World-Space Pre-Convolved Octa Irradiance)
 	{
 		auto* Params = GraphBuilder.AllocParameters<FTraceScreenProbesHDDACS::FParameters>();
+		Params->IndirectArgs = bUseAdaptiveProbes ? ProbeIndirectArgsBuf : nullptr;
 		Params->ProbeWorldPosDepthTex = ProbeWorldPosDepth;
 		Params->ProbeNormalStateTex = ProbeNormalState;
 		Params->ProbeIrradianceReprojTex = ProbeIrradianceReproj;
@@ -918,6 +1045,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->ProbeSHReproj_RTex = bUseL1SH ? ProbeSHReproj_R : nullptr;
 		Params->ProbeSHReproj_GTex = bUseL1SH ? ProbeSHReproj_G : nullptr;
 		Params->ProbeSHReproj_BTex = bUseL1SH ? ProbeSHReproj_B : nullptr;
+		Params->AdaptiveProbeCountSRV = AdaptiveProbeCountSRV;
 		Params->BrickGroupBitMask = BrickGroupBitMask;
 		Params->BrickTexture = BrickTexture;
 		Params->BrickBitMask = BrickBitMask;
@@ -932,6 +1060,8 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->RWProbeSH_G = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSH_G) : nullptr;
 		Params->RWProbeSH_B = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSH_B) : nullptr;
 		Params->ProbeGridSize = ProbeGridSize;
+		Params->ProbeAtlasGridSize = ProbeAtlasGridSize;
+		Params->MaxAdaptiveProbes = MaxAdaptiveProbes;
 		Params->WorldOriginCm = Upload->WorldOriginCm;
 		Params->VoxelSizeCm = Upload->VoxelSizeCm;
 		Params->SkyAmbientColor = SkyCol;
@@ -947,42 +1077,76 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Perm.Set<FTraceScreenProbesHDDACS::FUseUniformDim>(bUseUniform);
 		Perm.Set<FTraceScreenProbesHDDACS::FUseL1SHDim>(bUseL1SH);
 		TShaderMapRef<FTraceScreenProbesHDDACS> CS(ShaderMap, Perm);
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("TraceScreenProbesHDDA"), CS, Params,
-			FIntVector(ProbeGridSize.X, ProbeGridSize.Y, 1));
+		if (bUseAdaptiveProbes)
+		{
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("TraceScreenProbesHDDA"), CS, Params, ProbeIndirectArgsBuf, 0);
+		}
+		else
+		{
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("TraceScreenProbesHDDA"), CS, Params,
+				FIntVector(ProbeGridSize.X, ProbeGridSize.Y, 1));
+		}
 	}
 
 	// 3C.4 (Spec 004 v2). Pure 3x3 spatial bilateral filter on world-space Irradiance Octahedron (feeds Integrate only; never fed back to PrevOcta!)
 	if (bUseOcta)
 	{
 		auto* Params = GraphBuilder.AllocParameters<FOctaFilterCS::FParameters>();
+		Params->IndirectArgs = bUseAdaptiveProbes ? ProbeIndirectArgsBuf : nullptr;
 		Params->ProbeWorldPosDepthTex = ProbeWorldPosDepth;
 		Params->ProbeNormalStateTex = ProbeNormalState;
 		Params->OctaTemporalTex = OctaTemporal;
+		Params->AdaptiveProbeCountSRV = AdaptiveProbeCountSRV;
+		Params->AdaptiveProbeScreenPosSRV = AdaptiveProbeScreenPosSRV;
 		Params->RWOctaFiltered = GraphBuilder.CreateUAV(OctaFiltered);
 		Params->ProbeGridSize = ProbeGridSize;
+		Params->ProbeAtlasGridSize = ProbeAtlasGridSize;
+		Params->ViewRectMinSize = ViewRectMinSize;
+		Params->MaxAdaptiveProbes = MaxAdaptiveProbes;
 		TShaderMapRef<FOctaFilterCS> CS(ShaderMap);
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("OctaFilter"), CS, Params, FIntVector(ProbeGridSize.X, ProbeGridSize.Y, 1));
+		if (bUseAdaptiveProbes)
+		{
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("OctaFilter"), CS, Params, ProbeIndirectArgsBuf, 0);
+		}
+		else
+		{
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("OctaFilter"), CS, Params, FIntVector(ProbeGridSize.X, ProbeGridSize.Y, 1));
+		}
 	}
 
-	// 3C.5. Spatial Bilateral Filter on low-res 80x45 Probe Grid (feeds downstream Mipmap & Integrate only)
+	// 3C.5. Spatial Bilateral Filter on Probe Grid (feeds downstream Mipmap & Integrate only)
 	{
 		auto* Params = GraphBuilder.AllocParameters<FFilterScreenProbesCS::FParameters>();
+		Params->IndirectArgs = bUseAdaptiveProbes ? ProbeIndirectArgsBuf : nullptr;
 		Params->ProbeWorldPosDepthTex = ProbeWorldPosDepth;
 		Params->ProbeNormalStateTex = ProbeNormalState;
 		Params->ProbeIrradianceTex = ProbeIrradiance;
 		Params->ProbeSH_RTex = bUseL1SH ? ProbeSH_R : nullptr;
 		Params->ProbeSH_GTex = bUseL1SH ? ProbeSH_G : nullptr;
 		Params->ProbeSH_BTex = bUseL1SH ? ProbeSH_B : nullptr;
+		Params->AdaptiveProbeCountSRV = AdaptiveProbeCountSRV;
+		Params->AdaptiveProbeScreenPosSRV = AdaptiveProbeScreenPosSRV;
 		Params->RWProbeIrradianceFiltered = GraphBuilder.CreateUAV(ProbeIrradianceFiltered);
 		Params->RWProbeSHFiltered_R = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSHFiltered_R) : nullptr;
 		Params->RWProbeSHFiltered_G = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSHFiltered_G) : nullptr;
 		Params->RWProbeSHFiltered_B = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSHFiltered_B) : nullptr;
 		Params->ProbeGridSize = ProbeGridSize;
+		Params->ProbeAtlasGridSize = ProbeAtlasGridSize;
+		Params->ViewRectMinSize = ViewRectMinSize;
+		Params->MaxAdaptiveProbes = MaxAdaptiveProbes;
 		FFilterScreenProbesCS::FPermutationDomain Perm;
 		Perm.Set<FFilterScreenProbesCS::FUseL1SHDim>(bUseL1SH);
 		TShaderMapRef<FFilterScreenProbesCS> CS(ShaderMap, Perm);
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("FilterScreenProbes"), CS, Params,
-			FIntVector(FMath::DivideAndRoundUp(ProbeGridSize.X, 8), FMath::DivideAndRoundUp(ProbeGridSize.Y, 8), 1));
+		if (bUseAdaptiveProbes)
+		{
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("FilterScreenProbes"), CS, Params,
+				ProbeIndirectArgsBuf, sizeof(FRHIDispatchIndirectParameters));
+		}
+		else
+		{
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("FilterScreenProbes"), CS, Params,
+				FIntVector(FMath::DivideAndRoundUp(ProbeGridSize.X, 8), FMath::DivideAndRoundUp(ProbeGridSize.Y, 8), 1));
+		}
 	}
 
 	// 3D. Build Screen Probe Mipmap for Hole Fallback (SIGGRAPH 2024 p.28)
@@ -1026,6 +1190,9 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->ProbeSHMip_RTex = bUseL1SH ? ProbeSHMip_R : nullptr;
 		Params->ProbeSHMip_GTex = bUseL1SH ? ProbeSHMip_G : nullptr;
 		Params->ProbeSHMip_BTex = bUseL1SH ? ProbeSHMip_B : nullptr;
+		Params->TileAdaptiveHeaderSRV = TileAdaptiveHeaderSRV;
+		Params->TileAdaptiveIndicesSRV = TileAdaptiveIndicesSRV;
+		Params->AdaptiveProbeScreenPosSRV = bUseAdaptiveProbes ? AdaptiveProbeScreenPosSRV : nullptr;
 		Params->BrickTexture = BrickTexture;
 		Params->BrickMappingAtlas = BrickMappingAtlas;
 		Params->BrickVisFacesLighting = VisFacesLighting;
@@ -1035,6 +1202,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->ViewRectMinSize = ViewRectMinSize;
 		Params->InvDeviceZToWorldZTransform = InvZTransform;
 		Params->ProbeGridSize = ProbeGridSize;
+		Params->ProbeAtlasGridSize = ProbeAtlasGridSize;
 		Params->GIMapSize = GIMapSize;
 		Params->HalfResShift = HalfResShift;
 		Params->WorldOriginCm = Upload->WorldOriginCm;
@@ -1049,6 +1217,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Perm.Set<FIntegrateScreenProbesCS::FUseL1SHDim>(bUseL1SH);
 		Perm.Set<FIntegrateScreenProbesCS::FUseOctaDim>(bUseOcta);
 		Perm.Set<FIntegrateScreenProbesCS::FUseOctaStochasticDim>(bUseOctaStochastic);
+		Perm.Set<FIntegrateScreenProbesCS::FUseAdaptiveProbesDim>(bUseAdaptiveProbes);
 		Params->LinearClampSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 		TShaderMapRef<FIntegrateScreenProbesCS> CS(ShaderMap, Perm);
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("IntegrateScreenProbes"), CS, Params,
@@ -1104,6 +1273,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->ViewRectMinSize = ViewRectMinSize;
 		Params->InvDeviceZToWorldZTransform = InvZTransform;
 		Params->ProbeGridSize = ProbeGridSize;
+		Params->ProbeAtlasGridSize = ProbeAtlasGridSize;
 		Params->GIMapSize = GIMapSize;
 		Params->NormalDecodeMode = NormalDecodeMode;
 		Params->HasGBufferC = GBufferCTex ? 1u : 0u;
@@ -1163,16 +1333,18 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 	ViewHist.LastViewSize = ViewSize;
 	ViewHist.LastGIMapSize = GIMapSize;
 	ViewHist.LastProbeGridSize = ProbeGridSize;
+	ViewHist.LastAtlasGridSize = ProbeAtlasGridSize;
 	ViewHist.bLastL1SH = bUseL1SH;
 	ViewHist.bLastOcta = bUseOcta;
+	ViewHist.bLastAdaptiveProbes = bUseAdaptiveProbes;
 	ViewHist.PrevWorldToClip = WorldToClip;
 	ViewHist.bHasValidHistory = true;
 
 	GPUPool.LastViewSize = ViewSize;
-	GPUPool.LastProbeGridSize = ProbeGridSize;
+	GPUPool.LastProbeGridSize = ProbeAtlasGridSize;
 	uint64 ScreenProbeBytes =
 		CalcTexBytes(ProbePosDesc) + CalcTexBytes(ProbeNormDesc) + CalcTexBytes(ProbeIrrDesc) * 2 +
-		CalcTexBytes(ProbeRadDesc) + CalcTexBytes(IndirectDesc) + CalcTexBytes(HistoryDesc);
+		CalcTexBytes(ProbeRadDesc) + CalcTexBytes(IndirectDesc) + CalcTexBytes(HistoryDesc) + AdaptiveBufferBytes;
 	if (bUseL1SH)
 	{
 		ScreenProbeBytes += CalcTexBytes(ProbeSHDesc) * 3 * 3 + CalcTexBytes(MipSHDesc) * 3;

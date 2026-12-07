@@ -95,6 +95,10 @@ TAutoConsoleVariable<int32> CVarBrickGIOctaStochastic(
 	TEXT("r.BrickGI.OctaStochastic"), 0,
 	TEXT("Spec 004 Lumen-inspired opt: 0=deterministic 3x3 (<=9-tap) Octa integrate, 1=Lumen-style 2x2 stochastic 1-probe (1-tap) Octa integrate."), ECVF_RenderThreadSafe);
 
+TAutoConsoleVariable<int32> CVarBrickGIAdaptiveProbes(
+	TEXT("r.BrickGI.AdaptiveProbes"), 0,
+	TEXT("Spec 005 Lumen-inspired Mobile Adaptive Screen Probes: 0=uniform 80x45 grid only, 1=reserve +25% adaptive slots below uniform atlas via 1D buffer atomics + DispatchIndirect."), ECVF_RenderThreadSafe);
+
 TAutoConsoleVariable<int32> CVarBrickGIUniformSampling(
 	TEXT("r.BrickGI.UniformSampling"), 0,
 	TEXT("Diagnostic (Spec 004): 1 = scalar Screen Probes trace with uniform hemisphere sampling + explicit cosine weights instead of cosine importance sampling."), ECVF_RenderThreadSafe);

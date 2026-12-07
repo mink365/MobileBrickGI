@@ -12,11 +12,13 @@ struct FBrickGIViewHistory
 	FIntPoint LastViewSize = FIntPoint::ZeroValue;
 	FIntPoint LastGIMapSize = FIntPoint::ZeroValue;
 	FIntPoint LastProbeGridSize = FIntPoint::ZeroValue;
+	FIntPoint LastAtlasGridSize = FIntPoint::ZeroValue;
 	FMatrix44f PrevWorldToClip = FMatrix44f::Identity;
 	uint32 RenderFrameCounter = 0;
 	bool bHasValidHistory = false;
 	bool bLastL1SH = false;
 	bool bLastOcta = false;
+	bool bLastAdaptiveProbes = false;
 
 	TRefCountPtr<IPooledRenderTarget> PrevProbeWorldPosDepth;
 	TRefCountPtr<IPooledRenderTarget> PrevProbeNormalState;

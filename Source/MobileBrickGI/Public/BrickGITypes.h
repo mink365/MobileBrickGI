@@ -147,4 +147,5 @@ extern TAutoConsoleVariable<int32> CVarBrickGIOcta;
 extern TAutoConsoleVariable<float> CVarBrickGIOctaTemporalAlpha;
 extern TAutoConsoleVariable<int32> CVarBrickGIOctaSHConv;
 extern TAutoConsoleVariable<int32> CVarBrickGIOctaStochastic;
+extern TAutoConsoleVariable<int32> CVarBrickGIAdaptiveProbes;
 extern TAutoConsoleVariable<int32> CVarBrickGIUniformSampling;

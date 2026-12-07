@@ -274,6 +274,73 @@ public:
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
 };
 
+// Spec 005: Lumen-inspired Mobile Adaptive Screen Probes (1D Buffer atomics -> 100% ES3_1 / Vulkan / SM6 safe)
+class FAdaptiveProbeMarkCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FAdaptiveProbeMarkCS);
+	SHADER_USE_PARAMETER_STRUCT(FAdaptiveProbeMarkCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, GBufferATex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, RWAdaptiveMarkMask)
+		SHADER_PARAMETER(FMatrix44f, ClipToWorld)
+		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
+		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
+		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+		SHADER_PARAMETER(uint32, NormalDecodeMode)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FAdaptiveProbeSpawnCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FAdaptiveProbeSpawnCS);
+	SHADER_USE_PARAMETER_STRUCT(FAdaptiveProbeSpawnCS, FGlobalShader);
+
+	// 6 UAVs total (safely <= 8 ES3_1 UAV limit); 1 thread per uniform tile -> register dedup + single global atomic!
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, GBufferATex)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, AdaptiveMarkMaskSRV)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeWorldPosDepth)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeNormalState)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, RWAdaptiveProbeCount)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, RWAdaptiveProbeScreenPos)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, RWTileAdaptiveHeader)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, RWTileAdaptiveIndices)
+		SHADER_PARAMETER(FMatrix44f, ClipToWorld)
+		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
+		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
+		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+		SHADER_PARAMETER(uint32, MaxAdaptiveProbes)
+		SHADER_PARAMETER(uint32, NormalDecodeMode)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FSetupAdaptiveProbeIndirectArgsCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FSetupAdaptiveProbeIndirectArgsCS);
+	SHADER_USE_PARAMETER_STRUCT(FSetupAdaptiveProbeIndirectArgsCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, AdaptiveProbeCountSRV)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, RWProbeIndirectArgs)
+		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+		SHADER_PARAMETER(uint32, MaxAdaptiveProbes)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
 class FReprojectScreenProbesCS : public FGlobalShader
 {
 public:
@@ -284,6 +351,7 @@ public:
 	using FPermutationDomain = TShaderPermutationDomain<FUseL1SHDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, PrevProbeWorldPosDepthTex)
@@ -292,6 +360,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, PrevProbeSH_RTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, PrevProbeSH_GTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, PrevProbeSH_BTex)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, AdaptiveProbeCountSRV)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeNormalState)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWProbeIrradiance)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeSH_R)
@@ -300,6 +369,8 @@ public:
 		SHADER_PARAMETER(FMatrix44f, WorldToPrevClip)
 		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+		SHADER_PARAMETER(FIntPoint, ProbeAtlasGridSize)
+		SHADER_PARAMETER(uint32, MaxAdaptiveProbes)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -319,6 +390,7 @@ public:
 	using FPermutationDomain = TShaderPermutationDomain<FUseVoxelRTHDDADim, FUseL1SHDim, FUseOctaDim, FUseOctaSHConvDim, FUseUniformDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, ProbeIrradianceReprojTex)
@@ -326,6 +398,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSHReproj_RTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSHReproj_GTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSHReproj_BTex)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, AdaptiveProbeCountSRV)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickGroupBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint2>, BrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
@@ -340,6 +413,8 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeSH_G)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeSH_B)
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+		SHADER_PARAMETER(FIntPoint, ProbeAtlasGridSize)
+		SHADER_PARAMETER(uint32, MaxAdaptiveProbes)
 		SHADER_PARAMETER(FVector3f, WorldOriginCm)
 		SHADER_PARAMETER(float, VoxelSizeCm)
 		SHADER_PARAMETER(FVector3f, SkyAmbientColor)
@@ -371,15 +446,19 @@ public:
 	SHADER_USE_PARAMETER_STRUCT(FOctaReprojectCS, FGlobalShader);
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, PrevProbeWorldPosDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, PrevProbeNormalStateTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, PrevOctaTex)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, AdaptiveProbeCountSRV)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWOctaReproj)
 		SHADER_PARAMETER(FMatrix44f, WorldToPrevClip)
 		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+		SHADER_PARAMETER(FIntPoint, ProbeAtlasGridSize)
+		SHADER_PARAMETER(uint32, MaxAdaptiveProbes)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -393,11 +472,17 @@ public:
 	SHADER_USE_PARAMETER_STRUCT(FOctaFilterCS, FGlobalShader);
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, OctaTemporalTex)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, AdaptiveProbeCountSRV)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, AdaptiveProbeScreenPosSRV)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWOctaFiltered)
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+		SHADER_PARAMETER(FIntPoint, ProbeAtlasGridSize)
+		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
+		SHADER_PARAMETER(uint32, MaxAdaptiveProbes)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -413,17 +498,23 @@ public:
 	using FPermutationDomain = TShaderPermutationDomain<FUseL1SHDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, ProbeIrradianceTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSH_RTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSH_GTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSH_BTex)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, AdaptiveProbeCountSRV)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, AdaptiveProbeScreenPosSRV)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWProbeIrradianceFiltered)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeSHFiltered_R)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeSHFiltered_G)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeSHFiltered_B)
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+		SHADER_PARAMETER(FIntPoint, ProbeAtlasGridSize)
+		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
+		SHADER_PARAMETER(uint32, MaxAdaptiveProbes)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -466,7 +557,8 @@ public:
 	class FUseL1SHDim : SHADER_PERMUTATION_BOOL("BRICKGI_L1_SH");
 	class FUseOctaDim : SHADER_PERMUTATION_BOOL("BRICKGI_OCTA");
 	class FUseOctaStochasticDim : SHADER_PERMUTATION_BOOL("BRICKGI_OCTA_STOCHASTIC");
-	using FPermutationDomain = TShaderPermutationDomain<FUseL1SHDim, FUseOctaDim, FUseOctaStochasticDim>;
+	class FUseAdaptiveProbesDim : SHADER_PERMUTATION_BOOL("BRICKGI_ADAPTIVE_PROBES");
+	using FPermutationDomain = TShaderPermutationDomain<FUseL1SHDim, FUseOctaDim, FUseOctaStochasticDim, FUseAdaptiveProbesDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
@@ -484,6 +576,9 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSHMip_RTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSHMip_GTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSHMip_BTex)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, TileAdaptiveHeaderSRV)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, TileAdaptiveIndicesSRV)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, AdaptiveProbeScreenPosSRV)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint2>, BrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickMappingAtlas)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesLighting)
@@ -493,6 +588,7 @@ public:
 		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
 		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+		SHADER_PARAMETER(FIntPoint, ProbeAtlasGridSize)
 		SHADER_PARAMETER(FIntPoint, GIMapSize)
 		SHADER_PARAMETER(uint32, HalfResShift)
 		SHADER_PARAMETER(FVector3f, WorldOriginCm)
@@ -584,6 +680,7 @@ public:
 		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
 		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+		SHADER_PARAMETER(FIntPoint, ProbeAtlasGridSize)
 		SHADER_PARAMETER(FIntPoint, GIMapSize)
 		SHADER_PARAMETER(uint32, NormalDecodeMode)
 		SHADER_PARAMETER(uint32, HasGBufferC)
