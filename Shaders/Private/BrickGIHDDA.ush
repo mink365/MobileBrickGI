@@ -1,0 +1,220 @@
+#pragma once
+#include "BrickGICommon.ush"
+
+// ============================================================================
+// BrickGIHDDA.ush:
+// Parametric 3-level Hierarchical DDA (BrickGroup 16m -> Brick 4m ->
+// VoxelGroup 1m -> Voxel 0.5m) using 64-bit BitMasks (uint2) + exact hit face
+// lookup into BrickVisFacesLightingAtlas (SIGGRAPH 2024 p.19-22 + NanoVDB HDDA).
+// ============================================================================
+
+struct FBrickGIHit
+{
+	bool   bHit;
+	float  HitDistCm;
+	uint2  VisFaceTexel;
+	uint   HitFaceIdx;
+	uint3  VoxelCoord;
+};
+
+uint2 LoadBrickGroupMask(Texture3D<uint> GroupBitMaskTex, uint3 GroupCoord)
+{
+	uint Lo = GroupBitMaskTex.Load(int4(GroupCoord.x, GroupCoord.y * 2u,      GroupCoord.z, 0));
+	uint Hi = GroupBitMaskTex.Load(int4(GroupCoord.x, GroupCoord.y * 2u + 1u, GroupCoord.z, 0));
+	return uint2(Lo, Hi);
+}
+
+uint2 LoadBrickMask(Texture2D<uint> BrickBitMaskTex, uint2 AtlasBias)
+{
+	uint Lo = BrickBitMaskTex.Load(int3(AtlasBias.x, AtlasBias.y * 2u,      0));
+	uint Hi = BrickBitMaskTex.Load(int3(AtlasBias.x, AtlasBias.y * 2u + 1u, 0));
+	return uint2(Lo, Hi);
+}
+
+// Compute exact face index (0..5) entered when crossing an axis boundary
+uint ComputeHitFaceIndex(uint StepAxis, float3 RayDir)
+{
+	if (StepAxis == 0u) return (RayDir.x > 0.0) ? 1u : 0u; // Entered -X or +X
+	if (StepAxis == 1u) return (RayDir.y > 0.0) ? 3u : 2u; // Entered -Y or +Y
+	return                     (RayDir.z > 0.0) ? 5u : 4u; // Entered -Z or +Z
+}
+
+// Advance parametric ray t to next cell boundary of size CellSize (in voxel units)
+void AdvanceHDDACell(
+	float3 OriginV,
+	float3 RayDir,
+	float3 InvDir,
+	float  CellSize,
+	inout float T,
+	out uint OutStepAxis)
+{
+	float3 P = OriginV + RayDir * T;
+	float3 CellMin = floor(P / CellSize) * CellSize;
+	float3 NextBound = CellMin + float3(
+		RayDir.x >= 0.0 ? CellSize : 0.0,
+		RayDir.y >= 0.0 ? CellSize : 0.0,
+		RayDir.z >= 0.0 ? CellSize : 0.0);
+
+	float3 TMax = (NextBound - OriginV) * InvDir;
+	// Guard against parallel rays (InvDir ~ huge)
+	if (abs(RayDir.x) < 1e-6) TMax.x = 1e30;
+	if (abs(RayDir.y) < 1e-6) TMax.y = 1e30;
+	if (abs(RayDir.z) < 1e-6) TMax.z = 1e30;
+
+	if (TMax.x <= TMax.y && TMax.x <= TMax.z)
+	{
+		T = max(T + 0.01, TMax.x + 0.002);
+		OutStepAxis = 0u;
+	}
+	else if (TMax.y <= TMax.z)
+	{
+		T = max(T + 0.01, TMax.y + 0.002);
+		OutStepAxis = 1u;
+	}
+	else
+	{
+		T = max(T + 0.01, TMax.z + 0.002);
+		OutStepAxis = 2u;
+	}
+}
+
+FBrickGIHit TraceBrickHDDA(
+	float3 WorldOriginRayCm,
+	float3 RayDir,
+	float  MaxDistCm,
+	float3 WorldBoxOriginCm,
+	float  VoxelSizeCm,
+	uint   MaxSteps,
+	Texture3D<uint>   BrickGroupBitMaskTex,
+	Texture3D<uint2>  BrickTextureTex,
+	Texture2D<uint>   BrickBitMaskTex,
+	Texture3D<float>  BrickOpacityAtlasTex,
+	Texture3D<uint>   BrickMappingAtlasTex)
+{
+	FBrickGIHit Result;
+	Result.bHit = false;
+	Result.HitDistCm = MaxDistCm;
+	Result.VisFaceTexel = uint2(0, 0);
+	Result.HitFaceIdx = 0u;
+	Result.VoxelCoord = uint3(0, 0, 0);
+
+	const float3 WorldVoxelDim = float3(
+		float(WORLD_BRICKS_XY * BRICK_VOXEL_DIM),
+		float(WORLD_BRICKS_XY * BRICK_VOXEL_DIM),
+		float(WORLD_BRICKS_Z  * BRICK_VOXEL_DIM));
+
+	float InvVoxelSize = 1.0 / VoxelSizeCm;
+	float3 OriginV = (WorldOriginRayCm - WorldBoxOriginCm) * InvVoxelSize;
+	float  MaxTV   = MaxDistCm * InvVoxelSize;
+
+	float3 SafeDir = float3(
+		abs(RayDir.x) < 1e-6 ? (RayDir.x >= 0.0 ? 1e-6 : -1e-6) : RayDir.x,
+		abs(RayDir.y) < 1e-6 ? (RayDir.y >= 0.0 ? 1e-6 : -1e-6) : RayDir.y,
+		abs(RayDir.z) < 1e-6 ? (RayDir.z >= 0.0 ? 1e-6 : -1e-6) : RayDir.z);
+	float3 InvDir = 1.0 / SafeDir;
+
+	// Intersect ray with world AABB [0, WorldVoxelDim]
+	float3 t0 = (0.0 - OriginV) * InvDir;
+	float3 t1 = (WorldVoxelDim - OriginV) * InvDir;
+	float3 tMin3 = min(t0, t1);
+	float3 tMax3 = max(t0, t1);
+	float tEnter = max(0.0, max(tMin3.x, max(tMin3.y, tMin3.z)));
+	float tExit  = min(MaxTV, min(tMax3.x, min(tMax3.y, tMax3.z)));
+
+	if (tEnter >= tExit)
+	{
+		return Result;
+	}
+
+	float T = tEnter + 0.002;
+	// Initial dominant axis fallback in case ray starts immediately inside a solid voxel
+	uint LastStepAxis = (abs(RayDir.x) >= abs(RayDir.y) && abs(RayDir.x) >= abs(RayDir.z)) ? 0u :
+	                    (abs(RayDir.y) >= abs(RayDir.z) ? 1u : 2u);
+
+	[loop]
+	for (uint Step = 0u; Step < MaxSteps && T < tExit; ++Step)
+	{
+		float3 P = OriginV + RayDir * T;
+		int3 VoxelI = int3(floor(P));
+		if (any(VoxelI < 0) || any(VoxelI >= int3(WorldVoxelDim)))
+		{
+			break;
+		}
+		uint3 VoxelU = uint3(VoxelI);
+
+		// Level 2: BrickGroup (32 voxels = 16m)
+		uint3 GroupCoord = VoxelU >> 5u;
+		uint2 GroupMask  = LoadBrickGroupMask(BrickGroupBitMaskTex, GroupCoord);
+		if (!AnyBit64(GroupMask))
+		{
+			AdvanceHDDACell(OriginV, RayDir, InvDir, 32.0, T, LastStepAxis);
+			continue;
+		}
+
+		// Level 1: Brick (8 voxels = 4m)
+		uint3 BrickCoord = VoxelU >> 3u;
+		uint3 InGroup    = BrickCoord & 3u;
+		uint  BrickBit   = InGroup.x + (InGroup.y << 2u) + (InGroup.z << 4u);
+		if (!TestBit64(GroupMask, BrickBit))
+		{
+			AdvanceHDDACell(OriginV, RayDir, InvDir, 8.0, T, LastStepAxis);
+			continue;
+		}
+
+		uint2 AtlasBias = BrickTextureTex.Load(int4(BrickCoord, 0));
+		if (AtlasBias.x >= MAPPING_ATLAS_BRICKS_X || AtlasBias.y >= MAPPING_ATLAS_BRICKS_Y)
+		{
+			AdvanceHDDACell(OriginV, RayDir, InvDir, 8.0, T, LastStepAxis);
+			continue;
+		}
+
+		uint2 BrickMask = LoadBrickMask(BrickBitMaskTex, AtlasBias);
+		if (!AnyBit64(BrickMask))
+		{
+			AdvanceHDDACell(OriginV, RayDir, InvDir, 8.0, T, LastStepAxis);
+			continue;
+		}
+
+		// Level 0.5: VoxelGroup (2 voxels = 1m)
+		uint3 LocalVoxel = VoxelU & 7u;
+		uint3 VoxelGroup = LocalVoxel >> 1u;
+		uint  VGMaskBit  = VoxelGroup.x + (VoxelGroup.y << 2u) + (VoxelGroup.z << 4u);
+		if (!TestBit64(BrickMask, VGMaskBit))
+		{
+			AdvanceHDDACell(OriginV, RayDir, InvDir, 2.0, T, LastStepAxis);
+			continue;
+		}
+
+		// Level 0: Voxel (1 voxel = 0.5m)
+		uint3 AtlasVoxelCoord = uint3(AtlasBias.x * BRICK_VOXEL_DIM + LocalVoxel.x,
+		                              AtlasBias.y * BRICK_VOXEL_DIM + LocalVoxel.y,
+		                              LocalVoxel.z);
+		float Opacity = BrickOpacityAtlasTex.Load(int4(AtlasVoxelCoord, 0));
+		if (Opacity > 0.5)
+		{
+			uint PackedMap = BrickMappingAtlasTex.Load(int4(AtlasVoxelCoord, 0));
+			uint HitFace   = ComputeHitFaceIndex(LastStepAxis, RayDir);
+			uint2 VisTexel;
+			if (ResolveVisFaceTexel(PackedMap, HitFace, VisTexel))
+			{
+				Result.bHit         = true;
+				Result.HitDistCm    = T * VoxelSizeCm;
+				Result.VisFaceTexel = VisTexel;
+				Result.HitFaceIdx   = HitFace;
+				Result.VoxelCoord   = VoxelU;
+				return Result;
+			}
+			// Solid interior voxel without visible faces still blocks light!
+			Result.bHit         = true;
+			Result.HitDistCm    = T * VoxelSizeCm;
+			Result.VisFaceTexel = uint2(0xFFFFu, 0xFFFFu);
+			Result.HitFaceIdx   = HitFace;
+			Result.VoxelCoord   = VoxelU;
+			return Result;
+		}
+
+		AdvanceHDDACell(OriginV, RayDir, InvDir, 1.0, T, LastStepAxis);
+	}
+
+	return Result;
+}

@@ -1,0 +1,171 @@
+#include "/Engine/Public/Platform.ush"
+#include "BrickGICommon.ush"
+
+// ============================================================================
+// BrickVoxelizeTrianglesCS:
+// Conservative GPU Compute triangle-AABB voxelizer into 6 directional faces.
+// Works identically on Mobile ES3_1 / Vulkan / Metal / D3D12 with zero GS dependency
+// and populates all 6 faces including completely off-screen / occluded surfaces.
+// ============================================================================
+
+StructuredBuffer<FBrickGIDispatchBrickGPU> DispatchBricks;
+StructuredBuffer<FBrickGITriangleGPU> VoxelizerTriangles;
+RWStructuredBuffer<FTempVoxelFace> RWTempBrickFaces;
+
+float3 WorldOriginCm;
+float  VoxelSizeCm;
+uint   NumDispatchBricks;
+
+bool AxisTest(float3 Axis, float3 V0, float3 V1, float3 V2, float3 HalfExtent)
+{
+	float p0 = dot(V0, Axis);
+	float p1 = dot(V1, Axis);
+	float p2 = dot(V2, Axis);
+	float r  = HalfExtent.x * abs(Axis.x) + HalfExtent.y * abs(Axis.y) + HalfExtent.z * abs(Axis.z);
+	float mn = min(p0, min(p1, p2));
+	float mx = max(p0, max(p1, p2));
+	return !(mn > r || mx < -r);
+}
+
+// Conservative Akenine-Moller Triangle-AABB intersection test
+bool TriangleIntersectsAABB(float3 V0, float3 V1, float3 V2, float3 BoxCenter, float3 HalfExtent)
+{
+	float3 a = V0 - BoxCenter;
+	float3 b = V1 - BoxCenter;
+	float3 c = V2 - BoxCenter;
+
+	// 1. AABB face axes (X, Y, Z)
+	float3 triMin = min(a, min(b, c));
+	float3 triMax = max(a, max(b, c));
+	if (any(triMin > HalfExtent) || any(triMax < -HalfExtent))
+	{
+		return false;
+	}
+
+	// 2. Triangle plane normal
+	float3 e0 = b - a;
+	float3 e1 = c - b;
+	float3 e2 = a - c;
+	float3 n  = cross(e0, e1);
+	if (!AxisTest(n, a, b, c, HalfExtent))
+	{
+		return false;
+	}
+
+	// 3. 9 cross-product axes
+	if (!AxisTest(float3(0.0, -e0.z,  e0.y), a, b, c, HalfExtent)) return false;
+	if (!AxisTest(float3(0.0, -e1.z,  e1.y), a, b, c, HalfExtent)) return false;
+	if (!AxisTest(float3(0.0, -e2.z,  e2.y), a, b, c, HalfExtent)) return false;
+
+	if (!AxisTest(float3( e0.z, 0.0, -e0.x), a, b, c, HalfExtent)) return false;
+	if (!AxisTest(float3( e1.z, 0.0, -e1.x), a, b, c, HalfExtent)) return false;
+	if (!AxisTest(float3( e2.z, 0.0, -e2.x), a, b, c, HalfExtent)) return false;
+
+	if (!AxisTest(float3(-e0.y,  e0.x, 0.0), a, b, c, HalfExtent)) return false;
+	if (!AxisTest(float3(-e1.y,  e1.x, 0.0), a, b, c, HalfExtent)) return false;
+	if (!AxisTest(float3(-e2.y,  e2.x, 0.0), a, b, c, HalfExtent)) return false;
+
+	return true;
+}
+
+// Dispatch: (2, 2, 2 * NumDispatchBricks) with [numthreads(4, 4, 4)] -> 8x8x8 voxels per brick
+[numthreads(4, 4, 4)]
+void BrickVoxelizeTrianglesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint BrickIdx = DispatchThreadId.z >> 3u;
+	if (BrickIdx >= NumDispatchBricks)
+	{
+		return;
+	}
+
+	uint3 LocalVoxel = uint3(DispatchThreadId.x, DispatchThreadId.y, DispatchThreadId.z & 7u);
+	FBrickGIDispatchBrickGPU Cmd = DispatchBricks[BrickIdx];
+
+	float BrickSizeCm = VoxelSizeCm * float(BRICK_VOXEL_DIM);
+	float3 BrickMinCm = WorldOriginCm + float3(Cmd.BrickCoord) * BrickSizeCm;
+	float3 VoxelCenter = BrickMinCm + (float3(LocalVoxel) + 0.5) * VoxelSizeCm;
+	// Tight half-extent (0.4995) + 2% inward normal bias guarantees axis-aligned 1-voxel walls on
+	// exact 50cm grid boundaries assign deterministically to their solid voxel ONLY (zero bloat into
+	// adjacent air voxels, zero false FixHoles occlusion, and strict 0.5m thin-wall isolation).
+	float3 HalfExtent = float3(VoxelSizeCm * 0.4995, VoxelSizeCm * 0.4995, VoxelSizeCm * 0.4995);
+	float  InwardBias = VoxelSizeCm * 0.02;
+
+	float3 FaceAlbedoSum[6];
+	float3 FaceNormalSum[6];
+	float3 FaceEmissiveSum[6];
+	float  FaceWeightSum[6];
+
+	[unroll]
+	for (uint f = 0u; f < 6u; ++f)
+	{
+		FaceAlbedoSum[f]   = float3(0.0, 0.0, 0.0);
+		FaceNormalSum[f]   = float3(0.0, 0.0, 0.0);
+		FaceEmissiveSum[f] = float3(0.0, 0.0, 0.0);
+		FaceWeightSum[f]   = 0.0;
+	}
+
+	for (uint t = 0u; t < Cmd.TriCount; ++t)
+	{
+		FBrickGITriangleGPU Tri = VoxelizerTriangles[Cmd.TriStart + t];
+		float3 V0 = Tri.V0_AlbedoR.xyz;
+		float3 V1 = Tri.V1_AlbedoG.xyz;
+		float3 V2 = Tri.V2_AlbedoB.xyz;
+
+		// UE uses left-handed CW front faces -> cross(V2 - V0, V1 - V0) points outward
+		float3 RawNormal = cross(V2 - V0, V1 - V0);
+		float Area2 = length(RawNormal);
+		if (Area2 < 1e-4)
+		{
+			continue;
+		}
+		float3 TriNormal = RawNormal / Area2;
+
+		float3 Shift = -TriNormal * InwardBias;
+		if (!TriangleIntersectsAABB(V0 + Shift, V1 + Shift, V2 + Shift, VoxelCenter, HalfExtent))
+		{
+			continue;
+		}
+		float3 Albedo    = float3(Tri.V0_AlbedoR.w, Tri.V1_AlbedoG.w, Tri.V2_AlbedoB.w);
+		float3 Emissive  = Tri.Emissive_Opacity.xyz;
+		float  Opacity   = Tri.Emissive_Opacity.w;
+
+		// Distribute triangle contribution into all matching directional voxel faces
+		// Positive dot ensures front & back faces of a thin wall inside one voxel stay completely isolated!
+		[unroll]
+		for (uint f = 0u; f < 6u; ++f)
+		{
+			float Alignment = dot(TriNormal, kFaceNormals[f]);
+			if (Alignment > 0.25)
+			{
+				float w = Alignment * Opacity;
+				FaceAlbedoSum[f]   += Albedo * w;
+				FaceNormalSum[f]   += TriNormal * w;
+				FaceEmissiveSum[f] += Emissive * w;
+				FaceWeightSum[f]   += w;
+			}
+		}
+	}
+
+	uint VoxelFlat = LocalVoxel.x + (LocalVoxel.y << 3u) + (LocalVoxel.z << 6u);
+	uint BaseFaceOut = (BrickIdx * 512u + VoxelFlat) * 6u;
+
+	[unroll]
+	for (uint f = 0u; f < 6u; ++f)
+	{
+		FTempVoxelFace OutFace;
+		if (FaceWeightSum[f] > 1e-4)
+		{
+			float InvW = 1.0 / FaceWeightSum[f];
+			OutFace.AlbedoOpacity  = float4(FaceAlbedoSum[f] * InvW, 1.0);
+			OutFace.NormalEmissive = float4(normalize(FaceNormalSum[f]), 0.0);
+			OutFace.EmissivePad    = float4(FaceEmissiveSum[f] * InvW, 1.0);
+		}
+		else
+		{
+			OutFace.AlbedoOpacity  = float4(0.0, 0.0, 0.0, 0.0);
+			OutFace.NormalEmissive = float4(kFaceNormals[f], 0.0);
+			OutFace.EmissivePad    = float4(0.0, 0.0, 0.0, 0.0);
+		}
+		RWTempBrickFaces[BaseFaceOut + f] = OutFace;
+	}
+}

@@ -1,0 +1,187 @@
+#include "/Engine/Public/Platform.ush"
+#include "BrickGIHDDA.ush"
+
+// ============================================================================
+// BrickDirectLighting.usf (SIGGRAPH 2024 p.16-17):
+// 1. BrickCompactLightingFacesCS: Compacts all valid visible faces of k bricks
+//    into RWLightingFacesBuffer for 100% GPU thread utilization.
+// 2. BrickBuildIndirectArgsCS: Builds DispatchIndirect args.
+// 3. BrickDirectLightingCS: Evaluates direct light per face with HDDA ShadowRay.
+// ============================================================================
+
+StructuredBuffer<FBrickGIDispatchBrickGPU> LightingBricks;
+Texture3D<uint>   BrickMappingAtlas;
+Texture3D<float>  BrickOpacityAtlas;
+Texture3D<uint>   BrickGroupBitMask;
+Texture3D<uint2>  BrickTexture;
+Texture2D<uint>   BrickBitMask;
+Texture2D<uint>   BrickVisFacesAlbedo;
+Texture2D<uint>   BrickVisFacesNormal;
+Texture2D<float3> BrickVisFacesEmissive;
+
+StructuredBuffer<FBrickGILightGPU> SceneLights;
+
+RWStructuredBuffer<FLightingFaceItem> RWLightingFaces;
+RWBuffer<uint>    RWLightingFaceCounter;
+RWBuffer<uint>    RWIndirectDispatchArgs;
+RWTexture2D<float3> RWBrickVisFacesDirect;
+
+float3 WorldOriginCm;
+float  VoxelSizeCm;
+uint   NumLightingBricks;
+uint   MaxLightingFaces;
+uint   NumLights;
+
+[numthreads(4, 4, 4)]
+void BrickCompactLightingFacesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint BrickIdx = DispatchThreadId.z >> 3u;
+	if (BrickIdx >= NumLightingBricks)
+	{
+		return;
+	}
+
+	uint3 LocalVoxel = uint3(DispatchThreadId.x, DispatchThreadId.y, DispatchThreadId.z & 7u);
+	FBrickGIDispatchBrickGPU Cmd = LightingBricks[BrickIdx];
+	uint2 AtlasBias = uint2(Cmd.AtlasBiasPacked & 0xFFFFu, (Cmd.AtlasBiasPacked >> 16u) & 0xFFFFu);
+	uint3 AtlasVoxel = uint3(AtlasBias.x * BRICK_VOXEL_DIM + LocalVoxel.x,
+	                         AtlasBias.y * BRICK_VOXEL_DIM + LocalVoxel.y,
+	                         LocalVoxel.z);
+
+	uint PackedMap = BrickMappingAtlas.Load(int4(AtlasVoxel, 0));
+	uint XBias, YBias, FaceBit;
+	UnpackBrickMapping(PackedMap, XBias, YBias, FaceBit);
+	if (FaceBit == 0u)
+	{
+		return;
+	}
+
+	uint NumFaces = countbits(FaceBit);
+	uint BaseIdx = 0u;
+	InterlockedAdd(RWLightingFaceCounter[0], NumFaces, BaseIdx);
+	if (BaseIdx + NumFaces > MaxLightingFaces)
+	{
+		return;
+	}
+
+	uint PackedBrick = uint(Cmd.BrickCoord.x) | (uint(Cmd.BrickCoord.y) << 8u) | (uint(Cmd.BrickCoord.z) << 16u);
+	uint PackedLocal = LocalVoxel.x | (LocalVoxel.y << 4u) | (LocalVoxel.z << 8u);
+
+	uint WriteCursor = 0u;
+	[unroll]
+	for (uint f = 0u; f < 6u; ++f)
+	{
+		if ((FaceBit & (1u << f)) != 0u)
+		{
+			uint2 Texel;
+			ResolveVisFaceTexel(PackedMap, f, Texel);
+			FLightingFaceItem Item;
+			Item.PackedVoxelCoord = PackedLocal;
+			Item.VisFaceXY        = Texel.x | (Texel.y << 16u);
+			Item.FaceIndex        = f;
+			Item.BrickCoordPacked = PackedBrick;
+			RWLightingFaces[BaseIdx + WriteCursor] = Item;
+			WriteCursor += 1u;
+		}
+	}
+}
+
+[numthreads(1, 1, 1)]
+void BrickBuildIndirectArgsCS()
+{
+	uint TotalFaces = min(RWLightingFaceCounter[0], MaxLightingFaces);
+	RWIndirectDispatchArgs[0] = (TotalFaces + 63u) >> 6u;
+	RWIndirectDispatchArgs[1] = 1u;
+	RWIndirectDispatchArgs[2] = 1u;
+}
+
+StructuredBuffer<FLightingFaceItem> LightingFacesSRV;
+Buffer<uint> LightingFaceCounterSRV;
+
+[numthreads(64, 1, 1)]
+void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint TotalFaces = min(LightingFaceCounterSRV[0], MaxLightingFaces);
+	uint Idx = DispatchThreadId.x;
+	if (Idx >= TotalFaces)
+	{
+		return;
+	}
+
+	FLightingFaceItem Item = LightingFacesSRV[Idx];
+	uint2 Texel = uint2(Item.VisFaceXY & 0xFFFFu, (Item.VisFaceXY >> 16u) & 0xFFFFu);
+	uint3 BrickCoord = uint3(Item.BrickCoordPacked & 0xFFu,
+	                         (Item.BrickCoordPacked >> 8u) & 0xFFu,
+	                         (Item.BrickCoordPacked >> 16u) & 0xFFu);
+	uint3 LocalVoxel = uint3(Item.PackedVoxelCoord & 0xFu,
+	                         (Item.PackedVoxelCoord >> 4u) & 0xFu,
+	                         (Item.PackedVoxelCoord >> 8u) & 0xFu);
+
+	uint3 GlobalVoxel = BrickCoord * BRICK_VOXEL_DIM + LocalVoxel;
+	float3 VoxelCenterCm = WorldOriginCm + (float3(GlobalVoxel) + 0.5) * VoxelSizeCm;
+
+	float3 Albedo   = UnpackRGBA8(BrickVisFacesAlbedo.Load(int3(Texel, 0))).rgb;
+	float3 Normal   = UnpackNormalU32(BrickVisFacesNormal.Load(int3(Texel, 0)));
+	float3 Emissive = BrickVisFacesEmissive.Load(int3(Texel, 0));
+	float3 FaceDir  = kFaceNormals[Item.FaceIndex];
+
+	// Offset ray start outward along face axis to avoid self-intersection inside the voxel (SIGGRAPH 2024 p.19)
+	float3 RayOrigin = VoxelCenterCm + FaceDir * (VoxelSizeCm * 0.62);
+
+	float3 DirectRadiance = float3(0.0, 0.0, 0.0);
+
+	for (uint li = 0u; li < NumLights; ++li)
+	{
+		FBrickGILightGPU Light = SceneLights[li];
+		uint LightType = uint(Light.Color_Type.w + 0.5);
+		float3 L;
+		float MaxDist = 12000.0; // 120m directional shadow trace
+		float Atten = 1.0;
+
+		if (LightType == 0u)
+		{
+			// Directional sun light
+			L = normalize(Light.Position_Radius.xyz);
+		}
+		else
+		{
+			float3 ToLight = Light.Position_Radius.xyz - RayOrigin;
+			float Dist = length(ToLight);
+			float Radius = max(Light.Position_Radius.w, 1.0);
+			if (Dist >= Radius || Dist < 1.0)
+			{
+				continue;
+			}
+			L = ToLight / Dist;
+			MaxDist = max(Dist - VoxelSizeCm * 0.5, 1.0);
+			float Falloff = saturate(1.0 - (Dist / Radius));
+			Atten = (Falloff * Falloff) / (1.0 + (Dist * 0.01) * (Dist * 0.01));
+
+			if (LightType == 2u)
+			{
+				float CosAng = dot(-L, normalize(Light.Direction_CosOuter.xyz));
+				float CosOuter = Light.Direction_CosOuter.w;
+				Atten *= smoothstep(CosOuter, min(CosOuter + 0.15, 0.999), CosAng);
+			}
+		}
+
+		float NdotL = max(dot(Normal, L), 0.0);
+		// Also enforce hemisphere alignment with the voxel face normal to prevent back-face lighting leaks
+		if (NdotL <= 0.001 || dot(FaceDir, L) <= -0.15 || Atten <= 0.0001)
+		{
+			continue;
+		}
+
+		FBrickGIHit ShadowHit = TraceBrickHDDA(
+			RayOrigin, L, MaxDist,
+			WorldOriginCm, VoxelSizeCm, 48u,
+			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickOpacityAtlas, BrickMappingAtlas);
+
+		if (!ShadowHit.bHit)
+		{
+			DirectRadiance += (Albedo * (1.0 / 3.14159265)) * Light.Color_Type.rgb * (NdotL * Atten);
+		}
+	}
+
+	RWBrickVisFacesDirect[Texel] = Emissive + DirectRadiance;
+}

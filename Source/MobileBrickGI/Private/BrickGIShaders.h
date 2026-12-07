@@ -1,0 +1,428 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "GlobalShader.h"
+#include "ShaderParameterStruct.h"
+#include "RenderGraphUtils.h"
+#include "BrickGITypes.h"
+
+class FBrickVoxelizeTrianglesCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickVoxelizeTrianglesCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickVoxelizeTrianglesCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FBrickGIDispatchBrickGPU>, DispatchBricks)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FBrickGITriangleGPU>, VoxelizerTriangles)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FTempVoxelFace>, RWTempBrickFaces)
+		SHADER_PARAMETER(FVector3f, WorldOriginCm)
+		SHADER_PARAMETER(float, VoxelSizeCm)
+		SHADER_PARAMETER(uint32, NumDispatchBricks)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FBrickFixHolesCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickFixHolesCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickFixHolesCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FTempVoxelFace>, TempBrickFacesIn)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FTempVoxelFace>, RWTempBrickFacesOut)
+		SHADER_PARAMETER(uint32, NumDispatchBricks)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FBrickPrepareCompactCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickPrepareCompactCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickPrepareCompactCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FBrickGIDispatchBrickGPU>, DispatchBricks)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint32>, RWBrickPageCursor)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint2>, RWBrickTexture)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint32>, RWBrickGroupBitMask)
+		SHADER_PARAMETER(uint32, NumDispatchBricks)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FBrickVisFaceCompactCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickVisFaceCompactCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickVisFaceCompactCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FBrickGIDispatchBrickGPU>, DispatchBricks)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FTempVoxelFace>, TempBrickFaces)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint32>, BrickPageTable)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint32>, RWBrickPageCursor)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<float>, RWBrickOpacityAtlas)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint32>, RWBrickMappingAtlas)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickVisFacesAlbedo)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickVisFacesNormal)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWBrickVisFacesEmissive)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWBrickVisFacesLighting)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickBitMask)
+		SHADER_PARAMETER(uint32, NumDispatchBricks)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FBrickClearCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickClearCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickClearCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FBrickGIClearBrickGPU>, ClearBricks)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint2>, RWBrickTexture)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint32>, RWBrickGroupBitMask)
+		SHADER_PARAMETER(uint32, NumClearBricks)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FBrickReprojectTextureCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickReprojectTextureCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickReprojectTextureCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint2>, SrcBrickTexture)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint2>, DstBrickTexture)
+		SHADER_PARAMETER(FIntVector3, BrickShift)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FBrickReprojectGroupMaskCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickReprojectGroupMaskCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickReprojectGroupMaskCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, SrcBrickGroupBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint32>, DstBrickGroupBitMask)
+		SHADER_PARAMETER(FIntVector3, BrickShift)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FBrickCompactLightingFacesCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickCompactLightingFacesCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickCompactLightingFacesCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FBrickGIDispatchBrickGPU>, LightingBricks)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickMappingAtlas)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FLightingFaceItem>, RWLightingFaces)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint32>, RWLightingFaceCounter)
+		SHADER_PARAMETER(uint32, NumLightingBricks)
+		SHADER_PARAMETER(uint32, MaxLightingFaces)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FBrickBuildIndirectArgsCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickBuildIndirectArgsCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickBuildIndirectArgsCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint32>, RWLightingFaceCounter)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint32>, RWIndirectDispatchArgs)
+		SHADER_PARAMETER(uint32, MaxLightingFaces)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FBrickDirectLightingCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickDirectLightingCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickDirectLightingCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FLightingFaceItem>, LightingFacesSRV)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint32>, LightingFaceCounterSRV)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FBrickGILightGPU>, SceneLights)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickGroupBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint2>, BrickTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<float>, BrickOpacityAtlas)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickMappingAtlas)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVisFacesAlbedo)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVisFacesNormal)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesEmissive)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWBrickVisFacesDirect)
+		SHADER_PARAMETER(FVector3f, WorldOriginCm)
+		SHADER_PARAMETER(float, VoxelSizeCm)
+		SHADER_PARAMETER(uint32, MaxLightingFaces)
+		SHADER_PARAMETER(uint32, NumLights)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FBrickRadiosityCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickRadiosityCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickRadiosityCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FLightingFaceItem>, LightingFacesSRV)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint32>, LightingFaceCounterSRV)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickGroupBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint2>, BrickTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<float>, BrickOpacityAtlas)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickMappingAtlas)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVisFacesAlbedo)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVisFacesNormal)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesDirect)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesLightingPrev)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWBrickVisFacesLightingOut)
+		SHADER_PARAMETER(FVector3f, WorldOriginCm)
+		SHADER_PARAMETER(float, VoxelSizeCm)
+		SHADER_PARAMETER(FVector3f, SkyAmbientColor)
+		SHADER_PARAMETER(float, SkyIntensity)
+		SHADER_PARAMETER(uint32, MaxLightingFaces)
+		SHADER_PARAMETER(uint32, NumRadiosityRays)
+		SHADER_PARAMETER(uint32, EnableRadiosity)
+		SHADER_PARAMETER(uint32, FrameIndex)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FGenerateScreenProbesCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FGenerateScreenProbesCS);
+	SHADER_USE_PARAMETER_STRUCT(FGenerateScreenProbesCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, GBufferATex)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeWorldPosDepth)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeNormalState)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWProbeIrradiance)
+		SHADER_PARAMETER(FMatrix44f, ClipToWorld)
+		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
+		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
+		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+		SHADER_PARAMETER(uint32, NormalDecodeMode)
+		SHADER_PARAMETER(uint32, FrameIndex)
+		SHADER_PARAMETER(uint32, QuarterRate)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FReprojectScreenProbesCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FReprojectScreenProbesCS);
+	SHADER_USE_PARAMETER_STRUCT(FReprojectScreenProbesCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, PrevProbeWorldPosDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, PrevProbeNormalStateTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, PrevProbeIrradianceTex)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeNormalState)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWProbeIrradiance)
+		SHADER_PARAMETER(FMatrix44f, WorldToPrevClip)
+		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
+		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FTraceScreenProbesHDDACS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FTraceScreenProbesHDDACS);
+	SHADER_USE_PARAMETER_STRUCT(FTraceScreenProbesHDDACS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, ProbeIrradianceReprojTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickGroupBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint2>, BrickTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<float>, BrickOpacityAtlas)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickMappingAtlas)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesLighting)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWProbeRadianceAtlas)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWProbeIrradiance)
+		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+		SHADER_PARAMETER(FVector3f, WorldOriginCm)
+		SHADER_PARAMETER(float, VoxelSizeCm)
+		SHADER_PARAMETER(FVector3f, SkyAmbientColor)
+		SHADER_PARAMETER(float, SkyIntensity)
+		SHADER_PARAMETER(uint32, FrameIndex)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FFilterScreenProbesCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FFilterScreenProbesCS);
+	SHADER_USE_PARAMETER_STRUCT(FFilterScreenProbesCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, ProbeIrradianceTex)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWProbeIrradianceFiltered)
+		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FBuildScreenProbeMipmapCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBuildScreenProbeMipmapCS);
+	SHADER_USE_PARAMETER_STRUCT(FBuildScreenProbeMipmapCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, ProbeIrradianceTex)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWProbeIrradianceMip)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeWorldPosMip)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeNormalMip)
+		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FIntegrateScreenProbesCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FIntegrateScreenProbesCS);
+	SHADER_USE_PARAMETER_STRUCT(FIntegrateScreenProbesCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, GBufferATex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, ProbeIrradianceTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, ProbeIrradianceMipTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosMipTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalMipTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint2>, BrickTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickMappingAtlas)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesLighting)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVisFacesNormal)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWIndirectDiffuse)
+		SHADER_PARAMETER(FMatrix44f, ClipToWorld)
+		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
+		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
+		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+		SHADER_PARAMETER(FVector3f, WorldOriginCm)
+		SHADER_PARAMETER(float, VoxelSizeCm)
+		SHADER_PARAMETER(FVector3f, SkyAmbientColor)
+		SHADER_PARAMETER(float, SkyIntensity)
+		SHADER_PARAMETER(uint32, NormalDecodeMode)
+		SHADER_PARAMETER(uint32, DebugViewMode)
+		SHADER_PARAMETER(float, IndirectIntensity)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FTemporalDenoiseCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FTemporalDenoiseCS);
+	SHADER_USE_PARAMETER_STRUCT(FTemporalDenoiseCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, IndirectDiffuseTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, PrevIndirectHistoryTex)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWIndirectHistoryOut)
+		SHADER_PARAMETER_SAMPLER(SamplerState, LinearClampSampler)
+		SHADER_PARAMETER(FMatrix44f, ClipToWorld)
+		SHADER_PARAMETER(FMatrix44f, WorldToPrevClip)
+		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
+		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
+		SHADER_PARAMETER(uint32, DebugViewMode)
+		SHADER_PARAMETER(float, TemporalAlpha)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FBrickGICompositeVS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickGICompositeVS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickGICompositeVS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FBrickGICompositePS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickGICompositePS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickGICompositePS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, SceneColorTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, GBufferCTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, ProbeRadianceAtlasTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, PrevIndirectHistoryTex)
+		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
+		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+		SHADER_PARAMETER(uint32, HasGBufferC)
+		SHADER_PARAMETER(uint32, DebugViewMode)
+		RENDER_TARGET_BINDING_SLOTS()
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};

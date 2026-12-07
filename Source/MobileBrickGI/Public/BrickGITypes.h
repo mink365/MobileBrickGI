@@ -1,0 +1,133 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "HAL/IConsoleManager.h"
+
+namespace BrickGIConstants
+{
+	// SIGGRAPH 2024 SmartGI / BrickGI exact 4-level spatial hierarchy
+	static constexpr int32 BrickVoxelDim = 8;        // 8x8x8 voxels per brick
+	static constexpr int32 VoxelGroupDim = 2;        // 2x2x2 voxels per virtual VoxelGroup
+	static constexpr int32 BrickGroupDim = 4;        // 4x4x4 bricks per BrickGroup (64 bits)
+	static constexpr int32 WorldGroupsXY = 32;       // 32x32x8 BrickGroups = 512x512x128 m at 0.5m voxel
+	static constexpr int32 WorldGroupsZ  = 8;
+	static constexpr int32 WorldBricksXY = WorldGroupsXY * BrickGroupDim; // 128
+	static constexpr int32 WorldBricksZ  = WorldGroupsZ  * BrickGroupDim; // 32
+
+	// 9-texture exact 28 MB GPU pool layout
+	static constexpr int32 MappingAtlasBricksX = 64; // 64*8 = 512
+	static constexpr int32 MappingAtlasBricksY = 64; // 64*8 = 512 -> 512x512x8 = 2MB R8 + 8MB R32_UINT
+	static constexpr int32 MaxActiveBricks = MappingAtlasBricksX * MappingAtlasBricksY; // 4096 active bricks
+
+	static constexpr int32 VisFacesAtlasSize = 1024; // 1024x1024 = 4MB per atlas (Albedo/Normal/Lighting/Emissive)
+	static constexpr int32 VisFacePageDim = 8;       // 8x8 = 64 visible faces per page
+	static constexpr int32 VisFacePagesPerAxis = VisFacesAtlasSize / VisFacePageDim; // 128
+	static constexpr int32 MaxVisFacePages = VisFacePagesPerAxis * VisFacePagesPerAxis; // 16384 pages
+	static constexpr int32 PagesPerBrick = 12;       // 12 pages (768 visible faces) pre-allocated per brick (zero extra VRAM)
+
+	static constexpr uint16 InvalidAtlasBias = 0xFFFF;
+	static constexpr int32 ScreenProbeTileSize = 16; // 16x16 pixels per Screen Probe (shift >> 4)
+	static constexpr int32 ScreenProbeTileShift = 4;
+	static constexpr int32 ScreenProbeOctDim = 8;    // 8x8 = 64 directions per Screen Probe
+}
+
+// GPU-aligned structs (match BrickGICommon.ush byte-for-byte)
+struct alignas(16) FBrickGITriangleGPU
+{
+	FVector4f V0_AlbedoR;       // xyz = V0 world pos (cm), w = Albedo.r
+	FVector4f V1_AlbedoG;       // xyz = V1 world pos (cm), w = Albedo.g
+	FVector4f V2_AlbedoB;       // xyz = V2 world pos (cm), w = Albedo.b
+	FVector4f Emissive_Opacity; // xyz = Emissive.rgb, w = Opacity
+};
+static_assert(sizeof(FBrickGITriangleGPU) == 64, "FBrickGITriangleGPU must be 64 bytes");
+
+struct alignas(16) FBrickGIDispatchBrickGPU
+{
+	FIntVector3 BrickCoord;     // [0..127, 0..127, 0..31] in current MapBox
+	uint32 AtlasBiasPacked;     // BiasX | (BiasY << 16) in [0..63, 0..63]
+	uint32 TriStart;
+	uint32 TriCount;
+	uint32 PageTableStart;      // Offset into PageTableBuffer (PagesPerBrick entries)
+	uint32 PageCount;
+};
+static_assert(sizeof(FBrickGIDispatchBrickGPU) == 32, "FBrickGIDispatchBrickGPU must be 32 bytes");
+
+struct alignas(16) FBrickGILightGPU
+{
+	FVector4f Position_Radius;    // xyz = world pos (or -dir for directional), w = radius (0 = directional)
+	FVector4f Color_Type;         // xyz = linear color * intensity, w = 0:Dir, 1:Point, 2:Spot
+	FVector4f Direction_CosOuter; // xyz = forward dir, w = cos(outerCone)
+};
+static_assert(sizeof(FBrickGILightGPU) == 48, "FBrickGILightGPU must be 48 bytes");
+
+struct FBrickGIClearBrickGPU
+{
+	FIntVector3 BrickCoord;
+	uint32 AtlasBiasPacked;
+};
+
+struct FBrickGIReprojectParams
+{
+	bool bNeedsReprojection = false;
+	FIntVector3 BrickShift = FIntVector3::ZeroValue;
+};
+
+struct FBrickGIMemoryStats
+{
+	uint64 BrickGroupBitMaskBytes = 0;
+	uint64 BrickTextureBytes = 0;
+	uint64 BrickBitMaskBytes = 0;
+	uint64 BrickOpacityAtlasBytes = 0;
+	uint64 BrickMappingAtlasBytes = 0;
+	uint64 VisFacesAlbedoBytes = 0;
+	uint64 VisFacesNormalBytes = 0;
+	uint64 VisFacesLightingBytes = 0;
+	uint64 VisFacesEmissiveBytes = 0;
+	uint64 ScreenProbeAtlasBytes = 0;
+
+	uint64 GetCore9TexturesBytes() const
+	{
+		return BrickGroupBitMaskBytes + BrickTextureBytes + BrickBitMaskBytes +
+			BrickOpacityAtlasBytes + BrickMappingAtlasBytes +
+			VisFacesAlbedoBytes + VisFacesNormalBytes + VisFacesLightingBytes + VisFacesEmissiveBytes;
+	}
+
+	double GetCore9TexturesMB() const { return double(GetCore9TexturesBytes()) / (1024.0 * 1024.0); }
+	double GetScreenProbeMB() const { return double(ScreenProbeAtlasBytes) / (1024.0 * 1024.0); }
+};
+
+struct FBrickGIFrameUpload
+{
+	uint64 FrameIndex = 0;
+	bool bResetAll = false;
+	FVector3f WorldOriginCm = FVector3f::ZeroVector; // Min corner of the 512x512x128m MapBox
+	float VoxelSizeCm = 50.0f;                       // 0.5m = 50cm default
+	FLinearColor SkyAmbientColor = FLinearColor(0.14f, 0.19f, 0.28f, 1.0f);
+
+	FBrickGIReprojectParams Reprojection;
+
+	TArray<FBrickGIClearBrickGPU> BricksToClear;
+	TArray<FBrickGIDispatchBrickGPU> BricksToVoxelize;
+	TArray<FBrickGITriangleGPU> VoxelizerTriangles;
+	TArray<uint32> BrickPageTable;                   // Packed page coords (PageX | (PageY << 16))
+	TArray<FBrickGIDispatchBrickGPU> BricksToLight;  // Active bricks scheduled for lighting/radiosity
+	TArray<FBrickGILightGPU> Lights;
+
+	int32 TotalActiveBricks = 0;
+	int32 TotalAllocatedPages = 0;
+	int32 PendingCandidateBricks = 0;
+};
+
+// Console variables exposed to runtime & benchmark commands
+extern TAutoConsoleVariable<int32> CVarBrickGIEnable;
+extern TAutoConsoleVariable<int32> CVarBrickGIRadiosity;
+extern TAutoConsoleVariable<int32> CVarBrickGIQuarterRate;
+extern TAutoConsoleVariable<int32> CVarBrickGIDebugView;
+extern TAutoConsoleVariable<int32> CVarBrickGIBricksPerFrame;
+extern TAutoConsoleVariable<int32> CVarBrickGILightingBricksPerFrame;
+extern TAutoConsoleVariable<int32> CVarBrickGIRadiosityRays;
+extern TAutoConsoleVariable<float> CVarBrickGIIndirectIntensity;
+extern TAutoConsoleVariable<float> CVarBrickGISkyIntensity;
+extern TAutoConsoleVariable<float> CVarBrickGIVoxelSizeCm;
+extern TAutoConsoleVariable<float> CVarBrickGITemporalAlpha;
+extern TAutoConsoleVariable<int32> CVarBrickGIForceReset;

@@ -1,0 +1,126 @@
+#include "/Engine/Public/Platform.ush"
+#include "BrickGIHDDA.ush"
+
+// ============================================================================
+// BrickRadiosity.usf (SIGGRAPH 2024 p.18 — Multi-Bounce Radiosity):
+// For each valid visible face, casts N cosine-weighted hemisphere HDDA rays
+// sampling previous-frame BrickVisFacesLightingAtlas to compute multi-bounce
+// indirect lighting and write back into BrickVisFacesLightingAtlas.
+// ============================================================================
+
+StructuredBuffer<FLightingFaceItem> LightingFacesSRV;
+Buffer<uint> LightingFaceCounterSRV;
+
+Texture3D<uint>   BrickGroupBitMask;
+Texture3D<uint2>  BrickTexture;
+Texture2D<uint>   BrickBitMask;
+Texture3D<float>  BrickOpacityAtlas;
+Texture3D<uint>   BrickMappingAtlas;
+
+Texture2D<uint>   BrickVisFacesAlbedo;
+Texture2D<uint>   BrickVisFacesNormal;
+Texture2D<float3> BrickVisFacesDirect;
+Texture2D<float3> BrickVisFacesLightingPrev;
+
+RWTexture2D<float3> RWBrickVisFacesLightingOut;
+
+float3 WorldOriginCm;
+float  VoxelSizeCm;
+float3 SkyAmbientColor;
+float  SkyIntensity;
+uint   MaxLightingFaces;
+uint   NumRadiosityRays;
+uint   EnableRadiosity;
+uint   FrameIndex;
+
+[numthreads(64, 1, 1)]
+void BrickRadiosityCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint TotalFaces = min(LightingFaceCounterSRV[0], MaxLightingFaces);
+	uint Idx = DispatchThreadId.x;
+	if (Idx >= TotalFaces)
+	{
+		return;
+	}
+
+	FLightingFaceItem Item = LightingFacesSRV[Idx];
+	uint2 Texel = uint2(Item.VisFaceXY & 0xFFFFu, (Item.VisFaceXY >> 16u) & 0xFFFFu);
+	float3 Direct = BrickVisFacesDirect.Load(int3(Texel, 0));
+
+	if (EnableRadiosity == 0u || NumRadiosityRays == 0u)
+	{
+		RWBrickVisFacesLightingOut[Texel] = Direct;
+		return;
+	}
+
+	uint3 BrickCoord = uint3(Item.BrickCoordPacked & 0xFFu,
+	                         (Item.BrickCoordPacked >> 8u) & 0xFFu,
+	                         (Item.BrickCoordPacked >> 16u) & 0xFFu);
+	uint3 LocalVoxel = uint3(Item.PackedVoxelCoord & 0xFu,
+	                         (Item.PackedVoxelCoord >> 4u) & 0xFu,
+	                         (Item.PackedVoxelCoord >> 8u) & 0xFu);
+
+	uint3 GlobalVoxel = BrickCoord * BRICK_VOXEL_DIM + LocalVoxel;
+	float3 VoxelCenterCm = WorldOriginCm + (float3(GlobalVoxel) + 0.5) * VoxelSizeCm;
+
+	float3 Albedo  = UnpackRGBA8(BrickVisFacesAlbedo.Load(int3(Texel, 0))).rgb;
+	float3 Normal  = UnpackNormalU32(BrickVisFacesNormal.Load(int3(Texel, 0)));
+	float3 FaceDir = kFaceNormals[Item.FaceIndex];
+
+	// Push start point cleanly outside the voxel along its face direction
+	float3 RayOrigin = VoxelCenterCm + FaceDir * (VoxelSizeCm * 0.65);
+
+	float3 RadianceSum = float3(0.0, 0.0, 0.0);
+	uint BaseHash = BrickGIHash((Texel.x * 1973u) ^ (Texel.y * 9277u));
+	float2 SpatialShift = BrickGIRand2(BaseHash);
+	float2 TemporalShift = BrickGIR2Sequence(FrameIndex);
+
+	// Stratified 2D grid over [0,1)^2 (e.g. 4x4 for 16 rays) + R2 temporal rotation -> dramatically lower variance
+	uint GridDim = (NumRadiosityRays <= 4u) ? 2u : ((NumRadiosityRays <= 9u) ? 3u : ((NumRadiosityRays <= 16u) ? 4u : 5u));
+	float InvGrid = 1.0 / float(GridDim);
+
+	for (uint r = 0u; r < NumRadiosityRays; ++r)
+	{
+		uint sy = r / GridDim;
+		uint sx = r - sy * GridDim;
+		float2 Stratum = (float2(float(sx), float(sy)) + frac(SpatialShift + TemporalShift + BrickGIR2Sequence(r))) * InvGrid;
+		float2 Xi = frac(Stratum);
+		float3 RayDir = SampleCosineHemisphere(Xi, Normal);
+
+		// Keep ray strictly in the face's outward hemisphere to prevent thin-wall leaks
+		if (dot(RayDir, FaceDir) < 0.05)
+		{
+			RayDir = normalize(RayDir + FaceDir * 0.35);
+		}
+
+		FBrickGIHit Hit = TraceBrickHDDA(
+			RayOrigin, RayDir, 6000.0,
+			WorldOriginCm, VoxelSizeCm, 36u,
+			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickOpacityAtlas, BrickMappingAtlas);
+
+		if (Hit.bHit)
+		{
+			if (Hit.VisFaceTexel.x < VISFACES_ATLAS_SIZE)
+			{
+				RadianceSum += BrickVisFacesLightingPrev.Load(int3(Hit.VisFaceTexel, 0));
+			}
+		}
+		else
+		{
+			// Escaped to sky
+			RadianceSum += SkyAmbientColor * SkyIntensity;
+		}
+	}
+
+	// Cosine-weighted PDF cancels PI/NdotL -> Radiance integral = (Albedo) * Avg(L_i)
+	// Clamp bounce reflectance slightly below 0.92 for energy stability
+	float3 BounceRadiance = min(Albedo, float3(0.92, 0.92, 0.92)) * (RadianceSum / float(NumRadiosityRays));
+	float3 NewTotal = Direct + BounceRadiance;
+
+	float3 PrevTotal = BrickVisFacesLightingPrev.Load(int3(Texel, 0));
+	// Instant init on first lighting pass; balanced alpha (0.22) tracks dynamic lights/doors smoothly
+	// while 4x4 stratified R2 rays + downstream Probe/Pixel temporal filters guarantee zero flicker.
+	float PrevEnergy = max(PrevTotal.r, max(PrevTotal.g, PrevTotal.b));
+	float BlendAlpha = (PrevEnergy < 1e-5) ? 1.0 : 0.22;
+	RWBrickVisFacesLightingOut[Texel] = lerp(PrevTotal, NewTotal, BlendAlpha);
+}

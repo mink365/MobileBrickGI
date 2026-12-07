@@ -1,0 +1,148 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "SceneViewExtension.h"
+#include "RenderGraphResources.h"
+#include "BrickGITypes.h"
+
+class UWorld;
+
+struct FBrickGIViewHistory
+{
+	FIntPoint LastViewSize = FIntPoint::ZeroValue;
+	FIntPoint LastProbeGridSize = FIntPoint::ZeroValue;
+	FMatrix44f PrevWorldToClip = FMatrix44f::Identity;
+	uint32 RenderFrameCounter = 0;
+	bool bHasValidHistory = false;
+
+	TRefCountPtr<IPooledRenderTarget> PrevProbeWorldPosDepth;
+	TRefCountPtr<IPooledRenderTarget> PrevProbeNormalState;
+	TRefCountPtr<IPooledRenderTarget> PrevProbeIrradiance;
+	TRefCountPtr<IPooledRenderTarget> PrevIndirectHistory;
+
+	void Release()
+	{
+		PrevProbeWorldPosDepth.SafeRelease();
+		PrevProbeNormalState.SafeRelease();
+		PrevProbeIrradiance.SafeRelease();
+		PrevIndirectHistory.SafeRelease();
+		bHasValidHistory = false;
+	}
+};
+
+/**
+ * Persistent GPU texture pool for Mobile BrickGI (exact 9 core textures = ~28 MB)
+ * plus per-view isolated temporal screen-probe & history buffers.
+ */
+struct FBrickGIGPUPool
+{
+	// 9 Core BrickGI Textures (SIGGRAPH 2024 p.32)
+	TRefCountPtr<IPooledRenderTarget> BrickGroupBitMask;        // 32x64x8   R32_UINT        (64 KB)
+	TRefCountPtr<IPooledRenderTarget> BrickTexture;             // 128x128x32 R16G16_UINT    (2 MB)
+	TRefCountPtr<IPooledRenderTarget> BrickBitMask;             // 64x128    R32_UINT        (32 KB)
+	TRefCountPtr<IPooledRenderTarget> BrickOpacityAtlas;        // 512x512x8 R8              (2 MB)
+	TRefCountPtr<IPooledRenderTarget> BrickMappingAtlas;        // 512x512x8 R32_UINT        (8 MB)
+	TRefCountPtr<IPooledRenderTarget> BrickVisFacesAlbedo;      // 1024x1024 R32_UINT        (4 MB)
+	TRefCountPtr<IPooledRenderTarget> BrickVisFacesNormal;      // 1024x1024 R32_UINT        (4 MB)
+	TRefCountPtr<IPooledRenderTarget> BrickVisFacesDirect;      // 1024x1024 FloatR11G11B10  (4 MB - transient/cache)
+	TRefCountPtr<IPooledRenderTarget> BrickVisFacesLighting;    // 1024x1024 FloatR11G11B10  (4 MB)
+	TRefCountPtr<IPooledRenderTarget> BrickVisFacesEmissive;    // 1024x1024 FloatR11G11B10  (4 MB)
+
+	// Per-view isolated temporal history (prevents Editor thumbnails / secondary views from wiping main viewport history!)
+	TMap<const void*, FBrickGIViewHistory> ViewHistories;
+	FIntPoint LastViewSize = FIntPoint::ZeroValue;
+	FIntPoint LastProbeGridSize = FIntPoint::ZeroValue;
+
+	FBrickGIMemoryStats MemoryStats;
+	bool bInitialized = false;
+
+	void ReleaseAllHistories()
+	{
+		for (auto& Pair : ViewHistories)
+		{
+			Pair.Value.Release();
+		}
+		ViewHistories.Empty();
+	}
+
+	void ReleaseAll()
+	{
+		BrickGroupBitMask.SafeRelease();
+		BrickTexture.SafeRelease();
+		BrickBitMask.SafeRelease();
+		BrickOpacityAtlas.SafeRelease();
+		BrickMappingAtlas.SafeRelease();
+		BrickVisFacesAlbedo.SafeRelease();
+		BrickVisFacesNormal.SafeRelease();
+		BrickVisFacesDirect.SafeRelease();
+		BrickVisFacesLighting.SafeRelease();
+		BrickVisFacesEmissive.SafeRelease();
+		ReleaseAllHistories();
+		bInitialized = false;
+	}
+};
+
+class FBrickGIViewExtension : public FSceneViewExtensionBase
+{
+public:
+	FBrickGIViewExtension(const FAutoRegister& AutoReg);
+	virtual ~FBrickGIViewExtension();
+
+	void SubmitWorldUpload(const UWorld* World, const TSharedPtr<FBrickGIFrameUpload>& Upload);
+	void UnregisterWorldUpload(const UWorld* World);
+	void DumpStatsToLog() const;
+
+	// ISceneViewExtension interface
+	virtual void SetupViewFamily(FSceneViewFamily& InViewFamily) override {}
+	virtual void SetupView(FSceneViewFamily& InViewFamily, FSceneView& InView) override {}
+	virtual void BeginRenderViewFamily(FSceneViewFamily& InViewFamily) override {}
+
+	// Dual shading path hooks: Desktop Deferred (SM5/SM6) AND Mobile Deferred/Forward (ES3_1/Vulkan/Metal)
+	virtual void PrePostProcessPass_RenderThread(
+		FRDGBuilder& GraphBuilder,
+		const FSceneView& InView,
+		const FPostProcessingInputs& Inputs) override;
+
+	virtual void PrePostProcessPassMobile_RenderThread(
+		FRDGBuilder& GraphBuilder,
+		const FSceneView& InView,
+		const FMobilePostProcessingInputs& Inputs) override;
+
+	virtual bool IsActiveThisFrame_Internal(const FSceneViewExtensionContext& Context) const override;
+
+private:
+	void ExecuteBrickGI_RenderThread(
+		FRDGBuilder& GraphBuilder,
+		const FSceneView& InView,
+		FRDGTextureRef SceneColorTarget,
+		FRDGTextureRef SceneDepthTex,
+		FRDGTextureRef GBufferATex,
+		FRDGTextureRef GBufferCTex,
+		uint32 NormalDecodeMode);
+
+	struct FPoolRDGTextures
+	{
+		FRDGTextureRef BrickGroupBitMask = nullptr;
+		FRDGTextureRef BrickTexture = nullptr;
+		FRDGTextureRef BrickBitMask = nullptr;
+		FRDGTextureRef BrickOpacityAtlas = nullptr;
+		FRDGTextureRef BrickMappingAtlas = nullptr;
+		FRDGTextureRef VisFacesAlbedo = nullptr;
+		FRDGTextureRef VisFacesNormal = nullptr;
+		FRDGTextureRef VisFacesDirect = nullptr;
+		FRDGTextureRef VisFacesLighting = nullptr;
+		FRDGTextureRef VisFacesEmissive = nullptr;
+	};
+
+	FPoolRDGTextures AcquirePoolTextures(FRDGBuilder& GraphBuilder, bool bForceClear);
+
+	mutable FCriticalSection DataLock;
+	TMap<const UWorld*, TSharedPtr<FBrickGIFrameUpload>> WorldUploads;
+	TMap<const UWorld*, TArray<TSharedPtr<FBrickGIFrameUpload>>> PendingWorldMutations;
+	TSharedPtr<FBrickGIFrameUpload> ActiveUpload;
+	const UWorld* LastPoolWorld = nullptr;
+	uint64 LastProcessedUploadFrame = 0;
+
+	FBrickGIGPUPool GPUPool;
+	FAutoConsoleCommand DumpStatsCmd;
+};

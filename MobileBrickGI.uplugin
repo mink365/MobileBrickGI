@@ -1,0 +1,24 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Mobile BrickGI",
+	"Description": "Pure Dynamic Mobile Global Illumination based on SIGGRAPH 2024 BrickGI (Sparse 6-Face Brick Voxelization, 2-Level 64-bit HDDA, Screen Probe Final Gather).",
+	"Category": "Rendering",
+	"CreatedBy": "Antigravity Graphics Engineering",
+	"CreatedByURL": "",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"CanContainContent": true,
+	"IsBetaVersion": true,
+	"IsExperimentalVersion": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "MobileBrickGI",
+			"Type": "Runtime",
+			"LoadingPhase": "PostConfigInit"
+		}
+	]
+}

@@ -1,0 +1,232 @@
+#pragma once
+
+// ============================================================================
+// Mobile BrickGI Common Definitions (SIGGRAPH 2024 SmartGI / BrickGI Spec)
+// ============================================================================
+
+#define BRICK_VOXEL_DIM         8u
+#define BRICK_GROUP_DIM         4u
+#define WORLD_GROUPS_XY         32u
+#define WORLD_GROUPS_Z          8u
+#define WORLD_BRICKS_XY         128u
+#define WORLD_BRICKS_Z          32u
+
+#define MAPPING_ATLAS_BRICKS_X  64u
+#define MAPPING_ATLAS_BRICKS_Y  64u
+#define VISFACES_ATLAS_SIZE     1024u
+#define VISFACE_PAGE_DIM        8u
+#define INVALID_ATLAS_BIAS      0xFFFFu
+
+#define SCREEN_PROBE_TILE_SIZE  16u
+#define SCREEN_PROBE_TILE_SHIFT 4u
+#define SCREEN_PROBE_OCT_DIM    8u
+
+// 6 directional voxel faces: 0:+X, 1:-X, 2:+Y, 3:-Y, 4:+Z, 5:-Z
+static const float3 kFaceNormals[6] = {
+	float3( 1.0,  0.0,  0.0),
+	float3(-1.0,  0.0,  0.0),
+	float3( 0.0,  1.0,  0.0),
+	float3( 0.0, -1.0,  0.0),
+	float3( 0.0,  0.0,  1.0),
+	float3( 0.0,  0.0, -1.0)
+};
+
+static const int3 kFaceOffsets[6] = {
+	int3( 1,  0,  0),
+	int3(-1,  0,  0),
+	int3( 0,  1,  0),
+	int3( 0, -1,  0),
+	int3( 0,  0,  1),
+	int3( 0,  0, -1)
+};
+
+// Matches C++ FBrickGITriangleGPU (64 bytes)
+struct FBrickGITriangleGPU
+{
+	float4 V0_AlbedoR;
+	float4 V1_AlbedoG;
+	float4 V2_AlbedoB;
+	float4 Emissive_Opacity;
+};
+
+// Matches C++ FBrickGIDispatchBrickGPU (32 bytes)
+struct FBrickGIDispatchBrickGPU
+{
+	int3   BrickCoord;
+	uint   AtlasBiasPacked;
+	uint   TriStart;
+	uint   TriCount;
+	uint   PageTableStart;
+	uint   PageCount;
+};
+
+// Matches C++ FBrickGILightGPU (48 bytes)
+struct FBrickGILightGPU
+{
+	float4 Position_Radius;
+	float4 Color_Type;
+	float4 Direction_CosOuter;
+};
+
+// Transient per-face staging voxel for dirty bricks (32 bytes)
+struct FTempVoxelFace
+{
+	float4 AlbedoOpacity;  // rgb = linear albedo, a = opacity (0 = empty)
+	float4 NormalEmissive; // xyz = normal (unnormalized ok), w = packed emissive or handled separately
+	float4 EmissivePad;    // rgb = emissive, w = valid flag
+};
+
+// Compacted lighting face dispatch element (16 bytes)
+struct FLightingFaceItem
+{
+	uint PackedVoxelCoord; // local brick x,y,z + voxel x,y,z or atlas coord
+	uint VisFaceXY;        // X | (Y << 16) in 1024x1024 VisFacesAtlas
+	uint FaceIndex;        // 0..5
+	uint BrickCoordPacked; // bx | (by << 8) | (bz << 16)
+};
+
+// Pack/Unpack 32-bit RGBA8 (for Albedo)
+uint PackRGBA8(float4 c)
+{
+	uint4 q = uint4(saturate(c) * 255.0 + 0.5);
+	return (q.r) | (q.g << 8u) | (q.b << 16u) | (q.a << 24u);
+}
+
+float4 UnpackRGBA8(uint p)
+{
+	return float4(
+		float( p        & 0xFFu),
+		float((p >> 8u) & 0xFFu),
+		float((p >> 16u)& 0xFFu),
+		float((p >> 24u)& 0xFFu)
+	) * (1.0 / 255.0);
+}
+
+// Pack/Unpack unit normal in R32_UINT (snorm 10-10-10 or RGBA8 biased)
+uint PackNormalU32(float3 n)
+{
+	float3 nn = normalize(n + float3(1e-6, 0.0, 0.0));
+	return PackRGBA8(float4(nn * 0.5 + 0.5, 1.0));
+}
+
+float3 UnpackNormalU32(uint p)
+{
+	float3 n = UnpackRGBA8(p).xyz * 2.0 - 1.0;
+	float lenSq = dot(n, n);
+	return (lenSq > 1e-6) ? (n * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
+}
+
+// SIGGRAPH 2024 p.11: 32-bit BrickMappingAtlas layout:
+// Bits [31..19] = 13-bit XBias, Bits [18..6] = 13-bit YBias, Bits [5..0] = 6-bit FaceBit
+uint PackBrickMapping(uint XBias, uint YBias, uint FaceBit)
+{
+	return ((XBias & 0x1FFFu) << 19u) | ((YBias & 0x1FFFu) << 6u) | (FaceBit & 0x3Fu);
+}
+
+void UnpackBrickMapping(uint Packed, out uint XBias, out uint YBias, out uint FaceBit)
+{
+	XBias   = (Packed >> 19u) & 0x1FFFu;
+	YBias   = (Packed >> 6u)  & 0x1FFFu;
+	FaceBit =  Packed         & 0x3Fu;
+}
+
+// Resolve texel coord inside 1024x1024 VisFacesAtlas for a specific face index (0..5)
+// All valid faces of one voxel sit contiguously within the same 8x8 page.
+bool ResolveVisFaceTexel(uint PackedMapping, uint FaceIdx, out uint2 OutTexel)
+{
+	uint XBias, YBias, FaceBit;
+	UnpackBrickMapping(PackedMapping, XBias, YBias, FaceBit);
+
+	uint Mask = 1u << FaceIdx;
+	if ((FaceBit & Mask) == 0u)
+	{
+		// Strictly forbid falling back to the opposite face (FaceIdx ^ 1) to guarantee zero thin-wall leaks!
+		uint OppositeMask = 1u << (FaceIdx ^ 1u);
+		uint AllowedMask  = FaceBit & (~OppositeMask);
+		if (AllowedMask == 0u)
+		{
+			OutTexel = uint2(0, 0);
+			return false;
+		}
+		FaceIdx = firstbitlow(AllowedMask);
+		Mask = 1u << FaceIdx;
+	}
+
+	uint PrecedingCount = countbits(FaceBit & (Mask - 1u));
+	uint PageBaseX = XBias & ~7u;
+	uint PageBaseY = YBias & ~7u;
+	uint LocalIdx  = (XBias & 7u) + ((YBias & 7u) << 3u) + PrecedingCount;
+	OutTexel = uint2(PageBaseX + (LocalIdx & 7u), PageBaseY + (LocalIdx >> 3u));
+	return true;
+}
+
+// 64-bit bitmask helpers using uint2 (lo, hi) for universal Mobile ES3_1 / Metal / Vulkan support
+bool TestBit64(uint2 Mask, uint BitIndex)
+{
+	uint Word = (BitIndex < 32u) ? Mask.x : Mask.y;
+	return ((Word >> (BitIndex & 31u)) & 1u) != 0u;
+}
+
+bool AnyBit64(uint2 Mask)
+{
+	return (Mask.x | Mask.y) != 0u;
+}
+
+// Octahedral hemisphere / full-sphere mapping for Screen Probes (8x8 = 64 directions)
+float2 OctEncode(float3 n)
+{
+	n /= (abs(n.x) + abs(n.y) + abs(n.z) + 1e-6);
+	if (n.z < 0.0)
+	{
+		float2 wrapped = (1.0 - abs(n.yx)) * float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+		n.xy = wrapped;
+	}
+	return n.xy * 0.5 + 0.5;
+}
+
+float3 OctDecode(float2 uv)
+{
+	float2 f = uv * 2.0 - 1.0;
+	float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+	float t = saturate(-n.z);
+	n.xy += float2(n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
+	return normalize(n);
+}
+
+// Simple low-cost integer hash for jitter & hemisphere sampling
+uint BrickGIHash(uint x)
+{
+	x ^= x >> 16u;
+	x *= 0x7feb352du;
+	x ^= x >> 15u;
+	x *= 0x846ca68bu;
+	x ^= x >> 16u;
+	return x;
+}
+
+float2 BrickGIRand2(uint Seed)
+{
+	uint h1 = BrickGIHash(Seed);
+	uint h2 = BrickGIHash(h1 ^ 0x9e3779b9u);
+	return float2(float(h1 & 0xFFFFu), float(h2 & 0xFFFFu)) * (1.0 / 65536.0);
+}
+
+// 2D plastic-constant R2 quasi-random low-discrepancy sequence (vastly lower temporal variance than white noise)
+float2 BrickGIR2Sequence(uint Index)
+{
+	// g = 1.32471795724474602596, a1 = 1/g, a2 = 1/g^2
+	return frac(float2(0.7548776662466927, 0.5698402909980532) * float(Index & 1023u));
+}
+
+float3 SampleCosineHemisphere(float2 Xi, float3 N)
+{
+	float Phi = 6.28318530718 * Xi.x;
+	float CosTheta = sqrt(saturate(1.0 - Xi.y));
+	float SinTheta = sqrt(saturate(Xi.y));
+
+	float3 H = float3(cos(Phi) * SinTheta, sin(Phi) * SinTheta, CosTheta);
+	float3 Up = abs(N.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+	float3 Tangent = normalize(cross(Up, N));
+	float3 Bitangent = cross(N, Tangent);
+	return normalize(Tangent * H.x + Bitangent * H.y + N * H.z);
+}

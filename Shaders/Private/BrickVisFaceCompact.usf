@@ -1,0 +1,209 @@
+#include "/Engine/Public/Platform.ush"
+#include "BrickGICommon.ush"
+
+// ============================================================================
+// BrickVisFaceCompactCS + BrickUpdateHierarchyCS + BrickClearCS:
+// Compacts valid observable faces per Brick into 8x8 pre-allocated pages in
+// BrickVisFaces*Atlas using InterlockedAdd, writes 32-bit BrickMappingAtlas,
+// BrickOpacityAtlas, BrickTexture, and 64-bit BrickBitMask / BrickGroupBitMask.
+// ============================================================================
+
+StructuredBuffer<FBrickGIDispatchBrickGPU> DispatchBricks;
+StructuredBuffer<FTempVoxelFace> TempBrickFaces;
+StructuredBuffer<uint> BrickPageTable;
+
+RWStructuredBuffer<uint> RWBrickPageCursor; // 1 uint per DispatchBrick (initialized to 0)
+
+RWTexture3D<uint2>  RWBrickTexture;         // 128x128x32 R16G16_UINT
+RWTexture3D<float>  RWBrickOpacityAtlas;    // 512x512x8  R8
+RWTexture3D<uint>   RWBrickMappingAtlas;    // 512x512x8  R32_UINT
+RWTexture2D<uint>   RWBrickVisFacesAlbedo;  // 1024x1024  R32_UINT
+RWTexture2D<uint>   RWBrickVisFacesNormal;  // 1024x1024  R32_UINT
+RWTexture2D<float3> RWBrickVisFacesEmissive;// 1024x1024  R11G11B10F
+RWTexture2D<float3> RWBrickVisFacesLighting;// 1024x1024  R11G11B10F
+
+RWTexture2D<uint>   RWBrickBitMask;         // 64x128   R32_UINT (2 rows per brick = 64 bits)
+RWTexture3D<uint>   RWBrickGroupBitMask;    // 32x64x8  R32_UINT (2 rows per group = 64 bits)
+
+uint NumDispatchBricks;
+
+// Step A: Reset BrickBitMask + write BrickTexture + set BrickGroupBitMask for dirty bricks
+[numthreads(64, 1, 1)]
+void BrickPrepareCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint BrickIdx = DispatchThreadId.x;
+	if (BrickIdx >= NumDispatchBricks)
+	{
+		return;
+	}
+
+	FBrickGIDispatchBrickGPU Cmd = DispatchBricks[BrickIdx];
+	uint2 AtlasBias = uint2(Cmd.AtlasBiasPacked & 0xFFFFu, (Cmd.AtlasBiasPacked >> 16u) & 0xFFFFu);
+
+	RWBrickPageCursor[BrickIdx] = 0u;
+	RWBrickTexture[uint3(Cmd.BrickCoord)] = AtlasBias;
+
+	// Clear this brick's 64-bit VoxelGroup mask before refilling
+	RWBrickBitMask[uint2(AtlasBias.x, AtlasBias.y * 2u)]      = 0u;
+	RWBrickBitMask[uint2(AtlasBias.x, AtlasBias.y * 2u + 1u)] = 0u;
+
+	// Set bit in 64-bit BrickGroupBitMask
+	uint3 GroupCoord = uint3(Cmd.BrickCoord) >> 2u;
+	uint3 InGroup    = uint3(Cmd.BrickCoord) & 3u;
+	uint  BitIdx     = InGroup.x + (InGroup.y << 2u) + (InGroup.z << 4u);
+	uint  RowOffset  = (BitIdx < 32u) ? 0u : 1u;
+	uint  BitMask    = 1u << (BitIdx & 31u);
+	InterlockedOr(RWBrickGroupBitMask[uint3(GroupCoord.x, GroupCoord.y * 2u + RowOffset, GroupCoord.z)], BitMask);
+}
+
+// Step B: Compact all valid visible faces into 8x8 pages & populate 32-bit BrickMappingAtlas + 64-bit BrickBitMask
+[numthreads(4, 4, 4)]
+void BrickVisFaceCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint BrickIdx = DispatchThreadId.z >> 3u;
+	if (BrickIdx >= NumDispatchBricks)
+	{
+		return;
+	}
+
+	uint3 LocalVoxel = uint3(DispatchThreadId.x, DispatchThreadId.y, DispatchThreadId.z & 7u);
+	FBrickGIDispatchBrickGPU Cmd = DispatchBricks[BrickIdx];
+	uint2 AtlasBias = uint2(Cmd.AtlasBiasPacked & 0xFFFFu, (Cmd.AtlasBiasPacked >> 16u) & 0xFFFFu);
+	uint3 AtlasVoxelCoord = uint3(AtlasBias.x * BRICK_VOXEL_DIM + LocalVoxel.x,
+	                              AtlasBias.y * BRICK_VOXEL_DIM + LocalVoxel.y,
+	                              LocalVoxel.z);
+
+	uint VoxelFlat = LocalVoxel.x + (LocalVoxel.y << 3u) + (LocalVoxel.z << 6u);
+	uint BaseFace  = (BrickIdx * 512u + VoxelFlat) * 6u;
+
+	uint FaceBit = 0u;
+	uint ValidCount = 0u;
+	bool bAnySolid = false;
+
+	[unroll]
+	for (uint f = 0u; f < 6u; ++f)
+	{
+		FTempVoxelFace Face = TempBrickFaces[BaseFace + f];
+		if (Face.AlbedoOpacity.a > 0.5)
+		{
+			bAnySolid = true;
+			if (Face.EmissivePad.w > 0.5)
+			{
+				FaceBit |= (1u << f);
+				ValidCount += 1u;
+			}
+		}
+	}
+
+	if (!bAnySolid)
+	{
+		RWBrickOpacityAtlas[AtlasVoxelCoord] = 0.0;
+		RWBrickMappingAtlas[AtlasVoxelCoord] = 0u;
+		return;
+	}
+
+	RWBrickOpacityAtlas[AtlasVoxelCoord] = 1.0;
+
+	// Mark this voxel's 2x2x2 VoxelGroup bit in BrickBitMask (4x4x4 = 64 VoxelGroups per Brick)
+	uint3 VoxelGroup = LocalVoxel >> 1u;
+	uint  GroupBit   = VoxelGroup.x + (VoxelGroup.y << 2u) + (VoxelGroup.z << 4u);
+	uint  RowOffset  = (GroupBit < 32u) ? 0u : 1u;
+	InterlockedOr(RWBrickBitMask[uint2(AtlasBias.x, AtlasBias.y * 2u + RowOffset)], 1u << (GroupBit & 31u));
+
+	if (ValidCount == 0u)
+	{
+		// Solid interior voxel with zero observable faces
+		RWBrickMappingAtlas[AtlasVoxelCoord] = 0u;
+		return;
+	}
+
+	// Allocate contiguous slots inside a single 8x8 page so all faces of this voxel stay in 1 page
+	uint MaxSlots = Cmd.PageCount * 64u;
+	uint StartSlot = 0u;
+	uint PageIndex = 0u;
+	uint InPageStart = 0u;
+	bool bAllocated = false;
+
+	// Race-free page-local allocation: if StartSlot straddles a 64-slot page end,
+	// RWBrickPageCursor has already advanced into the next page, so simply retrying
+	// InterlockedAdd lands cleanly inside the next page with zero wasted padding!
+	[unroll]
+	for (uint attempt = 0u; attempt < 4u; ++attempt)
+	{
+		InterlockedAdd(RWBrickPageCursor[BrickIdx], ValidCount, StartSlot);
+		PageIndex   = StartSlot >> 6u;
+		InPageStart = StartSlot & 63u;
+		if (PageIndex >= Cmd.PageCount)
+		{
+			break;
+		}
+		if (InPageStart + ValidCount <= 64u)
+		{
+			bAllocated = true;
+			break;
+		}
+	}
+
+	if (!bAllocated || PageIndex >= Cmd.PageCount)
+	{
+		RWBrickMappingAtlas[AtlasVoxelCoord] = 0u;
+		return;
+	}
+
+	uint PackedPage = BrickPageTable[Cmd.PageTableStart + PageIndex];
+	uint2 PageCoord = uint2(PackedPage & 0xFFFFu, (PackedPage >> 16u) & 0xFFFFu);
+	uint2 PageBasePx = PageCoord * VISFACE_PAGE_DIM;
+
+	uint XBias = PageBasePx.x + (InPageStart & 7u);
+	uint YBias = PageBasePx.y + (InPageStart >> 3u);
+	RWBrickMappingAtlas[AtlasVoxelCoord] = PackBrickMapping(XBias, YBias, FaceBit);
+
+	uint WriteIdx = InPageStart;
+	[unroll]
+	for (uint f = 0u; f < 6u; ++f)
+	{
+		if ((FaceBit & (1u << f)) != 0u)
+		{
+			FTempVoxelFace Face = TempBrickFaces[BaseFace + f];
+			uint2 Texel = PageBasePx + uint2(WriteIdx & 7u, WriteIdx >> 3u);
+			RWBrickVisFacesAlbedo[Texel]   = PackRGBA8(float4(Face.AlbedoOpacity.rgb, 1.0));
+			RWBrickVisFacesNormal[Texel]   = PackNormalU32(Face.NormalEmissive.xyz);
+			RWBrickVisFacesEmissive[Texel] = Face.EmissivePad.rgb;
+			RWBrickVisFacesLighting[Texel] = Face.EmissivePad.rgb;
+			WriteIdx += 1u;
+		}
+	}
+}
+
+// Clear recycled/emptied bricks cleanly
+struct FBrickGIClearBrickGPU
+{
+	int3 BrickCoord;
+	uint AtlasBiasPacked;
+};
+
+StructuredBuffer<FBrickGIClearBrickGPU> ClearBricks;
+uint NumClearBricks;
+
+[numthreads(64, 1, 1)]
+void BrickClearCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint Idx = DispatchThreadId.x;
+	if (Idx >= NumClearBricks)
+	{
+		return;
+	}
+
+	FBrickGIClearBrickGPU Cmd = ClearBricks[Idx];
+	uint2 AtlasBias = uint2(Cmd.AtlasBiasPacked & 0xFFFFu, (Cmd.AtlasBiasPacked >> 16u) & 0xFFFFu);
+
+	RWBrickTexture[uint3(Cmd.BrickCoord)] = uint2(INVALID_ATLAS_BIAS, INVALID_ATLAS_BIAS);
+	RWBrickBitMask[uint2(AtlasBias.x, AtlasBias.y * 2u)]      = 0u;
+	RWBrickBitMask[uint2(AtlasBias.x, AtlasBias.y * 2u + 1u)] = 0u;
+
+	uint3 GroupCoord = uint3(Cmd.BrickCoord) >> 2u;
+	uint3 InGroup    = uint3(Cmd.BrickCoord) & 3u;
+	uint  BitIdx     = InGroup.x + (InGroup.y << 2u) + (InGroup.z << 4u);
+	uint  RowOffset  = (BitIdx < 32u) ? 0u : 1u;
+	InterlockedAnd(RWBrickGroupBitMask[uint3(GroupCoord.x, GroupCoord.y * 2u + RowOffset, GroupCoord.z)], ~(1u << (BitIdx & 31u)));
+}

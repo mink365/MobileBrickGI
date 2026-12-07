@@ -1,0 +1,101 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Subsystems/WorldSubsystem.h"
+#include "BrickGITypes.h"
+#include "BrickGIAllocator.h"
+#include "BrickGISubsystem.generated.h"
+
+class UStaticMesh;
+class UStaticMeshComponent;
+
+struct FBrickGICachedMeshTriangles
+{
+	struct FLocalTri
+	{
+		FVector3f V0;
+		FVector3f V1;
+		FVector3f V2;
+		int32 MaterialIndex = 0;
+	};
+	TArray<FLocalTri> Triangles;
+};
+
+struct FBrickGIPrimitiveState
+{
+	FBox WorldBounds = FBox(ForceInit);
+	FTransform WorldTransform = FTransform::Identity;
+	FLinearColor CachedAlbedo = FLinearColor(0.5f, 0.5f, 0.5f, 1.0f);
+	FLinearColor CachedEmissive = FLinearColor::Black;
+	bool bSeenThisFrame = false;
+};
+
+/**
+ * World subsystem that manages the CPU side of BrickGI:
+ * - Tracks static/dynamic UStaticMeshComponents and marks intersecting Bricks dirty
+ * - Maintains BricksTable, CandidateBricks, WaitForInjectBricks, and Brick/Page allocators
+ * - Handles camera-driven Brick Reprojection when exceeding the MapBox
+ * - Publishes immutable FBrickGIFrameUpload snapshots to FBrickGIViewExtension
+ */
+UCLASS()
+class MOBILEBRICKGI_API UBrickGISubsystem : public UTickableWorldSubsystem
+{
+	GENERATED_BODY()
+
+public:
+	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
+	virtual void Deinitialize() override;
+	virtual bool DoesSupportWorldType(const EWorldType::Type WorldType) const override;
+	virtual void Tick(float DeltaTime) override;
+	virtual TStatId GetStatId() const override;
+	virtual bool IsTickableInEditor() const override { return true; }
+
+	/** Force full re-voxelization of the current world. */
+	void ResetBrickScene();
+
+	/** Returns the latest uploaded frame snapshot (thread-safe copy). */
+	TSharedPtr<FBrickGIFrameUpload> GetLatestFrameUpload() const;
+
+	/** Helper used by automated benchmark commandlets/scripts. */
+	UFUNCTION(BlueprintCallable, Category = "MobileBrickGI")
+	void ForceFullSyncUpdate(int32 MaxIterations = 64);
+
+private:
+	FVector3f GetCameraWorldPos() const;
+	FVector3f GetCameraForward() const;
+	float GetBrickCellSizeCm() const;
+	FIntVector3 WorldToGlobalBrick(const FVector3f& WorldPosCm) const;
+	FBox GetGlobalBrickBounds(const FIntVector3& GlobalBrick) const;
+	bool IsGlobalBrickInMapBox(const FIntVector3& GlobalBrick) const;
+	FIntVector3 GlobalToLocalBrick(const FIntVector3& GlobalBrick) const;
+
+	void ExtractMaterialColors(UStaticMeshComponent* Comp, int32 MaterialIndex, FLinearColor& OutAlbedo, FLinearColor& OutEmissive) const;
+	const FBrickGICachedMeshTriangles* GetOrCacheMeshTriangles(UStaticMesh* Mesh);
+	void GatherWorldTrianglesForBrick(const FIntVector3& GlobalBrick, TArray<FBrickGITriangleGPU>& OutTriangles);
+	void GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, FLinearColor& OutSkyColor) const;
+	void RecycleOutOfRangeBricks(TArray<FBrickGIClearBrickGPU>& OutClears);
+
+	bool bInitializedOrigin = false;
+	bool bPendingFullReset = true;
+	uint64 FrameCounter = 0;
+	float LastVoxelSizeCm = 50.0f;
+
+	// Global brick index corresponding to local (0,0,0) of BrickTexture (128x128x32)
+	FIntVector3 MapBoxMinGlobalBrick = FIntVector3::ZeroValue;
+
+	FBrickAllocator BrickAllocator;
+	FBrickVisFacesAllocator VisFacesAllocator;
+
+	// SIGGRAPH 2024 p.10 CPU tables
+	TMap<FIntVector3, FBrickRecord> BricksTable;
+	TArray<FIntVector3> CandidateBricks;
+	TArray<FIntVector3> WaitForInjectBricks;
+
+	// Tracked scene primitives for incremental dynamic dirty detection
+	TMap<TWeakObjectPtr<UStaticMeshComponent>, FBrickGIPrimitiveState> TrackedPrimitives;
+	TMap<TWeakObjectPtr<UStaticMesh>, FBrickGICachedMeshTriangles> MeshTriangleCache;
+	int32 LightingRoundRobinCursor = 0;
+
+	mutable FCriticalSection UploadLock;
+	TSharedPtr<FBrickGIFrameUpload> LatestUpload;
+};

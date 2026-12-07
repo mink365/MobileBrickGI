@@ -1,0 +1,54 @@
+#include "/Engine/Public/Platform.ush"
+#include "BrickGICommon.ush"
+
+// ============================================================================
+// BrickReprojectionCS (SIGGRAPH 2024 p.24):
+// Shifts BrickTexture & BrickGroupBitMask when camera exceeds MapBox,
+// reusing all remaining bricks without re-voxelization.
+// ============================================================================
+
+Texture3D<uint2>   SrcBrickTexture;
+RWTexture3D<uint2> DstBrickTexture;
+Texture3D<uint>    SrcBrickGroupBitMask;
+RWTexture3D<uint>  DstBrickGroupBitMask;
+int3 BrickShift;
+
+[numthreads(4, 4, 4)]
+void BrickReprojectTextureCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= uint3(WORLD_BRICKS_XY, WORLD_BRICKS_XY, WORLD_BRICKS_Z)))
+	{
+		return;
+	}
+
+	int3 OldCoord = int3(DispatchThreadId) + BrickShift;
+	if (all(OldCoord >= 0) && all(OldCoord < int3(WORLD_BRICKS_XY, WORLD_BRICKS_XY, WORLD_BRICKS_Z)))
+	{
+		DstBrickTexture[DispatchThreadId] = SrcBrickTexture.Load(int4(OldCoord, 0));
+	}
+	else
+	{
+		DstBrickTexture[DispatchThreadId] = uint2(INVALID_ATLAS_BIAS, INVALID_ATLAS_BIAS);
+	}
+}
+
+[numthreads(4, 4, 4)]
+void BrickReprojectGroupMaskCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= uint3(WORLD_GROUPS_XY, WORLD_GROUPS_XY, WORLD_GROUPS_Z)))
+	{
+		return;
+	}
+
+	int3 GroupShift = BrickShift >> 2;
+	int3 OldGroup   = int3(DispatchThreadId) + GroupShift;
+	uint Lo = 0u;
+	uint Hi = 0u;
+	if (all(OldGroup >= 0) && all(OldGroup < int3(WORLD_GROUPS_XY, WORLD_GROUPS_XY, WORLD_GROUPS_Z)))
+	{
+		Lo = SrcBrickGroupBitMask.Load(int4(OldGroup.x, OldGroup.y * 2,     OldGroup.z, 0));
+		Hi = SrcBrickGroupBitMask.Load(int4(OldGroup.x, OldGroup.y * 2 + 1, OldGroup.z, 0));
+	}
+	DstBrickGroupBitMask[uint3(DispatchThreadId.x, DispatchThreadId.y * 2u,      DispatchThreadId.z)] = Lo;
+	DstBrickGroupBitMask[uint3(DispatchThreadId.x, DispatchThreadId.y * 2u + 1u, DispatchThreadId.z)] = Hi;
+}

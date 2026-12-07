@@ -1,0 +1,871 @@
+#include "BrickGISubsystem.h"
+#include "MobileBrickGI.h"
+#include "BrickGIViewExtension.h"
+#include "Engine/World.h"
+#include "Engine/StaticMesh.h"
+#include "StaticMeshResources.h"
+#include "Components/StaticMeshComponent.h"
+#include "Components/DirectionalLightComponent.h"
+#include "Components/PointLightComponent.h"
+#include "Components/SpotLightComponent.h"
+#include "Components/SkyLightComponent.h"
+#include "Materials/MaterialInterface.h"
+#include "GameFramework/PlayerController.h"
+#include "Camera/PlayerCameraManager.h"
+#include "EngineUtils.h"
+
+#if WITH_EDITOR
+#include "Editor.h"
+#include "LevelEditorViewport.h"
+#endif
+
+TAutoConsoleVariable<int32> CVarBrickGIEnable(
+	TEXT("r.BrickGI.Enable"), 1,
+	TEXT("Enable/disable Mobile BrickGI (0=Off, 1=On)."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIRadiosity(
+	TEXT("r.BrickGI.Radiosity"), 1,
+	TEXT("Enable multi-bounce Brick Radiosity (0=1-Bounce Direct Only, 1=Multi-Bounce)."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIQuarterRate(
+	TEXT("r.BrickGI.QuarterRate"), 1,
+	TEXT("Update 1 of 4 Screen Probes per 2x2 virtual group per frame (SIGGRAPH 2024 p.25)."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIDebugView(
+	TEXT("r.BrickGI.DebugView"), 0,
+	TEXT("0=FinalComposite, 1=IndirectGIOnly, 2=Voxel6FaceLighting, 3=ScreenProbeAtlas, 4=DirectOnly(NoGI), 5=Voxel6FaceNormal"), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIBricksPerFrame(
+	TEXT("r.BrickGI.BricksPerFrame"), 15,
+	TEXT("Max dirty bricks voxelized per frame (SIGGRAPH 2024 default k=15)."), ECVF_Default);
+
+TAutoConsoleVariable<int32> CVarBrickGILightingBricksPerFrame(
+	TEXT("r.BrickGI.LightingBricksPerFrame"), 32,
+	TEXT("Max bricks updated for DirectLighting + Radiosity per frame."), ECVF_Default);
+
+TAutoConsoleVariable<int32> CVarBrickGIRadiosityRays(
+	TEXT("r.BrickGI.RadiosityRays"), 16,
+	TEXT("Cosine-weighted hemisphere HDDA rays per visible voxel face for multi-bounce radiosity."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<float> CVarBrickGIIndirectIntensity(
+	TEXT("r.BrickGI.IndirectIntensity"), 1.0f,
+	TEXT("Multiplier for BrickGI indirect diffuse irradiance."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<float> CVarBrickGISkyIntensity(
+	TEXT("r.BrickGI.SkyIntensity"), 0.15f,
+	TEXT("Sky fallback intensity for HDDA rays escaping the voxel world."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<float> CVarBrickGIVoxelSizeCm(
+	TEXT("r.BrickGI.VoxelSizeCm"), 50.0f,
+	TEXT("Voxel edge size in cm (default 50.0 = 0.5m per SIGGRAPH 2024)."), ECVF_Default);
+
+TAutoConsoleVariable<float> CVarBrickGITemporalAlpha(
+	TEXT("r.BrickGI.TemporalAlpha"), 0.08f,
+	TEXT("Temporal accumulation blend factor for screen-space indirect GI."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIForceReset(
+	TEXT("r.BrickGI.ForceReset"), 0,
+	TEXT("Set to 1 to force a full BrickGI reset and re-voxelization."), ECVF_Default);
+
+void UBrickGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
+{
+	Super::Initialize(Collection);
+	ResetBrickScene();
+	UE_LOG(LogMobileBrickGI, Log, TEXT("UBrickGISubsystem initialized for world %s"), *GetWorld()->GetName());
+}
+
+void UBrickGISubsystem::Deinitialize()
+{
+	if (FMobileBrickGIModule::Get().GetViewExtension().IsValid())
+	{
+		FMobileBrickGIModule::Get().GetViewExtension()->UnregisterWorldUpload(GetWorld());
+	}
+	BricksTable.Empty();
+	CandidateBricks.Empty();
+	WaitForInjectBricks.Empty();
+	TrackedPrimitives.Empty();
+	MeshTriangleCache.Empty();
+	Super::Deinitialize();
+}
+
+bool UBrickGISubsystem::DoesSupportWorldType(const EWorldType::Type WorldType) const
+{
+	return WorldType == EWorldType::Game || WorldType == EWorldType::PIE || WorldType == EWorldType::Editor;
+}
+
+TStatId UBrickGISubsystem::GetStatId() const
+{
+	RETURN_QUICK_DECLARE_CYCLE_STAT(UBrickGISubsystem, STATGROUP_Tickables);
+}
+
+void UBrickGISubsystem::ResetBrickScene()
+{
+	BrickAllocator.Reset();
+	VisFacesAllocator.Reset();
+	BricksTable.Empty();
+	CandidateBricks.Empty();
+	WaitForInjectBricks.Empty();
+	TrackedPrimitives.Empty();
+	LightingRoundRobinCursor = 0;
+	bInitializedOrigin = false;
+	bPendingFullReset = true;
+}
+
+float UBrickGISubsystem::GetBrickCellSizeCm() const
+{
+	return FMath::Max(10.0f, CVarBrickGIVoxelSizeCm.GetValueOnGameThread()) * float(BrickGIConstants::BrickVoxelDim);
+}
+
+FVector3f UBrickGISubsystem::GetCameraWorldPos() const
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return FVector3f::ZeroVector;
+	}
+	if (APlayerController* PC = World->GetFirstPlayerController())
+	{
+		if (PC->PlayerCameraManager)
+		{
+			return FVector3f(PC->PlayerCameraManager->GetCameraLocation());
+		}
+		FVector Loc;
+		FRotator Rot;
+		PC->GetPlayerViewPoint(Loc, Rot);
+		return FVector3f(Loc);
+	}
+#if WITH_EDITOR
+	if (GEditor && GCurrentLevelEditingViewportClient)
+	{
+		return FVector3f(GCurrentLevelEditingViewportClient->GetViewLocation());
+	}
+#endif
+	return FVector3f::ZeroVector;
+}
+
+FVector3f UBrickGISubsystem::GetCameraForward() const
+{
+	UWorld* World = GetWorld();
+	if (World)
+	{
+		if (APlayerController* PC = World->GetFirstPlayerController())
+		{
+			if (PC->PlayerCameraManager)
+			{
+				return FVector3f(PC->PlayerCameraManager->GetCameraRotation().Vector());
+			}
+		}
+	}
+#if WITH_EDITOR
+	if (GEditor && GCurrentLevelEditingViewportClient)
+	{
+		return FVector3f(GCurrentLevelEditingViewportClient->GetViewRotation().Vector());
+	}
+#endif
+	return FVector3f(1.0f, 0.0f, 0.0f);
+}
+
+FIntVector3 UBrickGISubsystem::WorldToGlobalBrick(const FVector3f& WorldPosCm) const
+{
+	const float BrickSize = GetBrickCellSizeCm();
+	return FIntVector3(
+		FMath::FloorToInt(WorldPosCm.X / BrickSize),
+		FMath::FloorToInt(WorldPosCm.Y / BrickSize),
+		FMath::FloorToInt(WorldPosCm.Z / BrickSize));
+}
+
+FBox UBrickGISubsystem::GetGlobalBrickBounds(const FIntVector3& GlobalBrick) const
+{
+	const double BrickSize = double(GetBrickCellSizeCm());
+	const FVector MinPos(GlobalBrick.X * BrickSize, GlobalBrick.Y * BrickSize, GlobalBrick.Z * BrickSize);
+	return FBox(MinPos, MinPos + FVector(BrickSize));
+}
+
+bool UBrickGISubsystem::IsGlobalBrickInMapBox(const FIntVector3& GlobalBrick) const
+{
+	const FIntVector3 Local = GlobalBrick - MapBoxMinGlobalBrick;
+	return Local.X >= 0 && Local.X < BrickGIConstants::WorldBricksXY &&
+		Local.Y >= 0 && Local.Y < BrickGIConstants::WorldBricksXY &&
+		Local.Z >= 0 && Local.Z < BrickGIConstants::WorldBricksZ;
+}
+
+FIntVector3 UBrickGISubsystem::GlobalToLocalBrick(const FIntVector3& GlobalBrick) const
+{
+	return GlobalBrick - MapBoxMinGlobalBrick;
+}
+
+void UBrickGISubsystem::ExtractMaterialColors(UStaticMeshComponent* Comp, int32 MaterialIndex, FLinearColor& OutAlbedo, FLinearColor& OutEmissive) const
+{
+	OutAlbedo = FLinearColor(0.55f, 0.55f, 0.55f, 1.0f);
+	OutEmissive = FLinearColor::Black;
+
+	if (!Comp)
+	{
+		return;
+	}
+
+	UMaterialInterface* Mat = Comp->GetMaterial(MaterialIndex);
+	if (!Mat)
+	{
+		Mat = Comp->GetMaterial(0);
+	}
+	if (!Mat)
+	{
+		return;
+	}
+
+	static const FName BaseColorNames[] = { TEXT("BaseColor"), TEXT("Color"), TEXT("Albedo"), TEXT("Tint"), TEXT("DiffuseColor") };
+	for (const FName& ParamName : BaseColorNames)
+	{
+		FLinearColor Val;
+		if (Mat->GetVectorParameterValue(FMaterialParameterInfo(ParamName), Val))
+		{
+			OutAlbedo = Val;
+			break;
+		}
+	}
+
+	static const FName EmissiveNames[] = { TEXT("EmissiveColor"), TEXT("Emissive") };
+	for (const FName& ParamName : EmissiveNames)
+	{
+		FLinearColor Val;
+		if (Mat->GetVectorParameterValue(FMaterialParameterInfo(ParamName), Val))
+		{
+			OutEmissive = Val;
+			float EmissiveMult = 1.0f;
+			if (Mat->GetScalarParameterValue(FMaterialParameterInfo(TEXT("EmissiveStrength")), EmissiveMult) ||
+				Mat->GetScalarParameterValue(FMaterialParameterInfo(TEXT("EmissiveIntensity")), EmissiveMult))
+			{
+				OutEmissive *= EmissiveMult;
+			}
+			break;
+		}
+	}
+}
+
+const FBrickGICachedMeshTriangles* UBrickGISubsystem::GetOrCacheMeshTriangles(UStaticMesh* Mesh)
+{
+	if (!Mesh || !Mesh->GetRenderData() || Mesh->GetRenderData()->LODResources.IsEmpty())
+	{
+		return nullptr;
+	}
+
+	if (const FBrickGICachedMeshTriangles* Existing = MeshTriangleCache.Find(Mesh))
+	{
+		return Existing;
+	}
+
+	FBrickGICachedMeshTriangles Cached;
+	const FStaticMeshLODResources& LOD0 = Mesh->GetRenderData()->LODResources[0];
+	const FPositionVertexBuffer& PosVB = LOD0.VertexBuffers.PositionVertexBuffer;
+	const FIndexArrayView Indices = LOD0.IndexBuffer.GetArrayView();
+	const uint32 NumVerts = PosVB.GetNumVertices();
+
+	if (NumVerts == 0 || Indices.Num() < 3)
+	{
+		// Fallback: 12-triangle local bounding box proxy so GPU-only cooked meshes still voxelize cleanly
+		const FBox LocalBox = Mesh->GetBoundingBox();
+		if (LocalBox.IsValid)
+		{
+			const FVector3f MinP(LocalBox.Min);
+			const FVector3f MaxP(LocalBox.Max);
+			const FVector3f C[8] = {
+				FVector3f(MinP.X, MinP.Y, MinP.Z), FVector3f(MaxP.X, MinP.Y, MinP.Z),
+				FVector3f(MaxP.X, MaxP.Y, MinP.Z), FVector3f(MinP.X, MaxP.Y, MinP.Z),
+				FVector3f(MinP.X, MinP.Y, MaxP.Z), FVector3f(MaxP.X, MinP.Y, MaxP.Z),
+				FVector3f(MaxP.X, MaxP.Y, MaxP.Z), FVector3f(MinP.X, MaxP.Y, MaxP.Z),
+			};
+			static const int32 BoxIdx[36] = {
+				0,2,1, 0,3,2,  // -Z
+				4,5,6, 4,6,7,  // +Z
+				0,1,5, 0,5,4,  // -Y
+				2,3,7, 2,7,6,  // +Y
+				0,4,7, 0,7,3,  // -X
+				1,2,6, 1,6,5,  // +X
+			};
+			Cached.Triangles.Reserve(12);
+			for (int32 i = 0; i < 36; i += 3)
+			{
+				FBrickGICachedMeshTriangles::FLocalTri Tri;
+				Tri.V0 = C[BoxIdx[i]];
+				Tri.V1 = C[BoxIdx[i + 1]];
+				Tri.V2 = C[BoxIdx[i + 2]];
+				Tri.MaterialIndex = 0;
+				Cached.Triangles.Add(Tri);
+			}
+			return &MeshTriangleCache.Add(Mesh, MoveTemp(Cached));
+		}
+		return nullptr;
+	}
+
+	// Build section-aware triangle list (cap ultra-dense meshes cleanly via stride for mobile voxelizer safety)
+	const int32 TotalTris = Indices.Num() / 3;
+	const int32 TriStride = FMath::Max(1, TotalTris / 4096);
+	Cached.Triangles.Reserve(FMath::Min(TotalTris, 4096));
+
+	for (const FStaticMeshSection& Section : LOD0.Sections)
+	{
+		for (uint32 t = 0; t < Section.NumTriangles; t += TriStride)
+		{
+			const uint32 BaseIdx = Section.FirstIndex + t * 3;
+			if (BaseIdx + 2 >= uint32(Indices.Num()))
+			{
+				break;
+			}
+			const uint32 I0 = Indices[BaseIdx];
+			const uint32 I1 = Indices[BaseIdx + 1];
+			const uint32 I2 = Indices[BaseIdx + 2];
+			if (I0 >= NumVerts || I1 >= NumVerts || I2 >= NumVerts)
+			{
+				continue;
+			}
+			FBrickGICachedMeshTriangles::FLocalTri Tri;
+			Tri.V0 = PosVB.VertexPosition(I0);
+			Tri.V1 = PosVB.VertexPosition(I1);
+			Tri.V2 = PosVB.VertexPosition(I2);
+			Tri.MaterialIndex = Section.MaterialIndex;
+			Cached.Triangles.Add(Tri);
+		}
+	}
+
+	return &MeshTriangleCache.Add(Mesh, MoveTemp(Cached));
+}
+
+void UBrickGISubsystem::GatherWorldTrianglesForBrick(const FIntVector3& GlobalBrick, TArray<FBrickGITriangleGPU>& OutTriangles)
+{
+	const FBox BrickBox = GetGlobalBrickBounds(GlobalBrick).ExpandBy(5.0); // Slight conservative margin
+	constexpr int32 MaxTrisPerBrick = 2048;
+
+	for (const auto& Pair : TrackedPrimitives)
+	{
+		UStaticMeshComponent* Comp = Pair.Key.Get();
+		if (!Comp || !Comp->IsVisible() || !Comp->GetStaticMesh())
+		{
+			continue;
+		}
+		if (!Pair.Value.WorldBounds.Intersect(BrickBox))
+		{
+			continue;
+		}
+
+		const FBrickGICachedMeshTriangles* MeshTris = GetOrCacheMeshTriangles(Comp->GetStaticMesh());
+		if (!MeshTris || MeshTris->Triangles.IsEmpty())
+		{
+			continue;
+		}
+
+		const FTransform& Xform = Pair.Value.WorldTransform;
+		TMap<int32, TPair<FLinearColor, FLinearColor>> MatColorCache;
+
+		for (const auto& LocalTri : MeshTris->Triangles)
+		{
+			if (OutTriangles.Num() >= MaxTrisPerBrick)
+			{
+				return;
+			}
+
+			const FVector W0 = Xform.TransformPosition(FVector(LocalTri.V0));
+			const FVector W1 = Xform.TransformPosition(FVector(LocalTri.V1));
+			const FVector W2 = Xform.TransformPosition(FVector(LocalTri.V2));
+
+			// Fast triangle AABB reject against brick bounds
+			FBox TriBox(ForceInit);
+			TriBox += W0;
+			TriBox += W1;
+			TriBox += W2;
+			if (!TriBox.Intersect(BrickBox))
+			{
+				continue;
+			}
+
+			TPair<FLinearColor, FLinearColor>* Colors = MatColorCache.Find(LocalTri.MaterialIndex);
+			if (!Colors)
+			{
+				FLinearColor Albedo, Emissive;
+				ExtractMaterialColors(Comp, LocalTri.MaterialIndex, Albedo, Emissive);
+				Colors = &MatColorCache.Add(LocalTri.MaterialIndex, TPair<FLinearColor, FLinearColor>(Albedo, Emissive));
+			}
+
+			FBrickGITriangleGPU GpuTri;
+			GpuTri.V0_AlbedoR = FVector4f(float(W0.X), float(W0.Y), float(W0.Z), Colors->Key.R);
+			GpuTri.V1_AlbedoG = FVector4f(float(W1.X), float(W1.Y), float(W1.Z), Colors->Key.G);
+			GpuTri.V2_AlbedoB = FVector4f(float(W2.X), float(W2.Y), float(W2.Z), Colors->Key.B);
+			GpuTri.Emissive_Opacity = FVector4f(Colors->Value.R, Colors->Value.G, Colors->Value.B, 1.0f);
+			OutTriangles.Add(GpuTri);
+		}
+	}
+}
+
+void UBrickGISubsystem::GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, FLinearColor& OutSkyColor) const
+{
+	OutLights.Reset();
+	OutSkyColor = FLinearColor(0.12f, 0.16f, 0.24f, 1.0f);
+
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	for (TActorIterator<AActor> It(World); It; ++It)
+	{
+		AActor* Actor = *It;
+		if (!Actor || Actor->IsHidden())
+		{
+			continue;
+		}
+
+		TInlineComponentArray<ULightComponentBase*> LightComps;
+		Actor->GetComponents(LightComps);
+		for (ULightComponentBase* BaseComp : LightComps)
+		{
+			if (!BaseComp || !BaseComp->IsVisible() || BaseComp->Intensity <= 0.0f)
+			{
+				continue;
+			}
+
+			if (USkyLightComponent* Sky = Cast<USkyLightComponent>(BaseComp))
+			{
+				OutSkyColor = Sky->GetLightColor() * Sky->Intensity;
+				continue;
+			}
+
+			if (OutLights.Num() >= 16)
+			{
+				continue;
+			}
+
+			if (UDirectionalLightComponent* Dir = Cast<UDirectionalLightComponent>(BaseComp))
+			{
+				const FVector3f Forward = FVector3f(Dir->GetComponentRotation().Vector()).GetSafeNormal();
+				const FLinearColor Col = Dir->GetLightColor() * Dir->Intensity;
+				FBrickGILightGPU L;
+				L.Position_Radius = FVector4f(-Forward.X, -Forward.Y, -Forward.Z, 0.0f);
+				L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 0.0f);
+				L.Direction_CosOuter = FVector4f(Forward.X, Forward.Y, Forward.Z, -1.0f);
+				OutLights.Add(L);
+			}
+			else if (USpotLightComponent* Spot = Cast<USpotLightComponent>(BaseComp))
+			{
+				const FVector3f Pos = FVector3f(Spot->GetComponentLocation());
+				const FVector3f Forward = FVector3f(Spot->GetComponentRotation().Vector()).GetSafeNormal();
+				const float UnitScale = (Spot->IntensityUnits == ELightUnits::Candelas) ? 1.0f
+					: ((Spot->IntensityUnits == ELightUnits::Lumens) ? (1.0f / (4.0f * PI)) : 0.001f);
+				const FLinearColor Col = Spot->GetLightColor() * (Spot->Intensity * UnitScale);
+				FBrickGILightGPU L;
+				L.Position_Radius = FVector4f(Pos.X, Pos.Y, Pos.Z, Spot->AttenuationRadius);
+				L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 2.0f);
+				L.Direction_CosOuter = FVector4f(Forward.X, Forward.Y, Forward.Z, FMath::Cos(FMath::DegreesToRadians(Spot->OuterConeAngle)));
+				OutLights.Add(L);
+			}
+			else if (UPointLightComponent* Point = Cast<UPointLightComponent>(BaseComp))
+			{
+				const FVector3f Pos = FVector3f(Point->GetComponentLocation());
+				const float UnitScale = (Point->IntensityUnits == ELightUnits::Candelas) ? 1.0f
+					: ((Point->IntensityUnits == ELightUnits::Lumens) ? (1.0f / (4.0f * PI)) : 0.001f);
+				const FLinearColor Col = Point->GetLightColor() * (Point->Intensity * UnitScale);
+				FBrickGILightGPU L;
+				L.Position_Radius = FVector4f(Pos.X, Pos.Y, Pos.Z, Point->AttenuationRadius);
+				L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 1.0f);
+				L.Direction_CosOuter = FVector4f(0.0f, 0.0f, -1.0f, -1.0f);
+				OutLights.Add(L);
+			}
+		}
+	}
+}
+
+void UBrickGISubsystem::RecycleOutOfRangeBricks(TArray<FBrickGIClearBrickGPU>& OutClears)
+{
+	TArray<FIntVector3> ToRemove;
+	for (const auto& Pair : BricksTable)
+	{
+		if (!IsGlobalBrickInMapBox(Pair.Key) || Pair.Value.bRemove)
+		{
+			ToRemove.Add(Pair.Key);
+		}
+	}
+
+	for (const FIntVector3& Key : ToRemove)
+	{
+		if (FBrickRecord* Rec = BricksTable.Find(Key))
+		{
+			if (Rec->bAllocated)
+			{
+				if (IsGlobalBrickInMapBox(Key))
+				{
+					FBrickGIClearBrickGPU ClearCmd;
+					ClearCmd.BrickCoord = GlobalToLocalBrick(Key);
+					ClearCmd.AtlasBiasPacked = uint32(Rec->AtlasBias.X) | (uint32(Rec->AtlasBias.Y) << 16);
+					OutClears.Add(ClearCmd);
+				}
+				BrickAllocator.Free(Rec->AtlasBias);
+				VisFacesAllocator.FreePagesList(Rec->PageList);
+			}
+		}
+		BricksTable.Remove(Key);
+	}
+}
+
+void UBrickGISubsystem::Tick(float DeltaTime)
+{
+	UWorld* World = GetWorld();
+	if (!World || CVarBrickGIEnable.GetValueOnGameThread() == 0)
+	{
+		return;
+	}
+
+	const float CurrentVoxelSize = FMath::Max(10.0f, CVarBrickGIVoxelSizeCm.GetValueOnGameThread());
+	if (!FMath::IsNearlyEqual(CurrentVoxelSize, LastVoxelSizeCm) || CVarBrickGIForceReset.GetValueOnGameThread() != 0)
+	{
+		LastVoxelSizeCm = CurrentVoxelSize;
+		CVarBrickGIForceReset->Set(0, ECVF_SetByCode);
+		ResetBrickScene();
+	}
+
+	++FrameCounter;
+	TSharedPtr<FBrickGIFrameUpload> Upload = MakeShared<FBrickGIFrameUpload>();
+	Upload->FrameIndex = FrameCounter;
+	Upload->VoxelSizeCm = CurrentVoxelSize;
+	Upload->bResetAll = bPendingFullReset;
+
+	const FVector3f CamPos = GetCameraWorldPos();
+	const FVector3f CamForward = GetCameraForward();
+	const FIntVector3 CamBrick = WorldToGlobalBrick(CamPos);
+	const FIntVector3 DesiredMinBrick(
+		CamBrick.X - BrickGIConstants::WorldBricksXY / 2,
+		CamBrick.Y - BrickGIConstants::WorldBricksXY / 2,
+		CamBrick.Z - BrickGIConstants::WorldBricksZ / 2);
+
+	if (!bInitializedOrigin || bPendingFullReset)
+	{
+		MapBoxMinGlobalBrick = DesiredMinBrick;
+		bInitializedOrigin = true;
+		bPendingFullReset = false;
+	}
+	else
+	{
+		// Trigger Brick Reprojection (SIGGRAPH 2024 p.24) when camera moves by >= 1 BrickGroup (4 bricks)
+		const FIntVector3 Delta = DesiredMinBrick - MapBoxMinGlobalBrick;
+		if (FMath::Abs(Delta.X) >= BrickGIConstants::BrickGroupDim ||
+			FMath::Abs(Delta.Y) >= BrickGIConstants::BrickGroupDim ||
+			FMath::Abs(Delta.Z) >= BrickGIConstants::BrickGroupDim)
+		{
+			// Align shift to BrickGroup boundaries for clean BitMask shift
+			const FIntVector3 AlignedShift(
+				(Delta.X / BrickGIConstants::BrickGroupDim) * BrickGIConstants::BrickGroupDim,
+				(Delta.Y / BrickGIConstants::BrickGroupDim) * BrickGIConstants::BrickGroupDim,
+				(Delta.Z / BrickGIConstants::BrickGroupDim) * BrickGIConstants::BrickGroupDim);
+			MapBoxMinGlobalBrick += AlignedShift;
+			Upload->Reprojection.bNeedsReprojection = true;
+			Upload->Reprojection.BrickShift = AlignedShift;
+			RecycleOutOfRangeBricks(Upload->BricksToClear);
+		}
+	}
+
+	const float BrickSizeCm = GetBrickCellSizeCm();
+	Upload->WorldOriginCm = FVector3f(
+		MapBoxMinGlobalBrick.X * BrickSizeCm,
+		MapBoxMinGlobalBrick.Y * BrickSizeCm,
+		MapBoxMinGlobalBrick.Z * BrickSizeCm);
+
+	// 1. Scan StaticMeshComponents for added, moved, or removed geometry (SIGGRAPH 2024 p.12)
+	for (auto& Pair : TrackedPrimitives)
+	{
+		Pair.Value.bSeenThisFrame = false;
+	}
+
+	TSet<FIntVector3> DirtyBrickSet;
+	auto MarkBoundsDirty = [&](const FBox& Box)
+	{
+		if (!Box.IsValid)
+		{
+			return;
+		}
+		const FIntVector3 BMin = WorldToGlobalBrick(FVector3f(Box.Min));
+		const FIntVector3 BMax = WorldToGlobalBrick(FVector3f(Box.Max));
+		for (int32 z = BMin.Z; z <= BMax.Z; ++z)
+		{
+			for (int32 y = BMin.Y; y <= BMax.Y; ++y)
+			{
+				for (int32 x = BMin.X; x <= BMax.X; ++x)
+				{
+					const FIntVector3 Coord(x, y, z);
+					if (IsGlobalBrickInMapBox(Coord))
+					{
+						DirtyBrickSet.Add(Coord);
+					}
+				}
+			}
+		}
+	};
+
+	for (TActorIterator<AActor> It(World); It; ++It)
+	{
+		AActor* Actor = *It;
+		if (!Actor || Actor->IsHidden())
+		{
+			continue;
+		}
+
+		TInlineComponentArray<UStaticMeshComponent*> MeshComps;
+		Actor->GetComponents(MeshComps);
+		for (UStaticMeshComponent* Comp : MeshComps)
+		{
+			if (!Comp || !Comp->IsVisible() || !Comp->GetStaticMesh())
+			{
+				continue;
+			}
+			// Skip sky sphere / huge non-shadow background meshes (> 200m extent)
+			const FBox WorldBounds = Comp->Bounds.GetBox();
+			if (WorldBounds.GetExtent().GetMax() > 20000.0)
+			{
+				continue;
+			}
+
+			const FTransform CurXform = Comp->GetComponentTransform();
+			FBrickGIPrimitiveState* State = TrackedPrimitives.Find(Comp);
+			if (!State)
+			{
+				FBrickGIPrimitiveState NewState;
+				NewState.WorldBounds = WorldBounds;
+				NewState.WorldTransform = CurXform;
+				NewState.bSeenThisFrame = true;
+				TrackedPrimitives.Add(Comp, NewState);
+				MarkBoundsDirty(WorldBounds);
+			}
+			else
+			{
+				State->bSeenThisFrame = true;
+				if (!State->WorldTransform.Equals(CurXform, 0.05f))
+				{
+					MarkBoundsDirty(State->WorldBounds);
+					MarkBoundsDirty(WorldBounds);
+					State->WorldBounds = WorldBounds;
+					State->WorldTransform = CurXform;
+				}
+			}
+		}
+	}
+
+	// Detect deleted/hidden primitives
+	TArray<TWeakObjectPtr<UStaticMeshComponent>> RemovedComps;
+	for (const auto& Pair : TrackedPrimitives)
+	{
+		if (!Pair.Key.IsValid() || !Pair.Value.bSeenThisFrame)
+		{
+			MarkBoundsDirty(Pair.Value.WorldBounds);
+			RemovedComps.Add(Pair.Key);
+		}
+	}
+	for (const auto& Key : RemovedComps)
+	{
+		TrackedPrimitives.Remove(Key);
+	}
+
+	// Enqueue dirty bricks into CandidateBricks
+	for (const FIntVector3& DirtyCoord : DirtyBrickSet)
+	{
+		FBrickRecord* Existing = BricksTable.Find(DirtyCoord);
+		if (!Existing)
+		{
+			FBrickRecord Rec;
+			Rec.WorldBrickCoord = DirtyCoord;
+			Rec.bDirty = true;
+			BricksTable.Add(DirtyCoord, MoveTemp(Rec));
+			CandidateBricks.AddUnique(DirtyCoord);
+		}
+		else if (!Existing->bDirty)
+		{
+			Existing->bDirty = true;
+			CandidateBricks.AddUnique(DirtyCoord);
+		}
+	}
+
+	// 2. Priority select k bricks from CandidateBricks: Frustum first, then distance (SIGGRAPH 2024 p.13)
+	if (CandidateBricks.Num() > 1)
+	{
+		CandidateBricks.Sort([&](const FIntVector3& A, const FIntVector3& B)
+		{
+			const FVector3f CenterA = (FVector3f(A) + FVector3f(0.5f)) * BrickSizeCm;
+			const FVector3f CenterB = (FVector3f(B) + FVector3f(0.5f)) * BrickSizeCm;
+			const FVector3f DirA = CenterA - CamPos;
+			const FVector3f DirB = CenterB - CamPos;
+			const float DistSqA = DirA.SizeSquared();
+			const float DistSqB = DirB.SizeSquared();
+			const bool bInFrontA = FVector3f::DotProduct(DirA, CamForward) > -BrickSizeCm;
+			const bool bInFrontB = FVector3f::DotProduct(DirB, CamForward) > -BrickSizeCm;
+			if (bInFrontA != bInFrontB)
+			{
+				return bInFrontA;
+			}
+			return DistSqA < DistSqB;
+		});
+	}
+
+	const int32 MaxBricksThisFrame = FMath::Max(1, CVarBrickGIBricksPerFrame.GetValueOnGameThread());
+	int32 ProcessedCount = 0;
+
+	for (int32 i = 0; i < CandidateBricks.Num() && ProcessedCount < MaxBricksThisFrame; )
+	{
+		const FIntVector3 GlobalCoord = CandidateBricks[i];
+		CandidateBricks.RemoveAt(i);
+
+		if (!IsGlobalBrickInMapBox(GlobalCoord))
+		{
+			continue;
+		}
+
+		FBrickRecord* Rec = BricksTable.Find(GlobalCoord);
+		if (!Rec)
+		{
+			continue;
+		}
+
+		TArray<FBrickGITriangleGPU> BrickTris;
+		GatherWorldTrianglesForBrick(GlobalCoord, BrickTris);
+
+		if (BrickTris.IsEmpty())
+		{
+			// Geometry moved out of this brick -> clear & recycle!
+			if (Rec->bAllocated)
+			{
+				FBrickGIClearBrickGPU ClearCmd;
+				ClearCmd.BrickCoord = GlobalToLocalBrick(GlobalCoord);
+				ClearCmd.AtlasBiasPacked = uint32(Rec->AtlasBias.X) | (uint32(Rec->AtlasBias.Y) << 16);
+				Upload->BricksToClear.Add(ClearCmd);
+				BrickAllocator.Free(Rec->AtlasBias);
+				VisFacesAllocator.FreePagesList(Rec->PageList);
+			}
+			BricksTable.Remove(GlobalCoord);
+			continue;
+		}
+
+		if (!Rec->bAllocated)
+		{
+			if (!BrickAllocator.Allocate(Rec->AtlasBias))
+			{
+				// Recycle furthest bricks if full
+				RecycleOutOfRangeBricks(Upload->BricksToClear);
+				if (!BrickAllocator.Allocate(Rec->AtlasBias))
+				{
+					break;
+				}
+			}
+			if (!VisFacesAllocator.AllocatePages(BrickGIConstants::PagesPerBrick, Rec->PageList))
+			{
+				BrickAllocator.Free(Rec->AtlasBias);
+				break;
+			}
+			Rec->bAllocated = true;
+		}
+
+		FBrickGIDispatchBrickGPU Cmd;
+		Cmd.BrickCoord = GlobalToLocalBrick(GlobalCoord);
+		Cmd.AtlasBiasPacked = uint32(Rec->AtlasBias.X) | (uint32(Rec->AtlasBias.Y) << 16);
+		Cmd.TriStart = uint32(Upload->VoxelizerTriangles.Num());
+		Cmd.TriCount = uint32(BrickTris.Num());
+		Cmd.PageTableStart = uint32(Upload->BrickPageTable.Num());
+		Cmd.PageCount = uint32(Rec->PageList.Num());
+
+		Upload->VoxelizerTriangles.Append(BrickTris);
+		Upload->BrickPageTable.Append(Rec->PageList);
+		Upload->BricksToVoxelize.Add(Cmd);
+
+		Rec->bDirty = false;
+		Rec->bVoxelized = true;
+		WaitForInjectBricks.AddUnique(GlobalCoord);
+		++ProcessedCount;
+	}
+
+	// 3. Schedule active voxelized bricks for DirectLighting + Multi-Bounce Radiosity (round-robin + newly voxelized priority)
+	const int32 MaxLightingBricks = FMath::Max(1, CVarBrickGILightingBricksPerFrame.GetValueOnGameThread());
+	TSet<FIntVector3> ScheduledLighting;
+
+	// Prioritize newly voxelized bricks first
+	while (!WaitForInjectBricks.IsEmpty() && Upload->BricksToLight.Num() < MaxLightingBricks)
+	{
+		const FIntVector3 GlobalCoord = WaitForInjectBricks[0];
+		WaitForInjectBricks.RemoveAt(0);
+		if (const FBrickRecord* Rec = BricksTable.Find(GlobalCoord))
+		{
+			if (Rec->bAllocated && Rec->bVoxelized && IsGlobalBrickInMapBox(GlobalCoord))
+			{
+				FBrickGIDispatchBrickGPU LitCmd;
+				LitCmd.BrickCoord = GlobalToLocalBrick(GlobalCoord);
+				LitCmd.AtlasBiasPacked = uint32(Rec->AtlasBias.X) | (uint32(Rec->AtlasBias.Y) << 16);
+				LitCmd.TriStart = 0;
+				LitCmd.TriCount = 0;
+				LitCmd.PageTableStart = 0;
+				LitCmd.PageCount = uint32(Rec->PageList.Num());
+				Upload->BricksToLight.Add(LitCmd);
+				ScheduledLighting.Add(GlobalCoord);
+			}
+		}
+	}
+
+	// Fill remaining lighting budget with round-robin active bricks for continuous multi-bounce convergence
+	if (Upload->BricksToLight.Num() < MaxLightingBricks && !BricksTable.IsEmpty())
+	{
+		TArray<FIntVector3> AllKeys;
+		BricksTable.GetKeys(AllKeys);
+		const int32 NumKeys = AllKeys.Num();
+		for (int32 Step = 0; Step < NumKeys && Upload->BricksToLight.Num() < MaxLightingBricks; ++Step)
+		{
+			const int32 Idx = (LightingRoundRobinCursor + Step) % NumKeys;
+			const FIntVector3& Key = AllKeys[Idx];
+			if (ScheduledLighting.Contains(Key) || !IsGlobalBrickInMapBox(Key))
+			{
+				continue;
+			}
+			const FBrickRecord& Rec = BricksTable[Key];
+			if (Rec.bAllocated && Rec.bVoxelized)
+			{
+				FBrickGIDispatchBrickGPU LitCmd;
+				LitCmd.BrickCoord = GlobalToLocalBrick(Key);
+				LitCmd.AtlasBiasPacked = uint32(Rec.AtlasBias.X) | (uint32(Rec.AtlasBias.Y) << 16);
+				LitCmd.TriStart = 0;
+				LitCmd.TriCount = 0;
+				LitCmd.PageTableStart = 0;
+				LitCmd.PageCount = uint32(Rec.PageList.Num());
+				Upload->BricksToLight.Add(LitCmd);
+				ScheduledLighting.Add(Key);
+			}
+		}
+		LightingRoundRobinCursor = (LightingRoundRobinCursor + MaxLightingBricks) % FMath::Max(1, NumKeys);
+	}
+
+	// 4. Gather lights & sky
+	GatherSceneLights(Upload->Lights, Upload->SkyAmbientColor);
+
+	Upload->TotalActiveBricks = BrickAllocator.GetAllocatedCount();
+	Upload->TotalAllocatedPages = VisFacesAllocator.GetAllocatedCount();
+	Upload->PendingCandidateBricks = CandidateBricks.Num();
+
+	{
+		FScopeLock Lock(&UploadLock);
+		LatestUpload = Upload;
+	}
+
+	if (FMobileBrickGIModule::Get().GetViewExtension().IsValid())
+	{
+		FMobileBrickGIModule::Get().GetViewExtension()->SubmitWorldUpload(World, Upload);
+	}
+}
+
+TSharedPtr<FBrickGIFrameUpload> UBrickGISubsystem::GetLatestFrameUpload() const
+{
+	FScopeLock Lock(&UploadLock);
+	return LatestUpload;
+}
+
+void UBrickGISubsystem::ForceFullSyncUpdate(int32 MaxIterations)
+{
+	for (int32 i = 0; i < MaxIterations; ++i)
+	{
+		Tick(0.016f);
+		if (CandidateBricks.IsEmpty() && WaitForInjectBricks.IsEmpty())
+		{
+			break;
+		}
+	}
+}
