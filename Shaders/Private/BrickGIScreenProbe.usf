@@ -39,6 +39,7 @@ float    TemporalAlpha;
 Texture3D<uint>   BrickGroupBitMask;
 Texture3D<uint2>  BrickTexture;
 Texture2D<uint>   BrickBitMask;
+Texture2D<uint>   BrickVoxelBitMask;
 Texture3D<float>  BrickOpacityAtlas;
 Texture3D<uint>   BrickMappingAtlas;
 Texture2D<float3> BrickVisFacesLighting;
@@ -332,7 +333,7 @@ void TraceScreenProbesHDDACS(
 	FBrickGIHit Hit = TraceBrickHDDA(
 		RayOrigin, RayDir, 8000.0,
 		WorldOriginCm, VoxelSizeCm, 48u,
-		BrickGroupBitMask, BrickTexture, BrickBitMask, BrickOpacityAtlas, BrickMappingAtlas);
+		BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas);
 
 	float3 RayRadiance = float3(0.0, 0.0, 0.0);
 	if (Hit.bHit)
@@ -350,10 +351,10 @@ void TraceScreenProbesHDDACS(
 	uint2 AtlasPx = ProbeCoord * SCREEN_PROBE_OCT_DIM + GroupThreadId.xy;
 	RWProbeRadianceAtlas[AtlasPx] = RayRadiance;
 
-	SharedIrradiance[GroupIndex] = float4(RayRadiance, 1.0);
+	SharedIrradiance[GroupIndex] = float4(RayRadiance, float(Hit.StepCount));
 	GroupMemoryBarrierWithGroupSync();
 
-	// Parallel reduction of 64 cosine-weighted hemisphere rays -> Irradiance (PI * avg(L_i))
+	// Parallel reduction of 64 cosine-weighted hemisphere rays -> Irradiance (PI * avg(L_i)) + exact AvgSteps
 	[unroll]
 	for (uint stride = 32u; stride > 0u; stride >>= 1u)
 	{
@@ -366,6 +367,19 @@ void TraceScreenProbesHDDACS(
 
 	if (GroupIndex == 0u)
 	{
+		if (DebugViewMode == 6u)
+		{
+			// VoxelRT Iters/ray Heatmap: Blue(0) -> Cyan(8) -> Green(14) -> Yellow(22) -> Red(32+)
+			float AvgSteps = SharedIrradiance[0].w * (1.0 / 64.0);
+			float t = saturate(AvgSteps * (1.0 / 32.0));
+			float3 Heat = float3(
+				saturate(t * 2.0 - 0.5),
+				saturate(1.5 - abs(t * 2.0 - 1.0) * 1.5),
+				saturate(1.0 - t * 2.0));
+			RWProbeIrradiance[ProbeCoord] = Heat;
+			return;
+		}
+
 		float3 AvgRadiance = SharedIrradiance[0].rgb * (1.0 / 64.0);
 		float3 NewIrr      = AvgRadiance * 3.14159265;
 
@@ -654,7 +668,7 @@ void TemporalDenoiseCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float DeviceZ  = SceneDepthTex.Load(int3(PixelPos, 0)).r;
 	float3 CurGI   = IndirectDiffuseTex.Load(int3(LocalPx, 0));
 
-	if (DeviceZ <= 1e-6 || DebugViewMode == 2u || DebugViewMode == 5u)
+	if (DeviceZ <= 1e-6 || DebugViewMode == 2u || DebugViewMode == 5u || DebugViewMode == 6u)
 	{
 		RWIndirectHistoryOut[LocalPx] = float4(CurGI, 0.0);
 		return;
@@ -747,7 +761,7 @@ float4 BrickGICompositePS(
 
 	float3 IndirectIrradiance = PrevIndirectHistoryTex.Load(int3(LocalPx, 0)).rgb;
 
-	if (DebugViewMode == 1u || DebugViewMode == 2u || DebugViewMode == 5u)
+	if (DebugViewMode == 1u || DebugViewMode == 2u || DebugViewMode == 5u || DebugViewMode == 6u)
 	{
 		return float4(IndirectIrradiance, 1.0);
 	}

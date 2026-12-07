@@ -33,7 +33,7 @@ TAutoConsoleVariable<int32> CVarBrickGIQuarterRate(
 
 TAutoConsoleVariable<int32> CVarBrickGIDebugView(
 	TEXT("r.BrickGI.DebugView"), 0,
-	TEXT("0=FinalComposite, 1=IndirectGIOnly, 2=Voxel6FaceLighting, 3=ScreenProbeAtlas, 4=DirectOnly(NoGI), 5=Voxel6FaceNormal"), ECVF_RenderThreadSafe);
+	TEXT("0=FinalComposite, 1=IndirectGIOnly, 2=Voxel6FaceLighting, 3=ScreenProbeAtlas, 4=DirectOnly(NoGI), 5=Voxel6FaceNormal, 6=HDDAItersHeatmap"), ECVF_RenderThreadSafe);
 
 TAutoConsoleVariable<int32> CVarBrickGIBricksPerFrame(
 	TEXT("r.BrickGI.BricksPerFrame"), 15,
@@ -66,6 +66,10 @@ TAutoConsoleVariable<float> CVarBrickGITemporalAlpha(
 TAutoConsoleVariable<int32> CVarBrickGIForceReset(
 	TEXT("r.BrickGI.ForceReset"), 0,
 	TEXT("Set to 1 to force a full BrickGI reset and re-voxelization."), ECVF_Default);
+
+TAutoConsoleVariable<int32> CVarBrickGIHDDAOpt(
+	TEXT("r.BrickGI.HDDAOpt"), 1,
+	TEXT("0=Baseline SIGGRAPH 2024 3D Opacity+FloatDiv HDDA, 1=VoxelRT Integer-Bitmask+256KB 64-bit Leaf VoxelBitMask HDDA."), ECVF_RenderThreadSafe);
 
 void UBrickGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {

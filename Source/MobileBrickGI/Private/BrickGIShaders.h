@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "GlobalShader.h"
 #include "ShaderParameterStruct.h"
+#include "ShaderPermutation.h"
 #include "RenderGraphUtils.h"
 #include "BrickGITypes.h"
 
@@ -50,6 +51,7 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint32>, RWBrickPageCursor)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint2>, RWBrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickVoxelBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint32>, RWBrickGroupBitMask)
 		SHADER_PARAMETER(uint32, NumDispatchBricks)
 	END_SHADER_PARAMETER_STRUCT()
@@ -74,7 +76,23 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickVisFacesNormal)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWBrickVisFacesEmissive)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWBrickVisFacesLighting)
+		SHADER_PARAMETER(uint32, NumDispatchBricks)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FBrickBuildBitMasksCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickBuildBitMasksCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickBuildBitMasksCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FBrickGIDispatchBrickGPU>, DispatchBricks)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FTempVoxelFace>, TempBrickFaces)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickVoxelBitMask)
 		SHADER_PARAMETER(uint32, NumDispatchBricks)
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -91,6 +109,7 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FBrickGIClearBrickGPU>, ClearBricks)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint2>, RWBrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickVoxelBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint32>, RWBrickGroupBitMask)
 		SHADER_PARAMETER(uint32, NumClearBricks)
 	END_SHADER_PARAMETER_STRUCT()
@@ -167,6 +186,9 @@ public:
 	DECLARE_GLOBAL_SHADER(FBrickDirectLightingCS);
 	SHADER_USE_PARAMETER_STRUCT(FBrickDirectLightingCS, FGlobalShader);
 
+	class FUseVoxelRTHDDADim : SHADER_PERMUTATION_BOOL("BRICKGI_VOXELRT_HDDA");
+	using FPermutationDomain = TShaderPermutationDomain<FUseVoxelRTHDDADim>;
+
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FLightingFaceItem>, LightingFacesSRV)
@@ -175,6 +197,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickGroupBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint2>, BrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVoxelBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<float>, BrickOpacityAtlas)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickMappingAtlas)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVisFacesAlbedo)
@@ -196,6 +219,9 @@ public:
 	DECLARE_GLOBAL_SHADER(FBrickRadiosityCS);
 	SHADER_USE_PARAMETER_STRUCT(FBrickRadiosityCS, FGlobalShader);
 
+	class FUseVoxelRTHDDADim : SHADER_PERMUTATION_BOOL("BRICKGI_VOXELRT_HDDA");
+	using FPermutationDomain = TShaderPermutationDomain<FUseVoxelRTHDDADim>;
+
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FLightingFaceItem>, LightingFacesSRV)
@@ -203,6 +229,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickGroupBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint2>, BrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVoxelBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<float>, BrickOpacityAtlas)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickMappingAtlas)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVisFacesAlbedo)
@@ -275,6 +302,9 @@ public:
 	DECLARE_GLOBAL_SHADER(FTraceScreenProbesHDDACS);
 	SHADER_USE_PARAMETER_STRUCT(FTraceScreenProbesHDDACS, FGlobalShader);
 
+	class FUseVoxelRTHDDADim : SHADER_PERMUTATION_BOOL("BRICKGI_VOXELRT_HDDA");
+	using FPermutationDomain = TShaderPermutationDomain<FUseVoxelRTHDDADim>;
+
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
@@ -282,6 +312,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickGroupBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint2>, BrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVoxelBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<float>, BrickOpacityAtlas)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickMappingAtlas)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesLighting)
@@ -293,6 +324,7 @@ public:
 		SHADER_PARAMETER(FVector3f, SkyAmbientColor)
 		SHADER_PARAMETER(float, SkyIntensity)
 		SHADER_PARAMETER(uint32, FrameIndex)
+		SHADER_PARAMETER(uint32, DebugViewMode)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }

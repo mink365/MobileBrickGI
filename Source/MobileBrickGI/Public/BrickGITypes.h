@@ -77,6 +77,7 @@ struct FBrickGIMemoryStats
 	uint64 BrickGroupBitMaskBytes = 0;
 	uint64 BrickTextureBytes = 0;
 	uint64 BrickBitMaskBytes = 0;
+	uint64 BrickVoxelBitMaskBytes = 0;
 	uint64 BrickOpacityAtlasBytes = 0;
 	uint64 BrickMappingAtlasBytes = 0;
 	uint64 VisFacesAlbedoBytes = 0;
@@ -92,7 +93,15 @@ struct FBrickGIMemoryStats
 			VisFacesAlbedoBytes + VisFacesNormalBytes + VisFacesLightingBytes + VisFacesEmissiveBytes;
 	}
 
+	uint64 GetVoxelRTOptCoreBytes() const
+	{
+		return BrickGroupBitMaskBytes + BrickTextureBytes + BrickVoxelBitMaskBytes +
+			BrickMappingAtlasBytes +
+			VisFacesAlbedoBytes + VisFacesNormalBytes + VisFacesLightingBytes + VisFacesEmissiveBytes;
+	}
+
 	double GetCore9TexturesMB() const { return double(GetCore9TexturesBytes()) / (1024.0 * 1024.0); }
+	double GetVoxelRTOptCoreMB() const { return double(GetVoxelRTOptCoreBytes()) / (1024.0 * 1024.0); }
 	double GetScreenProbeMB() const { return double(ScreenProbeAtlasBytes) / (1024.0 * 1024.0); }
 };
 
@@ -131,3 +140,4 @@ extern TAutoConsoleVariable<float> CVarBrickGISkyIntensity;
 extern TAutoConsoleVariable<float> CVarBrickGIVoxelSizeCm;
 extern TAutoConsoleVariable<float> CVarBrickGITemporalAlpha;
 extern TAutoConsoleVariable<int32> CVarBrickGIForceReset;
+extern TAutoConsoleVariable<int32> CVarBrickGIHDDAOpt;

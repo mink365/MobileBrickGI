@@ -40,7 +40,8 @@ struct FBrickGIGPUPool
 	TRefCountPtr<IPooledRenderTarget> BrickGroupBitMask;        // 32x64x8   R32_UINT        (64 KB)
 	TRefCountPtr<IPooledRenderTarget> BrickTexture;             // 128x128x32 R16G16_UINT    (2 MB)
 	TRefCountPtr<IPooledRenderTarget> BrickBitMask;             // 64x128    R32_UINT        (32 KB)
-	TRefCountPtr<IPooledRenderTarget> BrickOpacityAtlas;        // 512x512x8 R8              (2 MB)
+	TRefCountPtr<IPooledRenderTarget> BrickVoxelBitMask;        // 512x128   R32_UINT        (256 KB - VoxelRT 4x4x4 leaf masks)
+	TRefCountPtr<IPooledRenderTarget> BrickOpacityAtlas;        // 512x512x8 R8              (2 MB - legacy baseline A/B)
 	TRefCountPtr<IPooledRenderTarget> BrickMappingAtlas;        // 512x512x8 R32_UINT        (8 MB)
 	TRefCountPtr<IPooledRenderTarget> BrickVisFacesAlbedo;      // 1024x1024 R32_UINT        (4 MB)
 	TRefCountPtr<IPooledRenderTarget> BrickVisFacesNormal;      // 1024x1024 R32_UINT        (4 MB)
@@ -70,6 +71,7 @@ struct FBrickGIGPUPool
 		BrickGroupBitMask.SafeRelease();
 		BrickTexture.SafeRelease();
 		BrickBitMask.SafeRelease();
+		BrickVoxelBitMask.SafeRelease();
 		BrickOpacityAtlas.SafeRelease();
 		BrickMappingAtlas.SafeRelease();
 		BrickVisFacesAlbedo.SafeRelease();
@@ -125,6 +127,7 @@ private:
 		FRDGTextureRef BrickGroupBitMask = nullptr;
 		FRDGTextureRef BrickTexture = nullptr;
 		FRDGTextureRef BrickBitMask = nullptr;
+		FRDGTextureRef BrickVoxelBitMask = nullptr;
 		FRDGTextureRef BrickOpacityAtlas = nullptr;
 		FRDGTextureRef BrickMappingAtlas = nullptr;
 		FRDGTextureRef VisFacesAlbedo = nullptr;

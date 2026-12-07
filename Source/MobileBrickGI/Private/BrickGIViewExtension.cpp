@@ -85,20 +85,23 @@ void FBrickGIViewExtension::DumpStatsToLog() const
 	UE_LOG(LogMobileBrickGI, Display, TEXT("  BrickGroupBitMask   : %.3f MB (32x64x8 R32_UINT)"), double(M.BrickGroupBitMaskBytes) / (1024.0 * 1024.0));
 	UE_LOG(LogMobileBrickGI, Display, TEXT("  BrickTexture        : %.3f MB (128x128x32 R16G16_UINT)"), double(M.BrickTextureBytes) / (1024.0 * 1024.0));
 	UE_LOG(LogMobileBrickGI, Display, TEXT("  BrickBitMask        : %.3f MB (64x128 R32_UINT)"), double(M.BrickBitMaskBytes) / (1024.0 * 1024.0));
-	UE_LOG(LogMobileBrickGI, Display, TEXT("  BrickOpacityAtlas   : %.3f MB (512x512x8 R8)"), double(M.BrickOpacityAtlasBytes) / (1024.0 * 1024.0));
+	UE_LOG(LogMobileBrickGI, Display, TEXT("  BrickVoxelBitMask   : %.3f MB (512x128 R32_UINT, VoxelRT 4x4x4 leaf)"), double(M.BrickVoxelBitMaskBytes) / (1024.0 * 1024.0));
+	UE_LOG(LogMobileBrickGI, Display, TEXT("  BrickOpacityAtlas   : %.3f MB (512x512x8 R8, legacy A/B baseline)"), double(M.BrickOpacityAtlasBytes) / (1024.0 * 1024.0));
 	UE_LOG(LogMobileBrickGI, Display, TEXT("  BrickMappingAtlas   : %.3f MB (512x512x8 R32_UINT)"), double(M.BrickMappingAtlasBytes) / (1024.0 * 1024.0));
 	UE_LOG(LogMobileBrickGI, Display, TEXT("  VisFacesAlbedoAtlas : %.3f MB (1024x1024 R32_UINT)"), double(M.VisFacesAlbedoBytes) / (1024.0 * 1024.0));
 	UE_LOG(LogMobileBrickGI, Display, TEXT("  VisFacesNormalAtlas : %.3f MB (1024x1024 R32_UINT)"), double(M.VisFacesNormalBytes) / (1024.0 * 1024.0));
 	UE_LOG(LogMobileBrickGI, Display, TEXT("  VisFacesLightAtlas  : %.3f MB (1024x1024 R11G11B10F)"), double(M.VisFacesLightingBytes) / (1024.0 * 1024.0));
 	UE_LOG(LogMobileBrickGI, Display, TEXT("  VisFacesEmisAtlas   : %.3f MB (1024x1024 R11G11B10F)"), double(M.VisFacesEmissiveBytes) / (1024.0 * 1024.0));
+	UE_LOG(LogMobileBrickGI, Display, TEXT("VoxelRT Core Net VRAM : %.3f MB (saves %.3f MB vs 28.094 MB baseline when legacy Opacity/BrickBitMask retired)"),
+		M.GetVoxelRTOptCoreMB(), M.GetCore9TexturesMB() - M.GetVoxelRTOptCoreMB());
 	UE_LOG(LogMobileBrickGI, Display, TEXT("Screen Probe History  : %.3f MB (View %dx%d, ProbeGrid %dx%d)"),
 		M.GetScreenProbeMB(), GPUPool.LastViewSize.X, GPUPool.LastViewSize.Y, GPUPool.LastProbeGridSize.X, GPUPool.LastProbeGridSize.Y);
 	UE_LOG(LogMobileBrickGI, Display, TEXT("Active Bricks: %d / %d | VisFace Pages: %d / %d | Pending Queue: %d"),
 		ActiveBricks, BrickGIConstants::MaxActiveBricks, AllocPages, BrickGIConstants::MaxVisFacePages, Pending);
-	UE_LOG(LogMobileBrickGI, Display, TEXT("CVars: Enable=%d Radiosity=%d QuarterRate=%d DebugView=%d VoxelSize=%.1fcm"),
+	UE_LOG(LogMobileBrickGI, Display, TEXT("CVars: Enable=%d Radiosity=%d QuarterRate=%d DebugView=%d HDDAOpt=%d VoxelSize=%.1fcm"),
 		CVarBrickGIEnable.GetValueOnAnyThread(), CVarBrickGIRadiosity.GetValueOnAnyThread(),
 		CVarBrickGIQuarterRate.GetValueOnAnyThread(), CVarBrickGIDebugView.GetValueOnAnyThread(),
-		CVarBrickGIVoxelSizeCm.GetValueOnAnyThread());
+		CVarBrickGIHDDAOpt.GetValueOnAnyThread(), CVarBrickGIVoxelSizeCm.GetValueOnAnyThread());
 	UE_LOG(LogMobileBrickGI, Display, TEXT("======================================================"));
 }
 
@@ -166,6 +169,7 @@ FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextur
 		GPUPool.BrickGroupBitMask.IsValid() &&
 		GPUPool.BrickTexture.IsValid() &&
 		GPUPool.BrickBitMask.IsValid() &&
+		GPUPool.BrickVoxelBitMask.IsValid() &&
 		GPUPool.BrickOpacityAtlas.IsValid() &&
 		GPUPool.BrickMappingAtlas.IsValid() &&
 		GPUPool.BrickVisFacesAlbedo.IsValid() &&
@@ -179,6 +183,7 @@ FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextur
 		Out.BrickGroupBitMask = GraphBuilder.RegisterExternalTexture(GPUPool.BrickGroupBitMask, TEXT("BrickGI.BrickGroupBitMask"));
 		Out.BrickTexture      = GraphBuilder.RegisterExternalTexture(GPUPool.BrickTexture,      TEXT("BrickGI.BrickTexture"));
 		Out.BrickBitMask      = GraphBuilder.RegisterExternalTexture(GPUPool.BrickBitMask,      TEXT("BrickGI.BrickBitMask"));
+		Out.BrickVoxelBitMask = GraphBuilder.RegisterExternalTexture(GPUPool.BrickVoxelBitMask, TEXT("BrickGI.BrickVoxelBitMask"));
 		Out.BrickOpacityAtlas = GraphBuilder.RegisterExternalTexture(GPUPool.BrickOpacityAtlas, TEXT("BrickGI.BrickOpacityAtlas"));
 		Out.BrickMappingAtlas = GraphBuilder.RegisterExternalTexture(GPUPool.BrickMappingAtlas, TEXT("BrickGI.BrickMappingAtlas"));
 		Out.VisFacesAlbedo    = GraphBuilder.RegisterExternalTexture(GPUPool.BrickVisFacesAlbedo,   TEXT("BrickGI.VisFacesAlbedoAtlas"));
@@ -203,6 +208,10 @@ FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextur
 		FIntPoint(BrickGIConstants::MappingAtlasBricksX, BrickGIConstants::MappingAtlasBricksY * 2),
 		PF_R32_UINT, FClearValueBinding::None, TexFlags);
 
+	const FRDGTextureDesc VoxelBitMaskDesc = FRDGTextureDesc::Create2D(
+		FIntPoint(BrickGIConstants::MappingAtlasBricksX * 8, BrickGIConstants::MappingAtlasBricksY * 2),
+		PF_R32_UINT, FClearValueBinding::None, TexFlags);
+
 	const FRDGTextureDesc OpacityDesc = FRDGTextureDesc::Create3D(
 		FIntVector(BrickGIConstants::MappingAtlasBricksX * BrickGIConstants::BrickVoxelDim,
 		           BrickGIConstants::MappingAtlasBricksY * BrickGIConstants::BrickVoxelDim,
@@ -225,8 +234,9 @@ FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextur
 
 	Out.BrickGroupBitMask = GraphBuilder.CreateTexture(GroupMaskDesc, TEXT("BrickGI.BrickGroupBitMask"));
 	Out.BrickTexture      = GraphBuilder.CreateTexture(BrickTexDesc,  TEXT("BrickGI.BrickTexture"));
-	Out.BrickBitMask      = GraphBuilder.CreateTexture(BrickMaskDesc, TEXT("BrickGI.BrickBitMask"));
-	Out.BrickOpacityAtlas = GraphBuilder.CreateTexture(OpacityDesc,   TEXT("BrickGI.BrickOpacityAtlas"));
+	Out.BrickBitMask      = GraphBuilder.CreateTexture(BrickMaskDesc,    TEXT("BrickGI.BrickBitMask"));
+	Out.BrickVoxelBitMask = GraphBuilder.CreateTexture(VoxelBitMaskDesc, TEXT("BrickGI.BrickVoxelBitMask"));
+	Out.BrickOpacityAtlas = GraphBuilder.CreateTexture(OpacityDesc,      TEXT("BrickGI.BrickOpacityAtlas"));
 	Out.BrickMappingAtlas = GraphBuilder.CreateTexture(MappingDesc,   TEXT("BrickGI.BrickMappingAtlas"));
 	Out.VisFacesAlbedo    = GraphBuilder.CreateTexture(VisU32Desc,    TEXT("BrickGI.VisFacesAlbedoAtlas"));
 	Out.VisFacesNormal    = GraphBuilder.CreateTexture(VisU32Desc,    TEXT("BrickGI.VisFacesNormalAtlas"));
@@ -237,6 +247,7 @@ FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextur
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.BrickGroupBitMask), 0u);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.BrickTexture),      FUintVector4(BrickGIConstants::InvalidAtlasBias, BrickGIConstants::InvalidAtlasBias, 0u, 0u));
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.BrickBitMask),      0u);
+	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.BrickVoxelBitMask), 0u);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.BrickOpacityAtlas), 0.0f);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.BrickMappingAtlas), 0u);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.VisFacesAlbedo),    0u);
@@ -248,6 +259,7 @@ FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextur
 	GraphBuilder.QueueTextureExtraction(Out.BrickGroupBitMask, &GPUPool.BrickGroupBitMask);
 	GraphBuilder.QueueTextureExtraction(Out.BrickTexture,      &GPUPool.BrickTexture);
 	GraphBuilder.QueueTextureExtraction(Out.BrickBitMask,      &GPUPool.BrickBitMask);
+	GraphBuilder.QueueTextureExtraction(Out.BrickVoxelBitMask, &GPUPool.BrickVoxelBitMask);
 	GraphBuilder.QueueTextureExtraction(Out.BrickOpacityAtlas, &GPUPool.BrickOpacityAtlas);
 	GraphBuilder.QueueTextureExtraction(Out.BrickMappingAtlas, &GPUPool.BrickMappingAtlas);
 	GraphBuilder.QueueTextureExtraction(Out.VisFacesAlbedo,    &GPUPool.BrickVisFacesAlbedo);
@@ -259,6 +271,7 @@ FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextur
 	GPUPool.MemoryStats.BrickGroupBitMaskBytes = CalcTexBytes(GroupMaskDesc);
 	GPUPool.MemoryStats.BrickTextureBytes      = CalcTexBytes(BrickTexDesc);
 	GPUPool.MemoryStats.BrickBitMaskBytes      = CalcTexBytes(BrickMaskDesc);
+	GPUPool.MemoryStats.BrickVoxelBitMaskBytes = CalcTexBytes(VoxelBitMaskDesc);
 	GPUPool.MemoryStats.BrickOpacityAtlasBytes = CalcTexBytes(OpacityDesc);
 	GPUPool.MemoryStats.BrickMappingAtlasBytes = CalcTexBytes(MappingDesc);
 	GPUPool.MemoryStats.VisFacesAlbedoBytes    = CalcTexBytes(VisU32Desc);
@@ -364,6 +377,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 	FRDGTextureRef BrickGroupBitMask = PoolTex.BrickGroupBitMask;
 	FRDGTextureRef BrickTexture      = PoolTex.BrickTexture;
 	FRDGTextureRef BrickBitMask      = PoolTex.BrickBitMask;
+	FRDGTextureRef BrickVoxelBitMask = PoolTex.BrickVoxelBitMask;
 	FRDGTextureRef BrickOpacityAtlas = PoolTex.BrickOpacityAtlas;
 	FRDGTextureRef BrickMappingAtlas = PoolTex.BrickMappingAtlas;
 	FRDGTextureRef VisFacesAlbedo    = PoolTex.VisFacesAlbedo;
@@ -430,6 +444,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 			Params->ClearBricks = GraphBuilder.CreateSRV(ClearBuf);
 			Params->RWBrickTexture = GraphBuilder.CreateUAV(BrickTexture);
 			Params->RWBrickBitMask = GraphBuilder.CreateUAV(BrickBitMask);
+			Params->RWBrickVoxelBitMask = GraphBuilder.CreateUAV(BrickVoxelBitMask);
 			Params->RWBrickGroupBitMask = GraphBuilder.CreateUAV(BrickGroupBitMask);
 			Params->NumClearBricks = uint32(Mut->BricksToClear.Num());
 
@@ -500,6 +515,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 				Params->RWBrickPageCursor = GraphBuilder.CreateUAV(PageCursorBuf);
 				Params->RWBrickTexture = GraphBuilder.CreateUAV(BrickTexture);
 				Params->RWBrickBitMask = GraphBuilder.CreateUAV(BrickBitMask);
+				Params->RWBrickVoxelBitMask = GraphBuilder.CreateUAV(BrickVoxelBitMask);
 				Params->RWBrickGroupBitMask = GraphBuilder.CreateUAV(BrickGroupBitMask);
 				Params->NumDispatchBricks = NumBricks;
 				TShaderMapRef<FBrickPrepareCompactCS> CS(ShaderMap);
@@ -520,10 +536,22 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 				Params->RWBrickVisFacesNormal = GraphBuilder.CreateUAV(VisFacesNormal);
 				Params->RWBrickVisFacesEmissive = GraphBuilder.CreateUAV(VisFacesEmissive);
 				Params->RWBrickVisFacesLighting = GraphBuilder.CreateUAV(VisFacesLighting);
-				Params->RWBrickBitMask = GraphBuilder.CreateUAV(BrickBitMask);
 				Params->NumDispatchBricks = NumBricks;
 				TShaderMapRef<FBrickVisFaceCompactCS> CS(ShaderMap);
 				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("VisFaceCompact"), CS, Params,
+					FIntVector(2, 2, int32(NumBricks * 2u)));
+			}
+
+			// Build 64-bit VoxelGroup & 4x4x4 Leaf VoxelBitMask (2 UAVs -> stays <= 7 UAVs per pass for Mobile ES3_1!)
+			{
+				auto* Params = GraphBuilder.AllocParameters<FBrickBuildBitMasksCS::FParameters>();
+				Params->DispatchBricks = GraphBuilder.CreateSRV(DispatchBuf);
+				Params->TempBrickFaces = GraphBuilder.CreateSRV(TempFacesB);
+				Params->RWBrickBitMask = GraphBuilder.CreateUAV(BrickBitMask);
+				Params->RWBrickVoxelBitMask = GraphBuilder.CreateUAV(BrickVoxelBitMask);
+				Params->NumDispatchBricks = NumBricks;
+				TShaderMapRef<FBrickBuildBitMasksCS> CS(ShaderMap);
+				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("BuildBitMasks"), CS, Params,
 					FIntVector(2, 2, int32(NumBricks * 2u)));
 			}
 
@@ -611,6 +639,8 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("BuildIndirectArgs"), CS, Params, FIntVector(1, 1, 1));
 			}
 
+			const bool bUseVoxelRTHDDA = (CVarBrickGIHDDAOpt.GetValueOnRenderThread() != 0);
+
 			// First Bounce Direct Lighting (with HDDA ShadowRay)
 			{
 				auto* Params = GraphBuilder.AllocParameters<FBrickDirectLightingCS::FParameters>();
@@ -621,6 +651,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 				Params->BrickGroupBitMask = BrickGroupBitMask;
 				Params->BrickTexture = BrickTexture;
 				Params->BrickBitMask = BrickBitMask;
+				Params->BrickVoxelBitMask = BrickVoxelBitMask;
 				Params->BrickOpacityAtlas = BrickOpacityAtlas;
 				Params->BrickMappingAtlas = BrickMappingAtlas;
 				Params->BrickVisFacesAlbedo = VisFacesAlbedo;
@@ -631,7 +662,9 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 				Params->VoxelSizeCm = Upload->VoxelSizeCm;
 				Params->MaxLightingFaces = MaxLightingFaces;
 				Params->NumLights = uint32(Upload->Lights.Num());
-				TShaderMapRef<FBrickDirectLightingCS> CS(ShaderMap);
+				FBrickDirectLightingCS::FPermutationDomain Perm;
+				Perm.Set<FBrickDirectLightingCS::FUseVoxelRTHDDADim>(bUseVoxelRTHDDA);
+				TShaderMapRef<FBrickDirectLightingCS> CS(ShaderMap, Perm);
 				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("BrickDirectLighting"), CS, Params, IndirectArgsBuf, 0);
 			}
 
@@ -647,6 +680,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 				Params->BrickGroupBitMask = BrickGroupBitMask;
 				Params->BrickTexture = BrickTexture;
 				Params->BrickBitMask = BrickBitMask;
+				Params->BrickVoxelBitMask = BrickVoxelBitMask;
 				Params->BrickOpacityAtlas = BrickOpacityAtlas;
 				Params->BrickMappingAtlas = BrickMappingAtlas;
 				Params->BrickVisFacesAlbedo = VisFacesAlbedo;
@@ -662,7 +696,9 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 				Params->NumRadiosityRays = uint32(FMath::Clamp(CVarBrickGIRadiosityRays.GetValueOnRenderThread(), 4, 32));
 				Params->EnableRadiosity = uint32(CVarBrickGIRadiosity.GetValueOnRenderThread() != 0 ? 1 : 0);
 				Params->FrameIndex = uint32(Upload->FrameIndex);
-				TShaderMapRef<FBrickRadiosityCS> CS(ShaderMap);
+				FBrickRadiosityCS::FPermutationDomain Perm;
+				Perm.Set<FBrickRadiosityCS::FUseVoxelRTHDDADim>(bUseVoxelRTHDDA);
+				TShaderMapRef<FBrickRadiosityCS> CS(ShaderMap, Perm);
 				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("BrickRadiosity"), CS, Params, IndirectArgsBuf, 0);
 			}
 		}
@@ -742,8 +778,9 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 	const FMatrix44f WorldToPrevClip = bHistoryMatches ? ViewHist.PrevWorldToClip : WorldToClip;
 	const FVector4f ViewRectMinSize(float(ViewRect.Min.X), float(ViewRect.Min.Y), float(ViewSize.X), float(ViewSize.Y));
 	const FVector4f InvZTransform = FVector4f(ViewInfo.InvDeviceZToWorldZTransform);
-	const uint32 DebugView = uint32(FMath::Clamp(CVarBrickGIDebugView.GetValueOnRenderThread(), 0, 5));
-	const uint32 QuarterRate = (CVarBrickGIQuarterRate.GetValueOnRenderThread() != 0 && bHistoryMatches) ? 1u : 0u;
+	const uint32 DebugView = uint32(FMath::Clamp(CVarBrickGIDebugView.GetValueOnRenderThread(), 0, 6));
+	const uint32 QuarterRate = (CVarBrickGIQuarterRate.GetValueOnRenderThread() != 0 && bHistoryMatches && DebugView != 6u) ? 1u : 0u;
+	const bool bUseVoxelRTHDDAFinal = (CVarBrickGIHDDAOpt.GetValueOnRenderThread() != 0);
 	const uint32 ViewFrameIdx = ViewHist.RenderFrameCounter++;
 
 	// 3A. Generate Screen Probes (16x16 tiles, 2x2 group 1/4 active, stable sub-tile anchors)
@@ -795,6 +832,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->BrickGroupBitMask = BrickGroupBitMask;
 		Params->BrickTexture = BrickTexture;
 		Params->BrickBitMask = BrickBitMask;
+		Params->BrickVoxelBitMask = BrickVoxelBitMask;
 		Params->BrickOpacityAtlas = BrickOpacityAtlas;
 		Params->BrickMappingAtlas = BrickMappingAtlas;
 		Params->BrickVisFacesLighting = VisFacesLighting;
@@ -806,7 +844,10 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->SkyAmbientColor = SkyCol;
 		Params->SkyIntensity = SkyIntensity;
 		Params->FrameIndex = ViewFrameIdx;
-		TShaderMapRef<FTraceScreenProbesHDDACS> CS(ShaderMap);
+		Params->DebugViewMode = DebugView;
+		FTraceScreenProbesHDDACS::FPermutationDomain Perm;
+		Perm.Set<FTraceScreenProbesHDDACS::FUseVoxelRTHDDADim>(bUseVoxelRTHDDAFinal);
+		TShaderMapRef<FTraceScreenProbesHDDACS> CS(ShaderMap, Perm);
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("TraceScreenProbesHDDA"), CS, Params,
 			FIntVector(ProbeGridSize.X, ProbeGridSize.Y, 1));
 	}
@@ -938,10 +979,13 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 			});
 	}
 
-	// Queue per-view history extractions for next frame (extract UNFILTERED ProbeIrradiance so spatial filter never blurs history!)
+	// Queue per-view history extractions for next frame (skip ProbeIrradiance during DebugView 6 heatmap so debug colors never pollute GI history!)
 	GraphBuilder.QueueTextureExtraction(ProbeWorldPosDepth, &ViewHist.PrevProbeWorldPosDepth);
 	GraphBuilder.QueueTextureExtraction(ProbeNormalState,   &ViewHist.PrevProbeNormalState);
-	GraphBuilder.QueueTextureExtraction(ProbeIrradiance,    &ViewHist.PrevProbeIrradiance);
+	if (DebugView != 6u)
+	{
+		GraphBuilder.QueueTextureExtraction(ProbeIrradiance, &ViewHist.PrevProbeIrradiance);
+	}
 	GraphBuilder.QueueTextureExtraction(IndirectHistoryOut, &ViewHist.PrevIndirectHistory);
 
 	ViewHist.LastViewSize = ViewSize;

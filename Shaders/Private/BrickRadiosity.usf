@@ -14,6 +14,7 @@ Buffer<uint> LightingFaceCounterSRV;
 Texture3D<uint>   BrickGroupBitMask;
 Texture3D<uint2>  BrickTexture;
 Texture2D<uint>   BrickBitMask;
+Texture2D<uint>   BrickVoxelBitMask;
 Texture3D<float>  BrickOpacityAtlas;
 Texture3D<uint>   BrickMappingAtlas;
 
@@ -96,7 +97,7 @@ void BrickRadiosityCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		FBrickGIHit Hit = TraceBrickHDDA(
 			RayOrigin, RayDir, 6000.0,
 			WorldOriginCm, VoxelSizeCm, 36u,
-			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickOpacityAtlas, BrickMappingAtlas);
+			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas);
 
 		if (Hit.bHit)
 		{

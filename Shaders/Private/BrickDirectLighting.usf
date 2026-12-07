@@ -15,6 +15,7 @@ Texture3D<float>  BrickOpacityAtlas;
 Texture3D<uint>   BrickGroupBitMask;
 Texture3D<uint2>  BrickTexture;
 Texture2D<uint>   BrickBitMask;
+Texture2D<uint>   BrickVoxelBitMask;
 Texture2D<uint>   BrickVisFacesAlbedo;
 Texture2D<uint>   BrickVisFacesNormal;
 Texture2D<float3> BrickVisFacesEmissive;
@@ -175,7 +176,7 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		FBrickGIHit ShadowHit = TraceBrickHDDA(
 			RayOrigin, L, MaxDist,
 			WorldOriginCm, VoxelSizeCm, 48u,
-			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickOpacityAtlas, BrickMappingAtlas);
+			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas);
 
 		if (!ShadowHit.bHit)
 		{

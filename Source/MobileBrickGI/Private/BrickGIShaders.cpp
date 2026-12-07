@@ -4,6 +4,7 @@ IMPLEMENT_GLOBAL_SHADER(FBrickVoxelizeTrianglesCS,    "/Plugin/MobileBrickGI/Pri
 IMPLEMENT_GLOBAL_SHADER(FBrickFixHolesCS,             "/Plugin/MobileBrickGI/Private/BrickFixHoles.usf",        "BrickFixHolesCS",             SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBrickPrepareCompactCS,       "/Plugin/MobileBrickGI/Private/BrickVisFaceCompact.usf",  "BrickPrepareCompactCS",       SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBrickVisFaceCompactCS,       "/Plugin/MobileBrickGI/Private/BrickVisFaceCompact.usf",  "BrickVisFaceCompactCS",       SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FBrickBuildBitMasksCS,        "/Plugin/MobileBrickGI/Private/BrickVisFaceCompact.usf",  "BrickBuildBitMasksCS",        SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBrickClearCS,                "/Plugin/MobileBrickGI/Private/BrickVisFaceCompact.usf",  "BrickClearCS",                SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBrickReprojectTextureCS,     "/Plugin/MobileBrickGI/Private/BrickReprojection.usf",    "BrickReprojectTextureCS",     SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBrickReprojectGroupMaskCS,   "/Plugin/MobileBrickGI/Private/BrickReprojection.usf",    "BrickReprojectGroupMaskCS",   SF_Compute);
