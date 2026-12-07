@@ -15,6 +15,8 @@ IMPLEMENT_GLOBAL_SHADER(FBrickRadiosityCS,            "/Plugin/MobileBrickGI/Pri
 IMPLEMENT_GLOBAL_SHADER(FGenerateScreenProbesCS,      "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "GenerateScreenProbesCS",      SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FReprojectScreenProbesCS,     "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "ReprojectScreenProbesCS",     SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FTraceScreenProbesHDDACS,     "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "TraceScreenProbesHDDACS",     SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FOctaReprojectCS,             "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "OctaReprojectCS",             SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FOctaFilterCS,                "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "OctaFilterCS",                SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FFilterScreenProbesCS,        "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "FilterScreenProbesCS",        SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBuildScreenProbeMipmapCS,    "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "BuildScreenProbeMipmapCS",    SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FIntegrateScreenProbesCS,     "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "IntegrateScreenProbesCS",     SF_Compute);

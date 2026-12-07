@@ -79,6 +79,18 @@ TAutoConsoleVariable<int32> CVarBrickGIHalfRes(
 	TEXT("r.BrickGI.HalfRes"), 1,
 	TEXT("0=Full-res Screen Probe Integrate & TemporalDenoise, 1=Half-res (-75% pixels/VRAM) + Full-res 2x2 depth/normal bilateral upsample."), ECVF_RenderThreadSafe);
 
+TAutoConsoleVariable<int32> CVarBrickGIOcta(
+	TEXT("r.BrickGI.Octa"), 0,
+	TEXT("0=Scalar/L1SH Screen Probes, 1=Direction-level 8x8 per-probe radiance atlas (Spec 004): direction-level temporal + spatial filtering and cos-weighted per-pixel-normal gather. Forces L1SH off."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<float> CVarBrickGIOctaTemporalAlpha(
+	TEXT("r.BrickGI.OctaTemporalAlpha"), 0.5,
+	TEXT("Per-direction temporal accumulation weight of the new sample in Octa mode (0..1; higher = faster response, more noise)."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIUniformSampling(
+	TEXT("r.BrickGI.UniformSampling"), 0,
+	TEXT("Diagnostic (Spec 004): 1 = scalar Screen Probes trace with uniform hemisphere sampling + explicit cosine weights instead of cosine importance sampling."), ECVF_RenderThreadSafe);
+
 void UBrickGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);

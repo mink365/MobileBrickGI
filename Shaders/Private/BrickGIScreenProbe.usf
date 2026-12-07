@@ -9,6 +9,15 @@
 #define BRICKGI_HALF_RES 0
 #endif
 
+#ifndef BRICKGI_OCTA
+#define BRICKGI_OCTA 0
+#endif
+
+// Diagnostic (Spec 004): scalar probes sampled uniformly instead of cosine-weighted.
+#ifndef BRICKGI_UNIFORM
+#define BRICKGI_UNIFORM 0
+#endif
+
 // ============================================================================
 // BrickGIScreenProbe.usf (SIGGRAPH 2024 p.25-28 + Spec 003 Brixelizer GI Opts):
 // 1. GenerateScreenProbesCS: 16x16 tiles, 2x2 virtual group (1/4 active/frame)
@@ -73,6 +82,14 @@ Texture2D<float3> ProbeIrradianceReprojTex; // (ProbeGridSize)       R11G11B10F
 Texture2D<float3> ProbeIrradianceMipTex;    // (ProbeGridSize / 2)   R11G11B10F
 Texture2D<float4> ProbeWorldPosMipTex;      // (ProbeGridSize / 2)   RGBA32F
 Texture2D<float4> ProbeNormalMipTex;        // (ProbeGridSize / 2)   RGBA16F
+
+// Spec 004: direction-level (8x8 per-probe cell) radiance atlas, R11G11B10F, extent = ProbeGridSize * 8
+Texture2D<float3> OctaReprojTex;            // previous-frame atlas reprojected into current probes
+Texture2D<float3> OctaFilteredTex;          // temporal + spatial filtered atlas (read by Integrate)
+Texture2D<float3> PrevOctaTex;              // previous frame extracted OctaFiltered
+RWTexture2D<float3> RWOctaReproj;
+RWTexture2D<float3> RWOctaFiltered;
+float OctaTemporalAlpha;
 
 // Spec 003: L1 SH channel-split directional probe textures: float4(L0, L1x, L1y, L1z)
 Texture2D<float4> ProbeSH_RTex;
@@ -384,6 +401,206 @@ void ReprojectScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 }
 
 // ============================================================================
+// Spec 004 Pass 2.5: OctaReprojectCS (direction-level history reprojection)
+// One 8x8 thread group = one probe tile, one thread = one direction cell.
+// UAV count: 1 (write-only, no Typed UAV Load).
+// ============================================================================
+groupshared float4 GsOctaCurPosDepth;
+groupshared float4 GsOctaCurNormStat;
+
+[numthreads(8, 8, 1)]
+void OctaReprojectCS(
+	uint3 GroupId : SV_GroupID,
+	uint3 GroupThreadId : SV_GroupThreadID,
+	uint  GroupIndex : SV_GroupIndex)
+{
+	uint2 ProbeCoord = GroupId.xy;
+	if (any(ProbeCoord >= ProbeGridSize))
+	{
+		return;
+	}
+	uint2 TilePx = ProbeCoord * SCREEN_PROBE_OCT_DIM + GroupThreadId.xy;
+
+	if (GroupIndex == 0u)
+	{
+		GsOctaCurPosDepth = ProbeWorldPosDepthTex.Load(int3(ProbeCoord, 0));
+		GsOctaCurNormStat = ProbeNormalStateTex.Load(int3(ProbeCoord, 0));
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	if (GsOctaCurPosDepth.w <= 0.0)
+	{
+		RWOctaReproj[TilePx] = float3(0.0, 0.0, 0.0);
+		return;
+	}
+
+	float4 PrevClip = mul(float4(GsOctaCurPosDepth.xyz, 1.0), WorldToPrevClip);
+	if (PrevClip.w <= 1e-4)
+	{
+		RWOctaReproj[TilePx] = float3(0.0, 0.0, 0.0);
+		return;
+	}
+	float2 PrevNDC = PrevClip.xy / PrevClip.w;
+	float2 PrevUV  = float2(PrevNDC.x * 0.5 + 0.5, 0.5 - PrevNDC.y * 0.5);
+	if (any(PrevUV < 0.0) || any(PrevUV > 1.0))
+	{
+		RWOctaReproj[TilePx] = float3(0.0, 0.0, 0.0);
+		return;
+	}
+
+	float2 PrevProbeF = (PrevUV * ViewRectMinSize.zw) * (1.0 / float(SCREEN_PROBE_TILE_SIZE));
+	int2 BasePrev = int2(floor(PrevProbeF - 0.5));
+
+	float3 WeightedRad = float3(0.0, 0.0, 0.0);
+	float  WeightSum   = 0.0;
+	float  MaxPlaneTol = max(20.0, GsOctaCurPosDepth.w * 0.025);
+	float  MaxDistTol  = max(75.0, GsOctaCurPosDepth.w * 0.10);
+
+	[unroll]
+	for (int dy = 0; dy <= 1; ++dy)
+	{
+		[unroll]
+		for (int dx = 0; dx <= 1; ++dx)
+		{
+			int2 Cand = clamp(BasePrev + int2(dx, dy), int2(0, 0), int2(ProbeGridSize) - 1);
+			float4 PrevPD = PrevProbeWorldPosDepthTex.Load(int3(Cand, 0));
+			float4 PrevNS = PrevProbeNormalStateTex.Load(int3(Cand, 0));
+			if (PrevPD.w <= 0.0)
+			{
+				continue;
+			}
+
+			float3 Diff = GsOctaCurPosDepth.xyz - PrevPD.xyz;
+			float PlaneDist = abs(dot(Diff, GsOctaCurNormStat.xyz));
+			float WorldDist = length(Diff);
+			float NormalDot = dot(GsOctaCurNormStat.xyz, PrevNS.xyz);
+
+			if (NormalDot > 0.82 && PlaneDist < MaxPlaneTol && WorldDist < MaxDistTol)
+			{
+				float2 dP = float2(Cand) + 0.5 - PrevProbeF;
+				float SpatialW = exp2(-1.5 * dot(dP, dP));
+				float PlaneW   = exp2(-PlaneDist / max(8.0, GsOctaCurPosDepth.w * 0.01));
+				float W        = SpatialW * PlaneW * pow(saturate(NormalDot), 4.0);
+				if (W > 1e-4)
+				{
+					WeightedRad += PrevOctaTex.Load(int3(Cand * SCREEN_PROBE_OCT_DIM + GroupThreadId.xy, 0)) * W;
+					WeightSum += W;
+				}
+			}
+		}
+	}
+
+	RWOctaReproj[TilePx] = (WeightSum > 1e-4) ? (WeightedRad / WeightSum) : float3(0.0, 0.0, 0.0);
+}
+
+// ============================================================================
+// Spec 004 Pass 3.5: OctaFilterCS (direction-level temporal accumulation +
+// 3x3 probe spatial bilateral filter). One 8x8 thread group = one probe tile.
+// UAV count: 1. Temporal: state 3 = lerp(history, clamped raw, OctaTemporalAlpha),
+// state 1 = history only (not traced this frame), state 0/2 = raw only.
+// ============================================================================
+groupshared float GsOctaWeight[9];
+groupshared float GsOctaState[9];
+
+[numthreads(8, 8, 1)]
+void OctaFilterCS(
+	uint3 GroupId : SV_GroupID,
+	uint3 GroupThreadId : SV_GroupThreadID,
+	uint  GroupIndex : SV_GroupIndex)
+{
+	uint2 ProbeCoord = GroupId.xy;
+	if (any(ProbeCoord >= ProbeGridSize))
+	{
+		return;
+	}
+
+	if (GroupIndex == 0u)
+	{
+		float4 CenterPD = ProbeWorldPosDepthTex.Load(int3(ProbeCoord, 0));
+		float4 CenterNS = ProbeNormalStateTex.Load(int3(ProbeCoord, 0));
+		float InvPlaneScale = 1.0 / max(18.0, CenterPD.w * 0.025);
+
+		[unroll]
+		for (int n = 0; n < 9; ++n)
+		{
+			GsOctaWeight[n] = 0.0;
+			GsOctaState[n]  = 0.0;
+		}
+
+		if (CenterPD.w > 0.0)
+		{
+			[unroll]
+			for (int dy = -1; dy <= 1; ++dy)
+			{
+				[unroll]
+				for (int dx = -1; dx <= 1; ++dx)
+				{
+					int n = (dy + 1) * 3 + (dx + 1);
+					int2 NC = clamp(int2(ProbeCoord) + int2(dx, dy), int2(0, 0), int2(ProbeGridSize) - 1);
+					float4 NPD = ProbeWorldPosDepthTex.Load(int3(NC, 0));
+					float4 NNS = ProbeNormalStateTex.Load(int3(NC, 0));
+					if (NPD.w <= 0.0)
+					{
+						continue;
+					}
+
+					float PlaneDist = abs(dot(NPD.xyz - CenterPD.xyz, CenterNS.xyz));
+					float PlaneW    = exp2(-PlaneDist * InvPlaneScale);
+					float NormW     = pow(saturate(dot(CenterNS.xyz, NNS.xyz)), 8.0);
+					float SpatialW  = (dx == 0 && dy == 0) ? 1.5 : ((dx == 0 || dy == 0) ? 0.85 : 0.55);
+					float W         = SpatialW * PlaneW * NormW;
+					if (W > 1e-4)
+					{
+						GsOctaWeight[n] = W;
+						GsOctaState[n]  = NNS.w;
+					}
+				}
+			}
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	uint2 LocalPx = GroupThreadId.xy;
+	float3 Acc    = float3(0.0, 0.0, 0.0);
+	float  WeightSum = 0.0;
+
+	[unroll]
+	for (int n = 0; n < 9; ++n)
+	{
+		float W = GsOctaWeight[n];
+		if (W <= 1e-4)
+		{
+			continue;
+		}
+		int2 NC = clamp(int2(ProbeCoord) + int2(n % 3 - 1, n / 3 - 1), int2(0, 0), int2(ProbeGridSize) - 1);
+		int3 Texel = int3(NC * SCREEN_PROBE_OCT_DIM + LocalPx, 0);
+
+		float3 Value;
+		float State = GsOctaState[n];
+		if (State >= 2.5)
+		{
+			float3 Hist = OctaReprojTex.Load(Texel);
+			float3 Raw  = ProbeRadianceAtlasTex.Load(Texel);
+			Value = lerp(Hist, min(Raw, max(Hist * 2.5 + 0.5, float3(1.5, 1.5, 1.5))), saturate(OctaTemporalAlpha));
+		}
+		else if (State >= 0.5 && State < 1.5)
+		{
+			Value = OctaReprojTex.Load(Texel);
+		}
+		else
+		{
+			Value = ProbeRadianceAtlasTex.Load(Texel);
+		}
+
+		Acc += Value * W;
+		WeightSum += W;
+	}
+
+	RWOctaFiltered[ProbeCoord * SCREEN_PROBE_OCT_DIM + LocalPx] =
+		(WeightSum > 1e-4) ? (Acc / WeightSum) : float3(0.0, 0.0, 0.0);
+}
+
+// ============================================================================
 // Pass 3: TraceScreenProbesHDDACS (64 stratified R2 HDDA rays + Scalar / L1 SH)
 // ============================================================================
 #if BRICKGI_L1_SH
@@ -448,7 +665,9 @@ void TraceScreenProbesHDDACS(
 	float2 TemporalShift = BrickGIR2Sequence(FrameIndex + (ProbeHash & 63u));
 	float2 Jitter = frac(SpatialShift + TemporalShift);
 	float2 Xi = (float2(GroupThreadId.xy) + Jitter) * (1.0 / 8.0);
-#if BRICKGI_L1_SH
+#if BRICKGI_L1_SH || BRICKGI_OCTA || BRICKGI_UNIFORM
+	// Uniform (equal solid angle) hemisphere sampling: every thread owns one direction cell,
+	// so the per-direction radiance atlas is an unbiased stratified estimate of L(w).
 	float3 RayDir = SampleUniformHemisphere(Xi, WorldNorm);
 #else
 	float3 RayDir = SampleCosineHemisphere(Xi, WorldNorm);
@@ -548,7 +767,13 @@ void TraceScreenProbesHDDACS(
 		RWProbeIrradiance[ProbeCoord] = EvalL1SH_Geomerics(OutSH_R, OutSH_G, OutSH_B, WorldNorm);
 	}
 #else
+#if BRICKGI_OCTA || BRICKGI_UNIFORM
+	// Direction-level: fold cos(w, N_probe) into the reduction so the scalar fallback irradiance
+	// is the unbiased estimate (2*PI/64) * sum(L_i * cos_i) of the same 64 radiance samples.
+	SharedIrradiance[GroupIndex] = float4(RayRadiance * dot(RayDir, WorldNorm), float(Hit.StepCount));
+#else
 	SharedIrradiance[GroupIndex] = float4(RayRadiance, float(Hit.StepCount));
+#endif
 	GroupMemoryBarrierWithGroupSync();
 
 	[unroll]
@@ -576,7 +801,11 @@ void TraceScreenProbesHDDACS(
 		}
 
 		float3 AvgRadiance = SharedIrradiance[0].rgb * (1.0 / 64.0);
-		float3 NewIrr      = AvgRadiance * 3.14159265;
+#if BRICKGI_OCTA || BRICKGI_UNIFORM
+		float3 NewIrr = AvgRadiance * 6.2831853;
+#else
+		float3 NewIrr = AvgRadiance * 3.14159265;
+#endif
 
 		if (NormStat.w >= 2.5)
 		{
@@ -816,6 +1045,113 @@ void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float2 ProbeCoordF = (float2(LocalFullPx) + 0.5) * (1.0 / float(SCREEN_PROBE_TILE_SIZE)) - 0.5;
 	int2 CenterProbe = int2(floor(ProbeCoordF + 0.5));
 	float InvPlaneScale = 1.0 / max(18.0, LinearDepth * 0.03);
+
+#if BRICKGI_OCTA
+	if (DebugViewMode != 6u)
+	{
+		// Bilinear 2x2 probe footprint in probe space (sub-probe interpolation), each probe
+		// evaluated for the exact pixel normal with a 4x4 bilinear footprint over its 8x8 cells.
+		int2 BaseProbe = int2(floor(ProbeCoordF));
+		float2 FracProbe = ProbeCoordF - float2(BaseProbe);
+		float2 AtlasSize = float2(ProbeGridSize * SCREEN_PROBE_OCT_DIM);
+
+		// Direction-cell centers of the 4x4 footprint in the probe tangent frame (x = T, y = B, z = N).
+		// Cell (kx, ky) covers atlas texels [2kx, 2kx+1] x [2ky, 2ky+1], i.e. cos(theta) = (2kx+1)/8.
+		static const float3 kOctaCellDirs[16] = {
+			float3(0.701561f, 0.701561f, 0.125000f), float3(0.655506f, 0.655506f, 0.375000f),
+			float3(0.551985f, 0.551985f, 0.625000f), float3(0.342327f, 0.342327f, 0.875000f),
+			float3(-0.701561f, 0.701561f, 0.125000f), float3(-0.655506f, 0.655506f, 0.375000f),
+			float3(-0.551985f, 0.551985f, 0.625000f), float3(-0.342327f, 0.342327f, 0.875000f),
+			float3(-0.701561f, -0.701561f, 0.125000f), float3(-0.655506f, -0.655506f, 0.375000f),
+			float3(-0.551985f, -0.551985f, 0.625000f), float3(-0.342327f, -0.342327f, 0.875000f),
+			float3(0.701561f, -0.701561f, 0.125000f), float3(0.655506f, -0.655506f, 0.375000f),
+			float3(0.551985f, -0.551985f, 0.625000f), float3(0.342327f, -0.342327f, 0.875000f)};
+
+		float3 OctaAccum     = float3(0.0, 0.0, 0.0);
+		float  OctaWeightSum = 0.0;
+
+		[unroll]
+		for (int dy = 0; dy <= 1; ++dy)
+		{
+			[unroll]
+			for (int dx = 0; dx <= 1; ++dx)
+			{
+				int2 PC = clamp(BaseProbe + int2(dx, dy), int2(0, 0), int2(ProbeGridSize) - 1);
+				float4 PD = ProbeWorldPosDepthTex.Load(int3(PC, 0));
+				float4 NS = ProbeNormalStateTex.Load(int3(PC, 0));
+				if (PD.w <= 0.0)
+				{
+					continue;
+				}
+
+				float Wx = (dx == 0) ? (1.0 - FracProbe.x) : FracProbe.x;
+				float Wy = (dy == 0) ? (1.0 - FracProbe.y) : FracProbe.y;
+				float PlaneDist = abs(dot(WorldPos - PD.xyz, WorldNorm));
+				// Relaxed normal falloff: each probe stores the whole hemisphere, so its cells stay
+				// valid for pixel normals tilted away from the probe normal.
+				float NormDot = saturate(dot(WorldNorm, NS.xyz));
+				float W = Wx * Wy * exp2(-PlaneDist * InvPlaneScale) * NormDot * NormDot;
+				if (W <= 1e-4)
+				{
+					continue;
+				}
+
+				// Same tangent frame construction as SampleUniformHemisphere.
+				float3 Up = (abs(NS.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+				float3 Tangent = normalize(cross(Up, NS.xyz));
+				float3 Bitangent = cross(NS.xyz, Tangent);
+				float3 NLocal = float3(dot(WorldNorm, Tangent), dot(WorldNorm, Bitangent), dot(WorldNorm, NS.xyz));
+
+				float2 TileOrigin = float2(PC * SCREEN_PROBE_OCT_DIM);
+				float3 ProbeIrr = float3(0.0, 0.0, 0.0);
+				[unroll]
+				for (int k = 0; k < 16; ++k)
+				{
+					// Cosine kernel max(0, n.w) evaluated at the cell center, with a soft edge across the
+					// cell's angular extent so a cell straddling the pixel-normal horizon fades smoothly.
+					float CellCos = dot(kOctaCellDirs[k], NLocal);
+					float CosW = max(CellCos, 0.0) * smoothstep(-0.13, 0.13, CellCos);
+					if (CosW > 1e-3)
+					{
+					// Bilinear tap exactly on the corner shared by the cell's 2x2 texels (texels 2k and 2k+1),
+					// so it never reaches into a neighbouring probe tile.
+					float2 CellPx = float2((k % 4) * 2 + 1, (k / 4) * 2 + 1);
+					float2 CellUV = (TileOrigin + CellPx) / AtlasSize;
+						ProbeIrr += OctaFilteredTex.SampleLevel(LinearClampSampler, CellUV, 0) * CosW;
+					}
+				}
+
+				OctaAccum += ProbeIrr * W;
+				OctaWeightSum += W;
+			}
+		}
+
+		float3 FinalIrr;
+		if (OctaWeightSum >= 1e-3)
+		{
+			// 16 equal-solid-angle cells per hemisphere: dOmega = 2*PI / 16.
+			FinalIrr = OctaAccum * (6.2831853 / 16.0) / OctaWeightSum;
+		}
+		else
+		{
+			uint2 MipSize = max(ProbeGridSize >> 1u, uint2(1, 1));
+			uint2 MipCoord = min((LocalFullPx >> (SCREEN_PROBE_TILE_SHIFT + 1u)), MipSize - 1u);
+			float4 MipPD = ProbeWorldPosMipTex.Load(int3(MipCoord, 0));
+			float4 MipNS = ProbeNormalMipTex.Load(int3(MipCoord, 0));
+			if (MipPD.w > 0.0 && MipNS.w > 0.5)
+			{
+				FinalIrr = ProbeIrradianceMipTex.Load(int3(MipCoord, 0));
+			}
+			else
+			{
+				FinalIrr = SkyAmbientColor * SkyIntensity * 3.14159265;
+			}
+		}
+
+		RWIndirectDiffuse[GIPx] = FinalIrr * IndirectIntensity;
+		return;
+	}
+#endif
 
 #if BRICKGI_L1_SH
 	if (DebugViewMode != 6u)

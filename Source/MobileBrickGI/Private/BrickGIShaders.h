@@ -313,7 +313,9 @@ public:
 
 	class FUseVoxelRTHDDADim : SHADER_PERMUTATION_BOOL("BRICKGI_VOXELRT_HDDA");
 	class FUseL1SHDim : SHADER_PERMUTATION_BOOL("BRICKGI_L1_SH");
-	using FPermutationDomain = TShaderPermutationDomain<FUseVoxelRTHDDADim, FUseL1SHDim>;
+	class FUseOctaDim : SHADER_PERMUTATION_BOOL("BRICKGI_OCTA");
+	class FUseUniformDim : SHADER_PERMUTATION_BOOL("BRICKGI_UNIFORM");
+	using FPermutationDomain = TShaderPermutationDomain<FUseVoxelRTHDDADim, FUseL1SHDim, FUseOctaDim, FUseUniformDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
@@ -341,6 +343,48 @@ public:
 		SHADER_PARAMETER(float, SkyIntensity)
 		SHADER_PARAMETER(uint32, FrameIndex)
 		SHADER_PARAMETER(uint32, DebugViewMode)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+// Spec 004: direction-level (8x8 cells per probe) history reprojection. One 8x8 group = one probe tile.
+class FOctaReprojectCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FOctaReprojectCS);
+	SHADER_USE_PARAMETER_STRUCT(FOctaReprojectCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, PrevProbeWorldPosDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, PrevProbeNormalStateTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, PrevOctaTex)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWOctaReproj)
+		SHADER_PARAMETER(FMatrix44f, WorldToPrevClip)
+		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
+		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+// Spec 004: direction-level temporal accumulation + 3x3 probe spatial bilateral filter.
+class FOctaFilterCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FOctaFilterCS);
+	SHADER_USE_PARAMETER_STRUCT(FOctaFilterCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, ProbeRadianceAtlasTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, OctaReprojTex)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWOctaFiltered)
+		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
+		SHADER_PARAMETER(float, OctaTemporalAlpha)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -407,7 +451,8 @@ public:
 	SHADER_USE_PARAMETER_STRUCT(FIntegrateScreenProbesCS, FGlobalShader);
 
 	class FUseL1SHDim : SHADER_PERMUTATION_BOOL("BRICKGI_L1_SH");
-	using FPermutationDomain = TShaderPermutationDomain<FUseL1SHDim>;
+	class FUseOctaDim : SHADER_PERMUTATION_BOOL("BRICKGI_OCTA");
+	using FPermutationDomain = TShaderPermutationDomain<FUseL1SHDim, FUseOctaDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
@@ -415,6 +460,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, ProbeIrradianceTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, OctaFilteredTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, ProbeIrradianceMipTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosMipTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalMipTex)
@@ -442,6 +488,7 @@ public:
 		SHADER_PARAMETER(uint32, NormalDecodeMode)
 		SHADER_PARAMETER(uint32, DebugViewMode)
 		SHADER_PARAMETER(float, IndirectIntensity)
+		SHADER_PARAMETER_SAMPLER(SamplerState, LinearClampSampler)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }

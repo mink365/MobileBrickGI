@@ -16,6 +16,7 @@ struct FBrickGIViewHistory
 	uint32 RenderFrameCounter = 0;
 	bool bHasValidHistory = false;
 	bool bLastL1SH = false;
+	bool bLastOcta = false;
 
 	TRefCountPtr<IPooledRenderTarget> PrevProbeWorldPosDepth;
 	TRefCountPtr<IPooledRenderTarget> PrevProbeNormalState;
@@ -23,6 +24,7 @@ struct FBrickGIViewHistory
 	TRefCountPtr<IPooledRenderTarget> PrevProbeSH_R;
 	TRefCountPtr<IPooledRenderTarget> PrevProbeSH_G;
 	TRefCountPtr<IPooledRenderTarget> PrevProbeSH_B;
+	TRefCountPtr<IPooledRenderTarget> PrevOcta;
 	TRefCountPtr<IPooledRenderTarget> PrevIndirectHistory;
 
 	void Release()
@@ -33,6 +35,7 @@ struct FBrickGIViewHistory
 		PrevProbeSH_R.SafeRelease();
 		PrevProbeSH_G.SafeRelease();
 		PrevProbeSH_B.SafeRelease();
+		PrevOcta.SafeRelease();
 		PrevIndirectHistory.SafeRelease();
 		bHasValidHistory = false;
 	}

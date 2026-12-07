@@ -143,3 +143,6 @@ extern TAutoConsoleVariable<int32> CVarBrickGIForceReset;
 extern TAutoConsoleVariable<int32> CVarBrickGIHDDAOpt;
 extern TAutoConsoleVariable<int32> CVarBrickGIL1SH;
 extern TAutoConsoleVariable<int32> CVarBrickGIHalfRes;
+extern TAutoConsoleVariable<int32> CVarBrickGIOcta;
+extern TAutoConsoleVariable<float> CVarBrickGIOctaTemporalAlpha;
+extern TAutoConsoleVariable<int32> CVarBrickGIUniformSampling;
