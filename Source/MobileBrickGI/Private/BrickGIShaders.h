@@ -321,6 +321,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, ProbeIrradianceReprojTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, OctaReprojTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSHReproj_RTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSHReproj_GTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSHReproj_BTex)
@@ -333,6 +334,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesLighting)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWProbeRadianceAtlas)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWProbeIrradiance)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWOctaTemporal)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeSH_R)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeSH_G)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeSH_B)
@@ -343,12 +345,22 @@ public:
 		SHADER_PARAMETER(float, SkyIntensity)
 		SHADER_PARAMETER(uint32, FrameIndex)
 		SHADER_PARAMETER(uint32, DebugViewMode)
+		SHADER_PARAMETER(float, OctaTemporalAlpha)
 	END_SHADER_PARAMETER_STRUCT()
 
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		FPermutationDomain Perm(Parameters.PermutationId);
+		const bool bL1SH = Perm.Get<FUseL1SHDim>();
+		const bool bOcta = Perm.Get<FUseOctaDim>();
+		const bool bUniform = Perm.Get<FUseUniformDim>();
+		if (bL1SH && bOcta) return false;
+		if (bUniform && (bL1SH || bOcta)) return false;
+		return true;
+	}
 };
 
-// Spec 004: direction-level (8x8 cells per probe) history reprojection. One 8x8 group = one probe tile.
+// Spec 004: world-space octahedral irradiance (6x6 + 1px border = 8x8 per probe) history reprojection.
 class FOctaReprojectCS : public FGlobalShader
 {
 public:
@@ -370,7 +382,7 @@ public:
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
 };
 
-// Spec 004: direction-level temporal accumulation + 3x3 probe spatial bilateral filter.
+// Spec 004: pure spatial 3x3 bilateral filter on world-space Irradiance Octahedron (never fed back to history!).
 class FOctaFilterCS : public FGlobalShader
 {
 public:
@@ -380,11 +392,9 @@ public:
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, ProbeRadianceAtlasTex)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, OctaReprojTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, OctaTemporalTex)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWOctaFiltered)
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
-		SHADER_PARAMETER(float, OctaTemporalAlpha)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -491,7 +501,11 @@ public:
 		SHADER_PARAMETER_SAMPLER(SamplerState, LinearClampSampler)
 	END_SHADER_PARAMETER_STRUCT()
 
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		FPermutationDomain Perm(Parameters.PermutationId);
+		return !(Perm.Get<FUseL1SHDim>() && Perm.Get<FUseOctaDim>());
+	}
 };
 
 class FTemporalDenoiseCS : public FGlobalShader
@@ -539,7 +553,8 @@ public:
 
 	class FUseHalfResDim : SHADER_PERMUTATION_BOOL("BRICKGI_HALF_RES");
 	class FUseL1SHDim : SHADER_PERMUTATION_BOOL("BRICKGI_L1_SH");
-	using FPermutationDomain = TShaderPermutationDomain<FUseHalfResDim, FUseL1SHDim>;
+	class FUseOctaDim : SHADER_PERMUTATION_BOOL("BRICKGI_OCTA");
+	using FPermutationDomain = TShaderPermutationDomain<FUseHalfResDim, FUseL1SHDim, FUseOctaDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, SceneColorTex)
@@ -549,9 +564,12 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, ProbeRadianceAtlasTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, PrevIndirectHistoryTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, OctaFilteredTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSH_RTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSH_GTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSH_BTex)
+		SHADER_PARAMETER_SAMPLER(SamplerState, LinearClampSampler)
 		SHADER_PARAMETER(FMatrix44f, ClipToWorld)
 		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
 		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
@@ -563,5 +581,9 @@ public:
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
 
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		FPermutationDomain Perm(Parameters.PermutationId);
+		return !(Perm.Get<FUseL1SHDim>() && Perm.Get<FUseOctaDim>());
+	}
 };

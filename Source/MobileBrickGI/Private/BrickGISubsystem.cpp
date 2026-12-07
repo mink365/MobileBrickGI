@@ -84,8 +84,8 @@ TAutoConsoleVariable<int32> CVarBrickGIOcta(
 	TEXT("0=Scalar/L1SH Screen Probes, 1=Direction-level 8x8 per-probe radiance atlas (Spec 004): direction-level temporal + spatial filtering and cos-weighted per-pixel-normal gather. Forces L1SH off."), ECVF_RenderThreadSafe);
 
 TAutoConsoleVariable<float> CVarBrickGIOctaTemporalAlpha(
-	TEXT("r.BrickGI.OctaTemporalAlpha"), 0.5,
-	TEXT("Per-direction temporal accumulation weight of the new sample in Octa mode (0..1; higher = faster response, more noise)."), ECVF_RenderThreadSafe);
+	TEXT("r.BrickGI.OctaTemporalAlpha"), 0.14f,
+	TEXT("Temporal accumulation weight for world-space pre-convolved Irradiance Octahedron probes (matches scalar probe alpha 0.14)."), ECVF_RenderThreadSafe);
 
 TAutoConsoleVariable<int32> CVarBrickGIUniformSampling(
 	TEXT("r.BrickGI.UniformSampling"), 0,

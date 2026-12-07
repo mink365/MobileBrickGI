@@ -749,18 +749,18 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 	FRDGTextureRef ProbeIrradiance         = GraphBuilder.CreateTexture(ProbeIrrDesc,  TEXT("BrickGI.ProbeIrradiance"));
 	FRDGTextureRef ProbeIrradianceFiltered = GraphBuilder.CreateTexture(ProbeIrrDesc,  TEXT("BrickGI.ProbeIrradianceFiltered"));
 
-	FRDGTextureRef ProbeSHReproj_R   = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHReproj_R"));
-	FRDGTextureRef ProbeSHReproj_G   = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHReproj_G"));
-	FRDGTextureRef ProbeSHReproj_B   = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHReproj_B"));
-	FRDGTextureRef ProbeSH_R         = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSH_R"));
-	FRDGTextureRef ProbeSH_G         = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSH_G"));
-	FRDGTextureRef ProbeSH_B         = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSH_B"));
-	FRDGTextureRef ProbeSHFiltered_R = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHFiltered_R"));
-	FRDGTextureRef ProbeSHFiltered_G = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHFiltered_G"));
-	FRDGTextureRef ProbeSHFiltered_B = GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHFiltered_B"));
-	FRDGTextureRef ProbeSHMip_R      = GraphBuilder.CreateTexture(MipSHDesc,   TEXT("BrickGI.ProbeSHMip_R"));
-	FRDGTextureRef ProbeSHMip_G      = GraphBuilder.CreateTexture(MipSHDesc,   TEXT("BrickGI.ProbeSHMip_G"));
-	FRDGTextureRef ProbeSHMip_B      = GraphBuilder.CreateTexture(MipSHDesc,   TEXT("BrickGI.ProbeSHMip_B"));
+	FRDGTextureRef ProbeSHReproj_R   = bUseL1SH ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHReproj_R"))   : nullptr;
+	FRDGTextureRef ProbeSHReproj_G   = bUseL1SH ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHReproj_G"))   : nullptr;
+	FRDGTextureRef ProbeSHReproj_B   = bUseL1SH ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHReproj_B"))   : nullptr;
+	FRDGTextureRef ProbeSH_R         = bUseL1SH ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSH_R"))         : nullptr;
+	FRDGTextureRef ProbeSH_G         = bUseL1SH ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSH_G"))         : nullptr;
+	FRDGTextureRef ProbeSH_B         = bUseL1SH ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSH_B"))         : nullptr;
+	FRDGTextureRef ProbeSHFiltered_R = bUseL1SH ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHFiltered_R")) : nullptr;
+	FRDGTextureRef ProbeSHFiltered_G = bUseL1SH ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHFiltered_G")) : nullptr;
+	FRDGTextureRef ProbeSHFiltered_B = bUseL1SH ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHFiltered_B")) : nullptr;
+	FRDGTextureRef ProbeSHMip_R      = bUseL1SH ? GraphBuilder.CreateTexture(MipSHDesc,   TEXT("BrickGI.ProbeSHMip_R"))      : nullptr;
+	FRDGTextureRef ProbeSHMip_G      = bUseL1SH ? GraphBuilder.CreateTexture(MipSHDesc,   TEXT("BrickGI.ProbeSHMip_G"))      : nullptr;
+	FRDGTextureRef ProbeSHMip_B      = bUseL1SH ? GraphBuilder.CreateTexture(MipSHDesc,   TEXT("BrickGI.ProbeSHMip_B"))      : nullptr;
 
 	FRDGTextureRef ProbeRadianceAtlas = GraphBuilder.CreateTexture(ProbeRadDesc,  TEXT("BrickGI.ProbeRadianceAtlas"));
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(ProbeRadianceAtlas), FLinearColor::Black);
@@ -770,8 +770,10 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 	FRDGTextureRef IndirectDiffuse    = GraphBuilder.CreateTexture(IndirectDesc,  TEXT("BrickGI.IndirectDiffuse"));
 	FRDGTextureRef IndirectHistoryOut = GraphBuilder.CreateTexture(HistoryDesc,   TEXT("BrickGI.IndirectHistoryOut"));
 
-	// Spec 004: direction-level atlas (8x8 cells per probe). Only created and bound in Octa mode.
+	// Spec 004 v2: world-space pre-convolved Irradiance Octahedron (6x6 + 1px border = 8x8 per probe).
+	// OctaTemporal holds pure temporal history (extracted to PrevOcta); OctaFiltered feeds Integrate only!
 	FRDGTextureRef OctaReproj   = bUseOcta ? GraphBuilder.CreateTexture(ProbeRadDesc, TEXT("BrickGI.OctaReproj"))   : nullptr;
+	FRDGTextureRef OctaTemporal = bUseOcta ? GraphBuilder.CreateTexture(ProbeRadDesc, TEXT("BrickGI.OctaTemporal")) : nullptr;
 	FRDGTextureRef OctaFiltered = bUseOcta ? GraphBuilder.CreateTexture(ProbeRadDesc, TEXT("BrickGI.OctaFiltered")) : nullptr;
 
 	// Per-view isolated temporal history (prevents secondary Editor viewports from wiping main viewport history!)
@@ -904,12 +906,13 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("OctaReproject"), CS, Params, FIntVector(ProbeGridSize.X, ProbeGridSize.Y, 1));
 	}
 
-	// 3C. Trace Active & Disoccluded Screen Probes via 5-Level 64-bit HDDA (64 stratified R2 rays + L1 SH / Probe Temporal Accum)
+	// 3C. Trace Active & Disoccluded Screen Probes via 5-Level 64-bit HDDA (64 stratified R2 rays + L1 SH / World-Space Pre-Convolved Octa Irradiance)
 	{
 		auto* Params = GraphBuilder.AllocParameters<FTraceScreenProbesHDDACS::FParameters>();
 		Params->ProbeWorldPosDepthTex = ProbeWorldPosDepth;
 		Params->ProbeNormalStateTex = ProbeNormalState;
 		Params->ProbeIrradianceReprojTex = ProbeIrradianceReproj;
+		Params->OctaReprojTex = bUseOcta ? OctaReproj : nullptr;
 		Params->ProbeSHReproj_RTex = bUseL1SH ? ProbeSHReproj_R : nullptr;
 		Params->ProbeSHReproj_GTex = bUseL1SH ? ProbeSHReproj_G : nullptr;
 		Params->ProbeSHReproj_BTex = bUseL1SH ? ProbeSHReproj_B : nullptr;
@@ -922,6 +925,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->BrickVisFacesLighting = VisFacesLighting;
 		Params->RWProbeRadianceAtlas = GraphBuilder.CreateUAV(ProbeRadianceAtlas);
 		Params->RWProbeIrradiance = GraphBuilder.CreateUAV(ProbeIrradiance);
+		Params->RWOctaTemporal = bUseOcta ? GraphBuilder.CreateUAV(OctaTemporal) : nullptr;
 		Params->RWProbeSH_R = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSH_R) : nullptr;
 		Params->RWProbeSH_G = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSH_G) : nullptr;
 		Params->RWProbeSH_B = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSH_B) : nullptr;
@@ -932,27 +936,27 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->SkyIntensity = SkyIntensity;
 		Params->FrameIndex = ViewFrameIdx;
 		Params->DebugViewMode = DebugView;
+		Params->OctaTemporalAlpha = FMath::Clamp(CVarBrickGIOctaTemporalAlpha.GetValueOnRenderThread(), 0.0f, 1.0f);
+		const bool bUseUniform = !bUseL1SH && !bUseOcta && (CVarBrickGIUniformSampling.GetValueOnRenderThread() != 0);
 		FTraceScreenProbesHDDACS::FPermutationDomain Perm;
 		Perm.Set<FTraceScreenProbesHDDACS::FUseVoxelRTHDDADim>(bUseVoxelRTHDDAFinal);
 		Perm.Set<FTraceScreenProbesHDDACS::FUseOctaDim>(bUseOcta);
-		Perm.Set<FTraceScreenProbesHDDACS::FUseUniformDim>(CVarBrickGIUniformSampling.GetValueOnRenderThread() != 0);
+		Perm.Set<FTraceScreenProbesHDDACS::FUseUniformDim>(bUseUniform);
 		Perm.Set<FTraceScreenProbesHDDACS::FUseL1SHDim>(bUseL1SH);
 		TShaderMapRef<FTraceScreenProbesHDDACS> CS(ShaderMap, Perm);
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("TraceScreenProbesHDDA"), CS, Params,
 			FIntVector(ProbeGridSize.X, ProbeGridSize.Y, 1));
 	}
 
-	// 3C.4 (Spec 004). Direction-level temporal accumulation + 3x3 probe spatial filter (1 UAV)
+	// 3C.4 (Spec 004 v2). Pure 3x3 spatial bilateral filter on world-space Irradiance Octahedron (feeds Integrate only; never fed back to PrevOcta!)
 	if (bUseOcta)
 	{
 		auto* Params = GraphBuilder.AllocParameters<FOctaFilterCS::FParameters>();
 		Params->ProbeWorldPosDepthTex = ProbeWorldPosDepth;
 		Params->ProbeNormalStateTex = ProbeNormalState;
-		Params->ProbeRadianceAtlasTex = ProbeRadianceAtlas;
-		Params->OctaReprojTex = OctaReproj;
+		Params->OctaTemporalTex = OctaTemporal;
 		Params->RWOctaFiltered = GraphBuilder.CreateUAV(OctaFiltered);
 		Params->ProbeGridSize = ProbeGridSize;
-		Params->OctaTemporalAlpha = FMath::Clamp(CVarBrickGIOctaTemporalAlpha.GetValueOnRenderThread(), 0.0f, 1.0f);
 		TShaderMapRef<FOctaFilterCS> CS(ShaderMap);
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("OctaFilter"), CS, Params, FIntVector(ProbeGridSize.X, ProbeGridSize.Y, 1));
 	}
@@ -1085,9 +1089,12 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		Params->ProbeRadianceAtlasTex = ProbeRadianceAtlas;
 		Params->PrevIndirectHistoryTex = IndirectHistoryOut;
 		Params->ProbeWorldPosDepthTex = ProbeWorldPosDepth;
+		Params->ProbeNormalStateTex = ProbeNormalState;
+		Params->OctaFilteredTex = bUseOcta ? OctaFiltered : nullptr;
 		Params->ProbeSH_RTex = bUseL1SH ? ProbeSHFiltered_R : nullptr;
 		Params->ProbeSH_GTex = bUseL1SH ? ProbeSHFiltered_G : nullptr;
 		Params->ProbeSH_BTex = bUseL1SH ? ProbeSHFiltered_B : nullptr;
+		Params->LinearClampSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 		Params->ClipToWorld = ClipToWorld;
 		Params->ViewRectMinSize = ViewRectMinSize;
 		Params->InvDeviceZToWorldZTransform = InvZTransform;
@@ -1102,6 +1109,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		FBrickGICompositePS::FPermutationDomain CompPerm;
 		CompPerm.Set<FBrickGICompositePS::FUseHalfResDim>(bUseHalfRes);
 		CompPerm.Set<FBrickGICompositePS::FUseL1SHDim>(bUseL1SH);
+		CompPerm.Set<FBrickGICompositePS::FUseOctaDim>(bUseOcta);
 		TShaderMapRef<FBrickGICompositePS> PS(ShaderMap, CompPerm);
 
 		GraphBuilder.AddPass(
@@ -1143,7 +1151,8 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 	GraphBuilder.QueueTextureExtraction(IndirectHistoryOut, &ViewHist.PrevIndirectHistory);
 	if (bUseOcta && DebugView != 6u)
 	{
-		GraphBuilder.QueueTextureExtraction(OctaFiltered, &ViewHist.PrevOcta);
+		// Extract pure temporal history OctaTemporal (NEVER OctaFiltered -> prevents infinite IIR spatial diffusion!)
+		GraphBuilder.QueueTextureExtraction(OctaTemporal, &ViewHist.PrevOcta);
 	}
 
 	ViewHist.LastViewSize = ViewSize;
@@ -1165,7 +1174,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 	}
 	if (bUseOcta)
 	{
-		// Raw atlas is already counted above (ProbeRadDesc); Octa adds reproj + filtered + extracted history.
+		// Raw atlas is already counted above (ProbeRadDesc); Octa adds PrevOcta + OctaTemporal + transient(OctaReproj aliased with OctaFiltered) = 3x ProbeRadDesc.
 		ScreenProbeBytes += CalcTexBytes(ProbeRadDesc) * 3;
 	}
 	GPUPool.MemoryStats.ScreenProbeAtlasBytes = ScreenProbeBytes;
