@@ -1,8 +1,10 @@
 #include "BrickGIViewExtension.h"
 #include "MobileBrickGI.h"
 #include "BrickGIShaders.h"
+#include "BrickHwVoxelizer.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
+#include "ScenePrivate.h"
 #include "SceneRendering.h"
 #include "SceneTextures.h"
 #include "PostProcess/PostProcessInputs.h"
@@ -66,9 +68,20 @@ void FBrickGIViewExtension::UnregisterWorldUpload(const UWorld* World)
 	FScopeLock Lock(&DataLock);
 	WorldUploads.Remove(World);
 	PendingWorldMutations.Remove(World);
+	PendingHwVoxRetryBricks.Remove(World);
 	if (WorldUploads.IsEmpty())
 	{
 		ActiveUpload.Reset();
+	}
+}
+
+void FBrickGIViewExtension::ConsumeHwVoxRetryBricks(const UWorld* World, TArray<FIntVector3>& OutGlobalBricks)
+{
+	FScopeLock Lock(&DataLock);
+	if (TArray<FIntVector3>* Found = PendingHwVoxRetryBricks.Find(World))
+	{
+		OutGlobalBricks.Append(*Found);
+		Found->Reset();
 	}
 }
 
@@ -99,12 +112,13 @@ void FBrickGIViewExtension::DumpStatsToLog() const
 		CVarBrickGIHalfRes.GetValueOnAnyThread(), CVarBrickGIL1SH.GetValueOnAnyThread(), CVarBrickGIOcta.GetValueOnAnyThread(), CVarBrickGIAdaptiveProbes.GetValueOnAnyThread());
 	UE_LOG(LogMobileBrickGI, Display, TEXT("Active Bricks: %d / %d | VisFace Pages: %d / %d | Pending Queue: %d"),
 		ActiveBricks, BrickGIConstants::MaxActiveBricks, AllocPages, BrickGIConstants::MaxVisFacePages, Pending);
-	UE_LOG(LogMobileBrickGI, Display, TEXT("CVars: Enable=%d Radiosity=%d QuarterRate=%d DebugView=%d HDDAOpt=%d L1SH=%d HalfRes=%d Octa=%d Adaptive=%d VoxelSize=%.1fcm"),
+	UE_LOG(LogMobileBrickGI, Display, TEXT("CVars: Enable=%d Radiosity=%d QuarterRate=%d DebugView=%d HDDAOpt=%d L1SH=%d HalfRes=%d Octa=%d Adaptive=%d HwVox=%d VoxelSize=%.1fcm"),
 		CVarBrickGIEnable.GetValueOnAnyThread(), CVarBrickGIRadiosity.GetValueOnAnyThread(),
 		CVarBrickGIQuarterRate.GetValueOnAnyThread(), CVarBrickGIDebugView.GetValueOnAnyThread(),
 		CVarBrickGIHDDAOpt.GetValueOnAnyThread(), CVarBrickGIL1SH.GetValueOnAnyThread(),
 		CVarBrickGIHalfRes.GetValueOnAnyThread(), CVarBrickGIOcta.GetValueOnAnyThread(),
-		CVarBrickGIAdaptiveProbes.GetValueOnAnyThread(), CVarBrickGIVoxelSizeCm.GetValueOnAnyThread());
+		CVarBrickGIAdaptiveProbes.GetValueOnAnyThread(), CVarBrickGIHwVoxelize.GetValueOnAnyThread(),
+		CVarBrickGIVoxelSizeCm.GetValueOnAnyThread());
 	UE_LOG(LogMobileBrickGI, Display, TEXT("======================================================"));
 }
 
@@ -456,8 +470,10 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 				FIntVector(FMath::DivideAndRoundUp(Mut->BricksToClear.Num(), 64), 1, 1));
 		}
 
-		// 1C. Incremental GPU Compute Triangle Voxelization + FixHoles + VisFaceCompact
-		if (!Mut->BricksToVoxelize.IsEmpty() && !Mut->VoxelizerTriangles.IsEmpty() && !Mut->BrickPageTable.IsEmpty())
+		// 1C. Incremental Voxelization (Spec 006 3-Axis HW Raster OR Compute Triangle-AABB) + FixHoles + VisFaceCompact
+		const FScene* RenderScene = (ViewInfo.Family && ViewInfo.Family->Scene) ? ViewInfo.Family->Scene->GetRenderScene() : nullptr;
+		const bool bRunHwVox = Mut->bHwVoxelize && (RenderScene != nullptr);
+		if (!Mut->BricksToVoxelize.IsEmpty() && !Mut->BrickPageTable.IsEmpty() && (bRunHwVox || !Mut->VoxelizerTriangles.IsEmpty()))
 		{
 			RDG_EVENT_SCOPE(GraphBuilder, "BrickGI.VoxelizeAndCompact");
 
@@ -468,11 +484,6 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 				GraphBuilder, TEXT("BrickGI.DispatchBricks"),
 				sizeof(FBrickGIDispatchBrickGPU), NumBricks,
 				Mut->BricksToVoxelize.GetData(), NumBricks * sizeof(FBrickGIDispatchBrickGPU));
-
-			FRDGBufferRef TriBuf = CreateStructuredBuffer(
-				GraphBuilder, TEXT("BrickGI.VoxelizerTriangles"),
-				sizeof(FBrickGITriangleGPU), Mut->VoxelizerTriangles.Num(),
-				Mut->VoxelizerTriangles.GetData(), Mut->VoxelizerTriangles.Num() * sizeof(FBrickGITriangleGPU));
 
 			FRDGBufferRef PageTableBuf = CreateStructuredBuffer(
 				GraphBuilder, TEXT("BrickGI.BrickPageTable"),
@@ -486,8 +497,35 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 			FRDGBufferRef PageCursorBuf = GraphBuilder.CreateBuffer(
 				FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), NumBricks), TEXT("BrickGI.PageCursor"));
 
-			// Voxelize triangles into 6 directional faces
+			if (bRunHwVox)
 			{
+				TArray<FIntVector3> FallbackGlobalBricks;
+				AddBrickHwVoxelizationPass(
+					GraphBuilder,
+					RenderScene,
+					ViewInfo,
+					Mut->BricksToVoxelize,
+					Mut->WorldOriginCm,
+					Mut->VoxelSizeCm,
+					TempFacesA,
+					&FallbackGlobalBricks);
+				if (ViewWorld && !FallbackGlobalBricks.IsEmpty())
+				{
+					FScopeLock Lock(&DataLock);
+					TArray<FIntVector3>& RetryList = PendingHwVoxRetryBricks.FindOrAdd(ViewWorld);
+					for (const FIntVector3& Coord : FallbackGlobalBricks)
+					{
+						RetryList.AddUnique(Coord);
+					}
+				}
+			}
+			else
+			{
+				FRDGBufferRef TriBuf = CreateStructuredBuffer(
+					GraphBuilder, TEXT("BrickGI.VoxelizerTriangles"),
+					sizeof(FBrickGITriangleGPU), Mut->VoxelizerTriangles.Num(),
+					Mut->VoxelizerTriangles.GetData(), Mut->VoxelizerTriangles.Num() * sizeof(FBrickGITriangleGPU));
+
 				auto* Params = GraphBuilder.AllocParameters<FBrickVoxelizeTrianglesCS::FParameters>();
 				Params->DispatchBricks = GraphBuilder.CreateSRV(DispatchBuf);
 				Params->VoxelizerTriangles = GraphBuilder.CreateSRV(TriBuf);

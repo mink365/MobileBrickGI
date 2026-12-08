@@ -105,6 +105,7 @@ public:
 
 	void SubmitWorldUpload(const UWorld* World, const TSharedPtr<FBrickGIFrameUpload>& Upload);
 	void UnregisterWorldUpload(const UWorld* World);
+	void ConsumeHwVoxRetryBricks(const UWorld* World, TArray<FIntVector3>& OutGlobalBricks);
 	void DumpStatsToLog() const;
 
 	// ISceneViewExtension interface
@@ -155,6 +156,7 @@ private:
 	mutable FCriticalSection DataLock;
 	TMap<const UWorld*, TSharedPtr<FBrickGIFrameUpload>> WorldUploads;
 	TMap<const UWorld*, TArray<TSharedPtr<FBrickGIFrameUpload>>> PendingWorldMutations;
+	TMap<const UWorld*, TArray<FIntVector3>> PendingHwVoxRetryBricks;
 	TSharedPtr<FBrickGIFrameUpload> ActiveUpload;
 	const UWorld* LastPoolWorld = nullptr;
 	uint64 LastProcessedUploadFrame = 0;

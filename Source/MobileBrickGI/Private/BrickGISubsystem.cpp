@@ -10,6 +10,7 @@
 #include "Components/SpotLightComponent.h"
 #include "Components/SkyLightComponent.h"
 #include "Materials/MaterialInterface.h"
+#include "Engine/Texture2D.h"
 #include "GameFramework/PlayerController.h"
 #include "Camera/PlayerCameraManager.h"
 #include "EngineUtils.h"
@@ -103,6 +104,10 @@ TAutoConsoleVariable<int32> CVarBrickGIUniformSampling(
 	TEXT("r.BrickGI.UniformSampling"), 0,
 	TEXT("Diagnostic (Spec 004): 1 = scalar Screen Probes trace with uniform hemisphere sampling + explicit cosine weights instead of cosine importance sampling."), ECVF_RenderThreadSafe);
 
+TAutoConsoleVariable<int32> CVarBrickGIHwVoxelize(
+	TEXT("r.BrickGI.HwVoxelize"), 0,
+	TEXT("Spec 006: 0=Compute Triangle-AABB voxelizer, 1=Zero-engine-mod 3-Axis Hardware Rasterization voxelizer (full UE Material Graph, zero CPU vertex copy)."), ECVF_RenderThreadSafe);
+
 void UBrickGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
@@ -121,6 +126,7 @@ void UBrickGISubsystem::Deinitialize()
 	WaitForInjectBricks.Empty();
 	TrackedPrimitives.Empty();
 	MeshTriangleCache.Empty();
+	TextureAvgColorCache.Empty();
 	Super::Deinitialize();
 }
 
@@ -230,10 +236,88 @@ FIntVector3 UBrickGISubsystem::GlobalToLocalBrick(const FIntVector3& GlobalBrick
 	return GlobalBrick - MapBoxMinGlobalBrick;
 }
 
-void UBrickGISubsystem::ExtractMaterialColors(UStaticMeshComponent* Comp, int32 MaterialIndex, FLinearColor& OutAlbedo, FLinearColor& OutEmissive) const
+FLinearColor UBrickGISubsystem::SampleTextureAverageLinearColor(UTexture2D* Tex2D) const
+{
+	if (!Tex2D)
+	{
+		return FLinearColor::White;
+	}
+	if (const FLinearColor* Cached = TextureAvgColorCache.Find(Tex2D))
+	{
+		return *Cached;
+	}
+
+	FLinearColor AvgColor = FLinearColor(0.55f, 0.55f, 0.55f, 1.0f);
+#if WITH_EDITOR
+	if (Tex2D->Source.IsValid() && Tex2D->Source.GetNumMips() > 0)
+	{
+		const int32 W = Tex2D->Source.GetSizeX();
+		const int32 H = Tex2D->Source.GetSizeY();
+		const ETextureSourceFormat Fmt = Tex2D->Source.GetFormat(0);
+		if (W > 0 && H > 0 && (Fmt == TSF_BGRA8 || Fmt == TSF_G8))
+		{
+			const uint8* Data = Tex2D->Source.LockMipReadOnly(0);
+			if (Data)
+			{
+				const int32 StepX = FMath::Max(1, W / 32);
+				const int32 StepY = FMath::Max(1, H / 32);
+				const bool bIsSRGB = Tex2D->SRGB;
+				double SumR = 0.0, SumG = 0.0, SumB = 0.0;
+				double Count = 0.0;
+
+				for (int32 y = 0; y < H; y += StepY)
+				{
+					for (int32 x = 0; x < W; x += StepX)
+					{
+						if (Fmt == TSF_BGRA8)
+						{
+							const int64 Offset = (int64(y) * int64(W) + int64(x)) * 4;
+							const uint8 B = Data[Offset + 0];
+							const uint8 G = Data[Offset + 1];
+							const uint8 R = Data[Offset + 2];
+							const uint8 A = Data[Offset + 3];
+							if (A < 128)
+							{
+								continue; // Ignore alpha-masked cutouts (leaves/chains)
+							}
+							const FColor C(R, G, B, 255);
+							const FLinearColor Lin = bIsSRGB ? FLinearColor::FromSRGBColor(C) : C.ReinterpretAsLinear();
+							SumR += Lin.R;
+							SumG += Lin.G;
+							SumB += Lin.B;
+							Count += 1.0;
+						}
+						else if (Fmt == TSF_G8)
+						{
+							const uint8 V = Data[int64(y) * int64(W) + int64(x)];
+							const FColor C(V, V, V, 255);
+							const FLinearColor Lin = bIsSRGB ? FLinearColor::FromSRGBColor(C) : C.ReinterpretAsLinear();
+							SumR += Lin.R;
+							SumG += Lin.G;
+							SumB += Lin.B;
+							Count += 1.0;
+						}
+					}
+				}
+				Tex2D->Source.UnlockMip(0);
+
+				if (Count > 0.0)
+				{
+					AvgColor = FLinearColor(float(SumR / Count), float(SumG / Count), float(SumB / Count), 1.0f);
+				}
+			}
+		}
+	}
+#endif
+	TextureAvgColorCache.Add(Tex2D, AvgColor);
+	return AvgColor;
+}
+
+void UBrickGISubsystem::ExtractMaterialColors(UStaticMeshComponent* Comp, int32 MaterialIndex, FLinearColor& OutAlbedo, FLinearColor& OutEmissive, bool& OutTwoSided) const
 {
 	OutAlbedo = FLinearColor(0.55f, 0.55f, 0.55f, 1.0f);
 	OutEmissive = FLinearColor::Black;
+	OutTwoSided = false;
 
 	if (!Comp)
 	{
@@ -250,18 +334,57 @@ void UBrickGISubsystem::ExtractMaterialColors(UStaticMeshComponent* Comp, int32 
 		return;
 	}
 
-	static const FName BaseColorNames[] = { TEXT("BaseColor"), TEXT("Color"), TEXT("Albedo"), TEXT("Tint"), TEXT("DiffuseColor") };
+	OutTwoSided = Mat->IsTwoSided();
+
+	bool bHasFactor = false;
+	FLinearColor FactorColor = FLinearColor::White;
+	static const FName BaseColorNames[] = { TEXT("BaseColor"), TEXT("BaseColorFactor"), TEXT("Color"), TEXT("Albedo"), TEXT("Tint"), TEXT("DiffuseColor") };
 	for (const FName& ParamName : BaseColorNames)
 	{
 		FLinearColor Val;
 		if (Mat->GetVectorParameterValue(FMaterialParameterInfo(ParamName), Val))
 		{
-			OutAlbedo = Val;
+			FactorColor = Val;
+			bHasFactor = true;
 			break;
 		}
 	}
 
-	static const FName EmissiveNames[] = { TEXT("EmissiveColor"), TEXT("Emissive") };
+	bool bHasTex = false;
+	FLinearColor TexColor = FLinearColor::White;
+	static const FName BaseTexNames[] = { TEXT("BaseColorTexture"), TEXT("DiffuseTexture"), TEXT("AlbedoTexture"), TEXT("BaseColor"), TEXT("Diffuse"), TEXT("MainTex") };
+	for (const FName& TexParam : BaseTexNames)
+	{
+		UTexture* Tex = nullptr;
+		if (Mat->GetTextureParameterValue(FMaterialParameterInfo(TexParam), Tex) && Tex)
+		{
+			if (UTexture2D* Tex2D = Cast<UTexture2D>(Tex))
+			{
+				TexColor = SampleTextureAverageLinearColor(Tex2D);
+				bHasTex = true;
+				break;
+			}
+		}
+	}
+
+	if (bHasTex && bHasFactor)
+	{
+		OutAlbedo = FLinearColor(
+			FMath::Clamp(TexColor.R * FactorColor.R, 0.01f, 0.98f),
+			FMath::Clamp(TexColor.G * FactorColor.G, 0.01f, 0.98f),
+			FMath::Clamp(TexColor.B * FactorColor.B, 0.01f, 0.98f),
+			1.0f);
+	}
+	else if (bHasTex)
+	{
+		OutAlbedo = TexColor;
+	}
+	else if (bHasFactor)
+	{
+		OutAlbedo = FactorColor;
+	}
+
+	static const FName EmissiveNames[] = { TEXT("EmissiveColor"), TEXT("EmissiveFactor"), TEXT("Emissive") };
 	for (const FName& ParamName : EmissiveNames)
 	{
 		FLinearColor Val;
@@ -326,7 +449,11 @@ const FBrickGICachedMeshTriangles* UBrickGISubsystem::GetOrCacheMeshTriangles(US
 				Tri.V0 = C[BoxIdx[i]];
 				Tri.V1 = C[BoxIdx[i + 1]];
 				Tri.V2 = C[BoxIdx[i + 2]];
+				Tri.MinP = Tri.V0.ComponentMin(Tri.V1).ComponentMin(Tri.V2);
+				Tri.MaxP = Tri.V0.ComponentMax(Tri.V1).ComponentMax(Tri.V2);
 				Tri.MaterialIndex = 0;
+				Cached.LocalBounds += Tri.MinP;
+				Cached.LocalBounds += Tri.MaxP;
 				Cached.Triangles.Add(Tri);
 			}
 			return &MeshTriangleCache.Add(Mesh, MoveTemp(Cached));
@@ -334,10 +461,10 @@ const FBrickGICachedMeshTriangles* UBrickGISubsystem::GetOrCacheMeshTriangles(US
 		return nullptr;
 	}
 
-	// Build section-aware triangle list (cap ultra-dense meshes cleanly via stride for mobile voxelizer safety)
+	// Build section-aware triangle list (supports full architectural meshes up to 300k tris via 16x16x16 spatial grid)
 	const int32 TotalTris = Indices.Num() / 3;
-	const int32 TriStride = FMath::Max(1, TotalTris / 4096);
-	Cached.Triangles.Reserve(FMath::Min(TotalTris, 4096));
+	const int32 TriStride = FMath::Max(1, TotalTris / 300000);
+	Cached.Triangles.Reserve(FMath::Min(TotalTris, 300000));
 
 	for (const FStaticMeshSection& Section : LOD0.Sections)
 	{
@@ -359,8 +486,46 @@ const FBrickGICachedMeshTriangles* UBrickGISubsystem::GetOrCacheMeshTriangles(US
 			Tri.V0 = PosVB.VertexPosition(I0);
 			Tri.V1 = PosVB.VertexPosition(I1);
 			Tri.V2 = PosVB.VertexPosition(I2);
+			Tri.MinP = Tri.V0.ComponentMin(Tri.V1).ComponentMin(Tri.V2);
+			Tri.MaxP = Tri.V0.ComponentMax(Tri.V1).ComponentMax(Tri.V2);
 			Tri.MaterialIndex = Section.MaterialIndex;
+			Cached.LocalBounds += Tri.MinP;
+			Cached.LocalBounds += Tri.MaxP;
 			Cached.Triangles.Add(Tri);
+		}
+	}
+
+	// Build 16x16x16 coarse local-space grid for large meshes (>1024 tris) for O(1) brick triangle gathering
+	if (Cached.Triangles.Num() > 1024 && Cached.LocalBounds.IsValid)
+	{
+		constexpr int32 GD = FBrickGICachedMeshTriangles::GridDim;
+		const FVector3f Extent = (Cached.LocalBounds.Max - Cached.LocalBounds.Min).ComponentMax(FVector3f(1.0f));
+		const FVector3f InvCell = FVector3f(float(GD)) / Extent;
+		Cached.SpatialCells.SetNum(GD * GD * GD);
+		Cached.bHasSpatialGrid = true;
+
+		for (int32 ti = 0; ti < Cached.Triangles.Num(); ++ti)
+		{
+			const auto& Tri = Cached.Triangles[ti];
+			const FVector3f FMin = (Tri.MinP - Cached.LocalBounds.Min) * InvCell;
+			const FVector3f FMax = (Tri.MaxP - Cached.LocalBounds.Min) * InvCell;
+			const int32 MinX = FMath::Clamp(FMath::FloorToInt(FMin.X), 0, GD - 1);
+			const int32 MinY = FMath::Clamp(FMath::FloorToInt(FMin.Y), 0, GD - 1);
+			const int32 MinZ = FMath::Clamp(FMath::FloorToInt(FMin.Z), 0, GD - 1);
+			const int32 MaxX = FMath::Clamp(FMath::FloorToInt(FMax.X), 0, GD - 1);
+			const int32 MaxY = FMath::Clamp(FMath::FloorToInt(FMax.Y), 0, GD - 1);
+			const int32 MaxZ = FMath::Clamp(FMath::FloorToInt(FMax.Z), 0, GD - 1);
+			for (int32 z = MinZ; z <= MaxZ; ++z)
+			{
+				for (int32 y = MinY; y <= MaxY; ++y)
+				{
+					const int32 RowBase = (z * GD + y) * GD;
+					for (int32 x = MinX; x <= MaxX; ++x)
+					{
+						Cached.SpatialCells[RowBase + x].Add(ti);
+					}
+				}
+			}
 		}
 	}
 
@@ -370,7 +535,14 @@ const FBrickGICachedMeshTriangles* UBrickGISubsystem::GetOrCacheMeshTriangles(US
 void UBrickGISubsystem::GatherWorldTrianglesForBrick(const FIntVector3& GlobalBrick, TArray<FBrickGITriangleGPU>& OutTriangles)
 {
 	const FBox BrickBox = GetGlobalBrickBounds(GlobalBrick).ExpandBy(5.0); // Slight conservative margin
-	constexpr int32 MaxTrisPerBrick = 2048;
+	constexpr int32 MaxTrisPerBrick = 6144;
+
+	struct FMatInfo
+	{
+		FLinearColor Albedo;
+		FLinearColor Emissive;
+		bool bTwoSided = false;
+	};
 
 	for (const auto& Pair : TrackedPrimitives)
 	{
@@ -391,43 +563,114 @@ void UBrickGISubsystem::GatherWorldTrianglesForBrick(const FIntVector3& GlobalBr
 		}
 
 		const FTransform& Xform = Pair.Value.WorldTransform;
-		TMap<int32, TPair<FLinearColor, FLinearColor>> MatColorCache;
+		TMap<int32, FMatInfo> MatColorCache;
 
-		for (const auto& LocalTri : MeshTris->Triangles)
+		auto ProcessTriangle = [&](const FBrickGICachedMeshTriangles::FLocalTri& LocalTri) -> bool
 		{
 			if (OutTriangles.Num() >= MaxTrisPerBrick)
 			{
-				return;
+				return false;
 			}
-
 			const FVector W0 = Xform.TransformPosition(FVector(LocalTri.V0));
 			const FVector W1 = Xform.TransformPosition(FVector(LocalTri.V1));
 			const FVector W2 = Xform.TransformPosition(FVector(LocalTri.V2));
 
-			// Fast triangle AABB reject against brick bounds
 			FBox TriBox(ForceInit);
 			TriBox += W0;
 			TriBox += W1;
 			TriBox += W2;
 			if (!TriBox.Intersect(BrickBox))
 			{
-				continue;
+				return true;
 			}
 
-			TPair<FLinearColor, FLinearColor>* Colors = MatColorCache.Find(LocalTri.MaterialIndex);
-			if (!Colors)
+			FMatInfo* MatInfo = MatColorCache.Find(LocalTri.MaterialIndex);
+			if (!MatInfo)
 			{
-				FLinearColor Albedo, Emissive;
-				ExtractMaterialColors(Comp, LocalTri.MaterialIndex, Albedo, Emissive);
-				Colors = &MatColorCache.Add(LocalTri.MaterialIndex, TPair<FLinearColor, FLinearColor>(Albedo, Emissive));
+				FMatInfo Info;
+				ExtractMaterialColors(Comp, LocalTri.MaterialIndex, Info.Albedo, Info.Emissive, Info.bTwoSided);
+				MatInfo = &MatColorCache.Add(LocalTri.MaterialIndex, Info);
 			}
 
 			FBrickGITriangleGPU GpuTri;
-			GpuTri.V0_AlbedoR = FVector4f(float(W0.X), float(W0.Y), float(W0.Z), Colors->Key.R);
-			GpuTri.V1_AlbedoG = FVector4f(float(W1.X), float(W1.Y), float(W1.Z), Colors->Key.G);
-			GpuTri.V2_AlbedoB = FVector4f(float(W2.X), float(W2.Y), float(W2.Z), Colors->Key.B);
-			GpuTri.Emissive_Opacity = FVector4f(Colors->Value.R, Colors->Value.G, Colors->Value.B, 1.0f);
+			GpuTri.V0_AlbedoR = FVector4f(float(W0.X), float(W0.Y), float(W0.Z), MatInfo->Albedo.R);
+			GpuTri.V1_AlbedoG = FVector4f(float(W1.X), float(W1.Y), float(W1.Z), MatInfo->Albedo.G);
+			GpuTri.V2_AlbedoB = FVector4f(float(W2.X), float(W2.Y), float(W2.Z), MatInfo->Albedo.B);
+			GpuTri.Emissive_Opacity = FVector4f(MatInfo->Emissive.R, MatInfo->Emissive.G, MatInfo->Emissive.B, 1.0f);
 			OutTriangles.Add(GpuTri);
+
+			if (MatInfo->bTwoSided && OutTriangles.Num() < MaxTrisPerBrick)
+			{
+				FBrickGITriangleGPU BackTri = GpuTri;
+				BackTri.V1_AlbedoG = FVector4f(float(W2.X), float(W2.Y), float(W2.Z), MatInfo->Albedo.G);
+				BackTri.V2_AlbedoB = FVector4f(float(W1.X), float(W1.Y), float(W1.Z), MatInfo->Albedo.B);
+				OutTriangles.Add(BackTri);
+			}
+			return true;
+		};
+
+		if (MeshTris->bHasSpatialGrid)
+		{
+			const FBox LocalBrickBoxD = BrickBox.TransformBy(Xform.Inverse());
+			const FVector3f LocalMin(LocalBrickBoxD.Min);
+			const FVector3f LocalMax(LocalBrickBoxD.Max);
+			if (!MeshTris->LocalBounds.Intersect(FBox3f(LocalMin, LocalMax)))
+			{
+				continue;
+			}
+			constexpr int32 GD = FBrickGICachedMeshTriangles::GridDim;
+			const FVector3f Extent = (MeshTris->LocalBounds.Max - MeshTris->LocalBounds.Min).ComponentMax(FVector3f(1.0f));
+			const FVector3f InvCell = FVector3f(float(GD)) / Extent;
+			const FVector3f FMin = (LocalMin - MeshTris->LocalBounds.Min) * InvCell;
+			const FVector3f FMax = (LocalMax - MeshTris->LocalBounds.Min) * InvCell;
+			const int32 MinX = FMath::Clamp(FMath::FloorToInt(FMin.X), 0, GD - 1);
+			const int32 MinY = FMath::Clamp(FMath::FloorToInt(FMin.Y), 0, GD - 1);
+			const int32 MinZ = FMath::Clamp(FMath::FloorToInt(FMin.Z), 0, GD - 1);
+			const int32 MaxX = FMath::Clamp(FMath::FloorToInt(FMax.X), 0, GD - 1);
+			const int32 MaxY = FMath::Clamp(FMath::FloorToInt(FMax.Y), 0, GD - 1);
+			const int32 MaxZ = FMath::Clamp(FMath::FloorToInt(FMax.Z), 0, GD - 1);
+
+			TSet<int32> VisitedTris;
+			for (int32 z = MinZ; z <= MaxZ; ++z)
+			{
+				for (int32 y = MinY; y <= MaxY; ++y)
+				{
+					const int32 RowBase = (z * GD + y) * GD;
+					for (int32 x = MinX; x <= MaxX; ++x)
+					{
+						for (int32 TriIdx : MeshTris->SpatialCells[RowBase + x])
+						{
+							bool bAlready = false;
+							VisitedTris.Add(TriIdx, &bAlready);
+							if (bAlready)
+							{
+								continue;
+							}
+							const auto& LocalTri = MeshTris->Triangles[TriIdx];
+							if (LocalTri.MaxP.X < LocalMin.X || LocalTri.MinP.X > LocalMax.X ||
+								LocalTri.MaxP.Y < LocalMin.Y || LocalTri.MinP.Y > LocalMax.Y ||
+								LocalTri.MaxP.Z < LocalMin.Z || LocalTri.MinP.Z > LocalMax.Z)
+							{
+								continue;
+							}
+							if (!ProcessTriangle(LocalTri))
+							{
+								return;
+							}
+						}
+					}
+				}
+			}
+		}
+		else
+		{
+			for (const auto& LocalTri : MeshTris->Triangles)
+			{
+				if (!ProcessTriangle(LocalTri))
+				{
+					return;
+				}
+			}
 		}
 	}
 }
@@ -551,9 +794,13 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 	}
 
 	const float CurrentVoxelSize = FMath::Max(10.0f, CVarBrickGIVoxelSizeCm.GetValueOnGameThread());
-	if (!FMath::IsNearlyEqual(CurrentVoxelSize, LastVoxelSizeCm) || CVarBrickGIForceReset.GetValueOnGameThread() != 0)
+	const bool bUseHwVox = (CVarBrickGIHwVoxelize.GetValueOnGameThread() != 0);
+	if (!FMath::IsNearlyEqual(CurrentVoxelSize, LastVoxelSizeCm) ||
+		bUseHwVox != bLastHwVoxelize ||
+		CVarBrickGIForceReset.GetValueOnGameThread() != 0)
 	{
 		LastVoxelSizeCm = CurrentVoxelSize;
+		bLastHwVoxelize = bUseHwVox;
 		CVarBrickGIForceReset->Set(0, ECVF_SetByCode);
 		ResetBrickScene();
 	}
@@ -563,6 +810,7 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 	Upload->FrameIndex = FrameCounter;
 	Upload->VoxelSizeCm = CurrentVoxelSize;
 	Upload->bResetAll = bPendingFullReset;
+	Upload->bHwVoxelize = bUseHwVox;
 
 	const FVector3f CamPos = GetCameraWorldPos();
 	const FVector3f CamForward = GetCameraForward();
@@ -698,6 +946,20 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		TrackedPrimitives.Remove(Key);
 	}
 
+	// Re-queue any bricks whose HW voxelization fell back to WorldGridMaterial while on-demand shaders compiled
+	if (bUseHwVox && FMobileBrickGIModule::Get().GetViewExtension().IsValid())
+	{
+		TArray<FIntVector3> RetryCoords;
+		FMobileBrickGIModule::Get().GetViewExtension()->ConsumeHwVoxRetryBricks(World, RetryCoords);
+		for (const FIntVector3& RetryCoord : RetryCoords)
+		{
+			if (IsGlobalBrickInMapBox(RetryCoord))
+			{
+				DirtyBrickSet.Add(RetryCoord);
+			}
+		}
+	}
+
 	// Enqueue dirty bricks into CandidateBricks
 	for (const FIntVector3& DirtyCoord : DirtyBrickSet)
 	{
@@ -757,10 +1019,29 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 			continue;
 		}
 
+		bool bHasGeometry = false;
 		TArray<FBrickGITriangleGPU> BrickTris;
-		GatherWorldTrianglesForBrick(GlobalCoord, BrickTris);
+		if (bUseHwVox)
+		{
+			// Spec 006: Zero CPU vertex copy! Fast AABB overlap check only; GPU 3-Axis HW rasterizer evaluates full UE Material Graph.
+			const FBox BrickBox = GetGlobalBrickBounds(GlobalCoord).ExpandBy(5.0);
+			for (const auto& Pair : TrackedPrimitives)
+			{
+				UStaticMeshComponent* Comp = Pair.Key.Get();
+				if (Comp && Comp->IsVisible() && Comp->GetStaticMesh() && Pair.Value.WorldBounds.Intersect(BrickBox))
+				{
+					bHasGeometry = true;
+					break;
+				}
+			}
+		}
+		else
+		{
+			GatherWorldTrianglesForBrick(GlobalCoord, BrickTris);
+			bHasGeometry = !BrickTris.IsEmpty();
+		}
 
-		if (BrickTris.IsEmpty())
+		if (!bHasGeometry)
 		{
 			// Geometry moved out of this brick -> clear & recycle!
 			if (Rec->bAllocated)
@@ -798,12 +1079,15 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		FBrickGIDispatchBrickGPU Cmd;
 		Cmd.BrickCoord = GlobalToLocalBrick(GlobalCoord);
 		Cmd.AtlasBiasPacked = uint32(Rec->AtlasBias.X) | (uint32(Rec->AtlasBias.Y) << 16);
-		Cmd.TriStart = uint32(Upload->VoxelizerTriangles.Num());
-		Cmd.TriCount = uint32(BrickTris.Num());
+		Cmd.TriStart = bUseHwVox ? 0u : uint32(Upload->VoxelizerTriangles.Num());
+		Cmd.TriCount = bUseHwVox ? 0u : uint32(BrickTris.Num());
 		Cmd.PageTableStart = uint32(Upload->BrickPageTable.Num());
 		Cmd.PageCount = uint32(Rec->PageList.Num());
 
-		Upload->VoxelizerTriangles.Append(BrickTris);
+		if (!bUseHwVox)
+		{
+			Upload->VoxelizerTriangles.Append(BrickTris);
+		}
 		Upload->BrickPageTable.Append(Rec->PageList);
 		Upload->BricksToVoxelize.Add(Cmd);
 

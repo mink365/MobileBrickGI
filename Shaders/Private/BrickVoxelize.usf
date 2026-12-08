@@ -169,3 +169,58 @@ void BrickVoxelizeTrianglesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		RWTempBrickFaces[BaseFaceOut + f] = OutFace;
 	}
 }
+
+// ============================================================================
+// Spec 006: BrickVoxelResolveCS
+// Converts 10-uint fixed-point HW rasterization accumulators -> FTempVoxelFace
+// seamlessly feeding the existing BrickFixHoles -> VisFaceCompact -> HDDA chain!
+// ============================================================================
+Buffer<uint> TempVoxelAccumSRV;
+
+[numthreads(64, 1, 1)]
+void BrickVoxelResolveCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint TotalFaces = NumDispatchBricks * 512u * 6u;
+	uint FaceFlat   = DispatchThreadId.x;
+	if (FaceFlat >= TotalFaces)
+	{
+		return;
+	}
+
+	uint Base  = FaceFlat * 10u;
+	uint Count = TempVoxelAccumSRV[Base + 9u];
+	uint f     = FaceFlat % 6u;
+
+	FTempVoxelFace OutFace;
+	if (Count > 0u)
+	{
+		float InvScale = 1.0 / (float(Count) * 1024.0);
+		float3 Albedo = float3(
+			float(TempVoxelAccumSRV[Base + 0u]) * InvScale,
+			float(TempVoxelAccumSRV[Base + 1u]) * InvScale,
+			float(TempVoxelAccumSRV[Base + 2u]) * InvScale);
+		float3 Norm = float3(
+			float(TempVoxelAccumSRV[Base + 3u]) * InvScale * 2.0 - 1.0,
+			float(TempVoxelAccumSRV[Base + 4u]) * InvScale * 2.0 - 1.0,
+			float(TempVoxelAccumSRV[Base + 5u]) * InvScale * 2.0 - 1.0);
+		float3 Emissive = float3(
+			float(TempVoxelAccumSRV[Base + 6u]) * InvScale,
+			float(TempVoxelAccumSRV[Base + 7u]) * InvScale,
+			float(TempVoxelAccumSRV[Base + 8u]) * InvScale);
+
+		float NLenSq = dot(Norm, Norm);
+		Norm = (NLenSq > 1e-4) ? (Norm * rsqrt(NLenSq)) : kFaceNormals[f];
+
+		OutFace.AlbedoOpacity  = float4(saturate(Albedo), 1.0);
+		OutFace.NormalEmissive = float4(Norm, 0.0);
+		OutFace.EmissivePad    = float4(Emissive, 1.0);
+	}
+	else
+	{
+		OutFace.AlbedoOpacity  = float4(0.0, 0.0, 0.0, 0.0);
+		OutFace.NormalEmissive = float4(kFaceNormals[f], 0.0);
+		OutFace.EmissivePad    = float4(0.0, 0.0, 0.0, 0.0);
+	}
+
+	RWTempBrickFaces[FaceFlat] = OutFace;
+}

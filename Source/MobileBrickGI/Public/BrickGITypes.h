@@ -109,6 +109,7 @@ struct FBrickGIFrameUpload
 {
 	uint64 FrameIndex = 0;
 	bool bResetAll = false;
+	bool bHwVoxelize = false;
 	FVector3f WorldOriginCm = FVector3f::ZeroVector; // Min corner of the 512x512x128m MapBox
 	float VoxelSizeCm = 50.0f;                       // 0.5m = 50cm default
 	FLinearColor SkyAmbientColor = FLinearColor(0.14f, 0.19f, 0.28f, 1.0f);
@@ -148,4 +149,5 @@ extern TAutoConsoleVariable<float> CVarBrickGIOctaTemporalAlpha;
 extern TAutoConsoleVariable<int32> CVarBrickGIOctaSHConv;
 extern TAutoConsoleVariable<int32> CVarBrickGIOctaStochastic;
 extern TAutoConsoleVariable<int32> CVarBrickGIAdaptiveProbes;
+extern TAutoConsoleVariable<int32> CVarBrickGIHwVoxelize;
 extern TAutoConsoleVariable<int32> CVarBrickGIUniformSampling;

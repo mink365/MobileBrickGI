@@ -25,6 +25,21 @@ public:
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
 };
 
+class FBrickVoxelResolveCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickVoxelResolveCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickVoxelResolveCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint32>, TempVoxelAccumSRV)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FTempVoxelFace>, RWTempBrickFaces)
+		SHADER_PARAMETER(uint32, NumDispatchBricks)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
 class FBrickFixHolesCS : public FGlobalShader
 {
 public:

@@ -1,6 +1,7 @@
 #include "BrickGIShaders.h"
 
 IMPLEMENT_GLOBAL_SHADER(FBrickVoxelizeTrianglesCS,    "/Plugin/MobileBrickGI/Private/BrickVoxelize.usf",        "BrickVoxelizeTrianglesCS",    SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FBrickVoxelResolveCS,         "/Plugin/MobileBrickGI/Private/BrickVoxelize.usf",        "BrickVoxelResolveCS",         SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBrickFixHolesCS,             "/Plugin/MobileBrickGI/Private/BrickFixHoles.usf",        "BrickFixHolesCS",             SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBrickPrepareCompactCS,       "/Plugin/MobileBrickGI/Private/BrickVisFaceCompact.usf",  "BrickPrepareCompactCS",       SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBrickVisFaceCompactCS,       "/Plugin/MobileBrickGI/Private/BrickVisFaceCompact.usf",  "BrickVisFaceCompactCS",       SF_Compute);

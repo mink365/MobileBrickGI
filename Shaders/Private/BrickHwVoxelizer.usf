@@ -1,0 +1,222 @@
+// ============================================================================
+// BrickHwVoxelizer.usf (Spec 006 — Zero-Engine-Mod 3-Axis Hardware Voxelizer):
+// - Zero Geometry Shader (100% Mobile ES3_1 / Vulkan / Metal / SM6 portable)
+// - Full UE Material Graph evaluation (BaseColor textures, NormalMap, Emissive,
+//   Masked AlphaTest cutouts, WPO, TwoSided curtains/foliage!)
+// - 100% 1D RWBuffer<uint> fixed-point atomic accumulation (1 UAV total)
+// ============================================================================
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Generated/Material.ush"
+#include "/Engine/Generated/VertexFactory.ush"
+
+// Per-draw brick & axis parameters bound via FBrickVoxelShaderElementData
+float3 BrickOriginTranslatedCm;
+float  BrickSizeCm;
+uint   BrickSlotIndex;
+uint   AxisIndex;
+
+struct FBrickHwVoxelInterpolantsVSToPS
+{
+	float3 BrickLocalPos01      : TEXCOORD6;
+	float3 TranslatedWorldPos   : TEXCOORD7;
+};
+
+struct FBrickHwVoxelVSToPS
+{
+	FVertexFactoryInterpolantsVSToPS FactoryInterpolants;
+	FBrickHwVoxelInterpolantsVSToPS  PassInterpolants;
+	float4 Position : SV_POSITION;
+};
+
+#if VERTEXSHADER
+void BrickHwVoxelizeVS(
+	FVertexFactoryInput Input,
+	out FBrickHwVoxelVSToPS Output)
+{
+	ResolvedView = ResolveView();
+
+	FVertexFactoryIntermediates VFIntermediates = GetVertexFactoryIntermediates(Input);
+	float4 WorldPositionExcludingWPO = VertexFactoryGetWorldPosition(Input, VFIntermediates);
+	float4 WorldPosition = WorldPositionExcludingWPO;
+
+	float3x3 TangentToLocal = VertexFactoryGetTangentToLocal(Input, VFIntermediates);
+	FMaterialVertexParameters VertexParameters = GetMaterialVertexParameters(Input, VFIntermediates, WorldPosition.xyz, TangentToLocal);
+
+	// Full World Position Offset support!
+	WorldPosition.xyz += GetMaterialWorldPositionOffset(VertexParameters);
+
+	float3 LocalPos01 = (WorldPosition.xyz - BrickOriginTranslatedCm) / max(BrickSizeCm, 1.0);
+
+	// Zero-GS 3-Axis orthographic swizzle projection into NDC [-1, 1] x [-1, 1] x [0, 1]
+	float3 Proj;
+	if (AxisIndex == 0u)
+	{
+		Proj = float3(LocalPos01.y, LocalPos01.z, LocalPos01.x);
+	}
+	else if (AxisIndex == 1u)
+	{
+		Proj = float3(LocalPos01.x, LocalPos01.z, LocalPos01.y);
+	}
+	else
+	{
+		Proj = float3(LocalPos01.x, LocalPos01.y, LocalPos01.z);
+	}
+
+	Output.Position = float4(Proj.x * 2.0 - 1.0, Proj.y * 2.0 - 1.0, saturate(Proj.z), 1.0);
+	Output.PassInterpolants.BrickLocalPos01    = LocalPos01;
+	Output.PassInterpolants.TranslatedWorldPos = WorldPosition.xyz;
+	Output.FactoryInterpolants = VertexFactoryGetInterpolantsVSToPS(Input, VFIntermediates, VertexParameters);
+}
+#endif
+
+#if PIXELSHADER
+
+static const float3 kHwVoxFaceNormals[6] =
+{
+	float3( 1.0,  0.0,  0.0), // 0: +X
+	float3(-1.0,  0.0,  0.0), // 1: -X
+	float3( 0.0,  1.0,  0.0), // 2: +Y
+	float3( 0.0, -1.0,  0.0), // 3: -Y
+	float3( 0.0,  0.0,  1.0), // 4: +Z
+	float3( 0.0,  0.0, -1.0)  // 5: -Z
+};
+
+// Accumulate fixed-point Albedo/Normal/Emissive/Count into 10-uint slot of RWTempVoxelAccum
+void AccumulateVoxelFace(uint FaceFlat, float3 Albedo, float3 WorldNorm, float3 Emissive)
+{
+	uint Base = FaceFlat * 10u;
+	uint3 QAlb  = uint3(saturate(Albedo) * 1024.0 + 0.5);
+	uint3 QNorm = uint3(saturate(WorldNorm * 0.5 + 0.5) * 1024.0 + 0.5);
+	uint3 QEmis = uint3(clamp(Emissive, 0.0, 64.0) * 1024.0 + 0.5);
+
+	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 0u], QAlb.x);
+	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 1u], QAlb.y);
+	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 2u], QAlb.z);
+	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 3u], QNorm.x);
+	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 4u], QNorm.y);
+	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 5u], QNorm.z);
+	if (any(QEmis > 0u))
+	{
+		InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 6u], QEmis.x);
+		InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 7u], QEmis.y);
+		InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 8u], QEmis.z);
+	}
+	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 9u], 1u);
+}
+
+void BrickHwVoxelizePS(
+	FVertexFactoryInterpolantsVSToPS Interpolants,
+	FBrickHwVoxelInterpolantsVSToPS  PassInterpolants,
+	in INPUT_POSITION_QUALIFIERS float4 SvPosition : SV_Position
+	OPTIONAL_IsFrontFace,
+	out float4 OutDummy : SV_Target0)
+{
+	ResolvedView = ResolveView();
+	OutDummy = float4(0.0, 0.0, 0.0, 0.0);
+
+	// Fast brick-depth bounds clip before full material evaluation!
+	float3 RawLocal01 = PassInterpolants.BrickLocalPos01;
+	if (any(RawLocal01 < -0.02) || any(RawLocal01 > 1.02))
+	{
+		discard;
+	}
+
+	FMaterialPixelParameters MaterialParameters = GetMaterialPixelParameters(Interpolants, SvPosition);
+	FPixelMaterialInputs PixelMaterialInputs;
+	{
+		float4 ScreenPosition = SvPositionToResolvedScreenPosition(SvPosition);
+		float3 TranslatedWorldPosition = PassInterpolants.TranslatedWorldPos;
+		// Pass bIsFrontFace = true so one-sided surfaces always keep their true geometric outward normal
+		// even when viewed from behind under orthographic Axis 0/1/2 projection with CULL_None!
+		CalcMaterialParametersEx(MaterialParameters, PixelMaterialInputs, SvPosition, ScreenPosition, true, TranslatedWorldPosition, TranslatedWorldPosition);
+	}
+
+#if MATERIALBLENDING_MASKED
+	if (GetMaterialMask(PixelMaterialInputs) < 0.0)
+	{
+		discard;
+	}
+#endif
+
+	float3 DiffuseAlbedo = float3(0.5, 0.5, 0.5);
+	float3 Emissive      = float3(0.0, 0.0, 0.0);
+	float3 WorldNormal   = MaterialParameters.WorldNormal;
+
+#if TEMPLATE_USES_SUBSTRATE
+	FSubstrateData SubstrateData = PixelMaterialInputs.GetFrontSubstrateData();
+	FSubstratePixelHeader SubstratePixelHeader = MaterialParameters.GetFrontSubstrateHeader();
+	const float3 V = normalize(WorldNormal + float3(0.0, 0.0, 1e-4));
+	const float3 L = V;
+	FSubstrateIntegrationSettings Settings = InitSubstrateIntegrationSettings(true, true, 0, false);
+	Settings.bForceFullyRoughAccurate = true;
+	float TotalCoverage = 1.0;
+	float3 TotalTransmittance = 0.0;
+	SubstratePixelHeader.SubstrateUpdateTree(SubstrateData, V, Settings, TotalCoverage, TotalTransmittance);
+	DiffuseAlbedo = 0.0;
+	Emissive = 0.0;
+	WorldNormal = 0.0;
+	Substrate_for_unroll(int BSDFIdx = 0, BSDFIdx < SubstratePixelHeader.SubstrateTree.BSDFCount, ++BSDFIdx)
+	{
+		#define CurrentBSDF SubstratePixelHeader.SubstrateTree.BSDFs[BSDFIdx]
+		if (SubstrateIsBSDFVisible(CurrentBSDF))
+		{
+			FSubstrateAddressing NullAddr = (FSubstrateAddressing)0;
+			FSubstrateBSDFContext Ctx = SubstrateCreateBSDFContext(SubstratePixelHeader, CurrentBSDF, NullAddr, V, L);
+			FSubstrateEnvLightResult Env = SubstrateEvaluateForEnvLight(Ctx, true, Settings);
+			const float3 W = CurrentBSDF.LuminanceWeightV;
+			DiffuseAlbedo += W * (Env.DiffuseWeight + Env.DiffuseBackFaceWeight + Env.SpecularWeight);
+			WorldNormal   += W * Ctx.N;
+			Emissive      += W * CurrentBSDF.Emissive;
+		}
+		#undef CurrentBSDF
+	}
+#else
+	float3 BaseColor = GetMaterialBaseColor(PixelMaterialInputs);
+	float  Metallic  = GetMaterialMetallic(PixelMaterialInputs);
+	DiffuseAlbedo    = saturate(BaseColor * (1.0 - Metallic));
+	Emissive         = max(GetMaterialEmissive(PixelMaterialInputs), float3(0.0, 0.0, 0.0));
+#endif
+
+	float NLenSq = dot(WorldNormal, WorldNormal);
+	WorldNormal = (NLenSq > 1e-6) ? (WorldNormal * rsqrt(NLenSq)) : float3(0.0, 0.0, 1.0);
+
+	// Tight 2% inward bias along geometric normal locks axis-aligned 0.5m thin walls deterministically
+	// inside their solid voxel (matches BrickVoxelize.usf, guarantees Zone 2 thin-wall anti-leak!).
+#if MATERIAL_TWOSIDED
+	float3 BiasedLocal01 = RawLocal01;
+#else
+	float3 GeoNorm = MaterialParameters.TangentToWorld[2];
+	float GLenSq = dot(GeoNorm, GeoNorm);
+	GeoNorm = (GLenSq > 1e-6) ? (GeoNorm * rsqrt(GLenSq)) : WorldNormal;
+	float3 BiasedLocal01 = RawLocal01 - GeoNorm * (0.02 / 8.0);
+#endif
+
+	if (any(BiasedLocal01 < 0.0) || any(BiasedLocal01 >= 1.0))
+	{
+		discard;
+	}
+
+	uint3 LocalVoxel = clamp(uint3(floor(BiasedLocal01 * 8.0)), uint3(0u, 0u, 0u), uint3(7u, 7u, 7u));
+	uint  VoxelFlat  = LocalVoxel.x + (LocalVoxel.y << 3u) + (LocalVoxel.z << 6u);
+	uint  BaseFace   = (BrickSlotIndex * 512u + VoxelFlat) * 6u;
+
+	[unroll]
+	for (uint f = 0u; f < 6u; ++f)
+	{
+		float Align = dot(WorldNormal, kHwVoxFaceNormals[f]);
+#if MATERIAL_TWOSIDED
+		if (abs(Align) > 0.25)
+		{
+			float3 WriteNorm = (Align >= 0.0) ? WorldNormal : -WorldNormal;
+			AccumulateVoxelFace(BaseFace + f, DiffuseAlbedo, WriteNorm, Emissive);
+		}
+#else
+		if (Align > 0.25)
+		{
+			AccumulateVoxelFace(BaseFace + f, DiffuseAlbedo, WorldNormal, Emissive);
+		}
+#endif
+	}
+}
+#endif

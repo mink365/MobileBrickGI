@@ -8,6 +8,7 @@
 
 class UStaticMesh;
 class UStaticMeshComponent;
+class UTexture2D;
 
 struct FBrickGICachedMeshTriangles
 {
@@ -16,9 +17,15 @@ struct FBrickGICachedMeshTriangles
 		FVector3f V0;
 		FVector3f V1;
 		FVector3f V2;
+		FVector3f MinP;
+		FVector3f MaxP;
 		int32 MaterialIndex = 0;
 	};
 	TArray<FLocalTri> Triangles;
+	FBox3f LocalBounds = FBox3f(ForceInit);
+	static constexpr int32 GridDim = 16;
+	bool bHasSpatialGrid = false;
+	TArray<TArray<int32>> SpatialCells;
 };
 
 struct FBrickGIPrimitiveState
@@ -69,7 +76,8 @@ private:
 	bool IsGlobalBrickInMapBox(const FIntVector3& GlobalBrick) const;
 	FIntVector3 GlobalToLocalBrick(const FIntVector3& GlobalBrick) const;
 
-	void ExtractMaterialColors(UStaticMeshComponent* Comp, int32 MaterialIndex, FLinearColor& OutAlbedo, FLinearColor& OutEmissive) const;
+	void ExtractMaterialColors(UStaticMeshComponent* Comp, int32 MaterialIndex, FLinearColor& OutAlbedo, FLinearColor& OutEmissive, bool& OutTwoSided) const;
+	FLinearColor SampleTextureAverageLinearColor(UTexture2D* Tex2D) const;
 	const FBrickGICachedMeshTriangles* GetOrCacheMeshTriangles(UStaticMesh* Mesh);
 	void GatherWorldTrianglesForBrick(const FIntVector3& GlobalBrick, TArray<FBrickGITriangleGPU>& OutTriangles);
 	void GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, FLinearColor& OutSkyColor) const;
@@ -77,6 +85,7 @@ private:
 
 	bool bInitializedOrigin = false;
 	bool bPendingFullReset = true;
+	bool bLastHwVoxelize = false;
 	uint64 FrameCounter = 0;
 	float LastVoxelSizeCm = 50.0f;
 
@@ -94,6 +103,7 @@ private:
 	// Tracked scene primitives for incremental dynamic dirty detection
 	TMap<TWeakObjectPtr<UStaticMeshComponent>, FBrickGIPrimitiveState> TrackedPrimitives;
 	TMap<TWeakObjectPtr<UStaticMesh>, FBrickGICachedMeshTriangles> MeshTriangleCache;
+	mutable TMap<TWeakObjectPtr<UTexture2D>, FLinearColor> TextureAvgColorCache;
 	int32 LightingRoundRobinCursor = 0;
 
 	mutable FCriticalSection UploadLock;
