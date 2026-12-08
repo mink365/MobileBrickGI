@@ -108,6 +108,14 @@ TAutoConsoleVariable<int32> CVarBrickGIHwVoxelize(
 	TEXT("r.BrickGI.HwVoxelize"), 0,
 	TEXT("Spec 006: 0=Compute Triangle-AABB voxelizer, 1=Zero-engine-mod 3-Axis Hardware Rasterization voxelizer (full UE Material Graph, zero CPU vertex copy)."), ECVF_RenderThreadSafe);
 
+TAutoConsoleVariable<int32> CVarBrickGIHalfProbeRays(
+	TEXT("r.BrickGI.HalfProbeRays"), 0,
+	TEXT("Mobile GPU opt: 0=64 rays/probe (8x8), 1=32 rays/probe (8x4, single 32-lane Apple GPU SIMDGroup -> -50% probe HDDA trace cost)."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGILightingUpdateInterval(
+	TEXT("r.BrickGI.LightingUpdateInterval"), 1,
+	TEXT("Steady-state voxel LightingInjection frame interval: 1=every frame, 2=every 2nd frame (newly voxelized bricks still light immediately)."), ECVF_RenderThreadSafe);
+
 void UBrickGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);

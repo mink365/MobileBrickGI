@@ -251,7 +251,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVisFacesNormal)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesDirect)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesLightingPrev)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWBrickVisFacesLightingOut)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FVector4f>, RWLightingStagingOut)
 		SHADER_PARAMETER(FVector3f, WorldOriginCm)
 		SHADER_PARAMETER(float, VoxelSizeCm)
 		SHADER_PARAMETER(FVector3f, SkyAmbientColor)
@@ -260,6 +260,24 @@ public:
 		SHADER_PARAMETER(uint32, NumRadiosityRays)
 		SHADER_PARAMETER(uint32, EnableRadiosity)
 		SHADER_PARAMETER(uint32, FrameIndex)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+};
+
+class FBrickRadiosityScatterCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickRadiosityScatterCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickRadiosityScatterCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FLightingFaceItem>, LightingFacesSRV)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint32>, LightingFaceCounterSRV)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FVector4f>, LightingStagingSRV)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWBrickVisFacesLightingOut)
+		SHADER_PARAMETER(uint32, MaxLightingFaces)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -402,7 +420,8 @@ public:
 	class FUseOctaDim : SHADER_PERMUTATION_BOOL("BRICKGI_OCTA");
 	class FUseOctaSHConvDim : SHADER_PERMUTATION_BOOL("BRICKGI_OCTA_SH_CONV");
 	class FUseUniformDim : SHADER_PERMUTATION_BOOL("BRICKGI_UNIFORM");
-	using FPermutationDomain = TShaderPermutationDomain<FUseVoxelRTHDDADim, FUseL1SHDim, FUseOctaDim, FUseOctaSHConvDim, FUseUniformDim>;
+	class FUseHalfRaysDim : SHADER_PERMUTATION_BOOL("BRICKGI_HALF_RAYS");
+	using FPermutationDomain = TShaderPermutationDomain<FUseVoxelRTHDDADim, FUseL1SHDim, FUseOctaDim, FUseOctaSHConvDim, FUseUniformDim, FUseHalfRaysDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
@@ -446,9 +465,11 @@ public:
 		const bool bOcta = Perm.Get<FUseOctaDim>();
 		const bool bOctaSHConv = Perm.Get<FUseOctaSHConvDim>();
 		const bool bUniform = Perm.Get<FUseUniformDim>();
+		const bool bHalfRays = Perm.Get<FUseHalfRaysDim>();
 		if (bL1SH && bOcta) return false;
 		if (bOctaSHConv && !bOcta) return false;
 		if (bUniform && (bL1SH || bOcta)) return false;
+		if (bHalfRays && (bOcta || bUniform)) return false;
 		return true;
 	}
 };

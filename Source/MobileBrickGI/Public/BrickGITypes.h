@@ -151,3 +151,5 @@ extern TAutoConsoleVariable<int32> CVarBrickGIOctaStochastic;
 extern TAutoConsoleVariable<int32> CVarBrickGIAdaptiveProbes;
 extern TAutoConsoleVariable<int32> CVarBrickGIHwVoxelize;
 extern TAutoConsoleVariable<int32> CVarBrickGIUniformSampling;
+extern TAutoConsoleVariable<int32> CVarBrickGIHalfProbeRays;
+extern TAutoConsoleVariable<int32> CVarBrickGILightingUpdateInterval;

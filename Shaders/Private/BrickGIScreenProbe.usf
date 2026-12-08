@@ -30,6 +30,21 @@
 #define BRICKGI_UNIFORM 0
 #endif
 
+// Trace-driven mobile opt: 8x4 = 32 rays = 1 single Apple GPU SIMDGroup (-50% HDDA rays, zero cross-wave sync)
+#ifndef BRICKGI_HALF_RAYS
+#define BRICKGI_HALF_RAYS 0
+#endif
+
+#if BRICKGI_HALF_RAYS && !BRICKGI_OCTA
+#define BRICKGI_PROBE_THREADS_Y 4
+#define BRICKGI_PROBE_RAY_COUNT 32
+#define BRICKGI_PROBE_REDUCE_START 16u
+#else
+#define BRICKGI_PROBE_THREADS_Y 8
+#define BRICKGI_PROBE_RAY_COUNT 64
+#define BRICKGI_PROBE_REDUCE_START 32u
+#endif
+
 // ============================================================================
 // BrickGIScreenProbe.usf (SIGGRAPH 2024 p.25-28 + Spec 003 Brixelizer GI Opts):
 // 1. GenerateScreenProbesCS: 16x16 tiles, 2x2 virtual group (1/4 active/frame)
@@ -913,10 +928,10 @@ void OctaFilterCS(
 // Pass 3: TraceScreenProbesHDDACS (64 stratified R2 HDDA rays + Scalar / L1 SH / World-Space Octa Irradiance)
 // ============================================================================
 #if BRICKGI_L1_SH
-groupshared float4 SharedSH_R[64];
-groupshared float4 SharedSH_G[64];
-groupshared float4 SharedSH_B[64];
-groupshared float  SharedSteps[64];
+groupshared float4 SharedSH_R[BRICKGI_PROBE_RAY_COUNT];
+groupshared float4 SharedSH_G[BRICKGI_PROBE_RAY_COUNT];
+groupshared float4 SharedSH_B[BRICKGI_PROBE_RAY_COUNT];
+groupshared float  SharedSteps[BRICKGI_PROBE_RAY_COUNT];
 #elif BRICKGI_OCTA
 #if BRICKGI_OCTA_SH_CONV
 groupshared float3 SharedSH3[9][64];
@@ -927,10 +942,10 @@ groupshared float3 SharedRayRad[64];
 groupshared float  SharedSteps[64];
 #endif
 #else
-groupshared float4 SharedIrradiance[64];
+groupshared float4 SharedIrradiance[BRICKGI_PROBE_RAY_COUNT];
 #endif
 
-[numthreads(8, 8, 1)]
+[numthreads(8, BRICKGI_PROBE_THREADS_Y, 1)]
 void TraceScreenProbesHDDACS(
 	uint3 GroupId : SV_GroupID,
 	uint3 GroupThreadId : SV_GroupThreadID,
@@ -1010,7 +1025,7 @@ void TraceScreenProbesHDDACS(
 	float2 SpatialShift  = BrickGIRand2(ProbeHash);
 	float2 TemporalShift = BrickGIR2Sequence(FrameIndex + (ProbeHash & 63u));
 	float2 Jitter = frac(SpatialShift + TemporalShift);
-	float2 Xi = (float2(GroupThreadId.xy) + Jitter) * (1.0 / 8.0);
+	float2 Xi = (float2(GroupThreadId.xy) + Jitter) * float2(1.0 / 8.0, 1.0 / float(BRICKGI_PROBE_THREADS_Y));
 #if BRICKGI_L1_SH || BRICKGI_OCTA || BRICKGI_UNIFORM
 	// Uniform (equal solid angle) hemisphere sampling: unbiased stratified estimate of L(w).
 	float3 RayDir = SampleUniformHemisphere(Xi, WorldNorm);
@@ -1038,7 +1053,10 @@ void TraceScreenProbesHDDACS(
 		RayRadiance = SkyAmbientColor * SkyIntensity;
 	}
 
-	RWProbeRadianceAtlas[AtlasPx] = RayRadiance;
+	if (DebugViewMode == 3u)
+	{
+		RWProbeRadianceAtlas[AtlasPx] = RayRadiance;
+	}
 
 #if BRICKGI_L1_SH
 	SharedSH_R[GroupIndex]  = float4(RayRadiance.r, RayRadiance.r * RayDir);
@@ -1048,7 +1066,7 @@ void TraceScreenProbesHDDACS(
 	GroupMemoryBarrierWithGroupSync();
 
 	[unroll]
-	for (uint stride = 32u; stride > 0u; stride >>= 1u)
+	for (uint stride = BRICKGI_PROBE_REDUCE_START; stride > 0u; stride >>= 1u)
 	{
 		if (GroupIndex < stride)
 		{
@@ -1064,7 +1082,7 @@ void TraceScreenProbesHDDACS(
 	{
 		if (DebugViewMode == 6u)
 		{
-			float AvgSteps = SharedSteps[0] * (1.0 / 64.0);
+			float AvgSteps = SharedSteps[0] * (1.0 / float(BRICKGI_PROBE_RAY_COUNT));
 			float t = saturate(AvgSteps * (1.0 / 32.0));
 			float3 Heat = float3(
 				saturate(t * 2.0 - 0.5),
@@ -1079,7 +1097,8 @@ void TraceScreenProbesHDDACS(
 
 		// Exact Ramamoorthi/Geomerics pre-scaled L1 SH coefficients:
 		// L0 = (PI/2) * avg(L_i), L1 = PI * avg(L_i * w_i)
-		const float4 SHScale = float4(3.14159265 * 0.5 / 64.0, 3.14159265 / 64.0, 3.14159265 / 64.0, 3.14159265 / 64.0);
+		const float InvRayCount = 1.0 / float(BRICKGI_PROBE_RAY_COUNT);
+		const float4 SHScale = float4(3.14159265 * 0.5 * InvRayCount, 3.14159265 * InvRayCount, 3.14159265 * InvRayCount, 3.14159265 * InvRayCount);
 		float4 NewSH_R = SharedSH_R[0] * SHScale;
 		float4 NewSH_G = SharedSH_G[0] * SHScale;
 		float4 NewSH_B = SharedSH_B[0] * SHScale;
@@ -1285,7 +1304,7 @@ void TraceScreenProbesHDDACS(
 	GroupMemoryBarrierWithGroupSync();
 
 	[unroll]
-	for (uint stride = 32u; stride > 0u; stride >>= 1u)
+	for (uint stride = BRICKGI_PROBE_REDUCE_START; stride > 0u; stride >>= 1u)
 	{
 		if (GroupIndex < stride)
 		{
@@ -1298,7 +1317,7 @@ void TraceScreenProbesHDDACS(
 	{
 		if (DebugViewMode == 6u)
 		{
-			float AvgSteps = SharedIrradiance[0].w * (1.0 / 64.0);
+			float AvgSteps = SharedIrradiance[0].w * (1.0 / float(BRICKGI_PROBE_RAY_COUNT));
 			float t = saturate(AvgSteps * (1.0 / 32.0));
 			float3 Heat = float3(
 				saturate(t * 2.0 - 0.5),
@@ -1308,7 +1327,7 @@ void TraceScreenProbesHDDACS(
 			return;
 		}
 
-		float3 AvgRadiance = SharedIrradiance[0].rgb * (1.0 / 64.0);
+		float3 AvgRadiance = SharedIrradiance[0].rgb * (1.0 / float(BRICKGI_PROBE_RAY_COUNT));
 #if BRICKGI_UNIFORM
 		float3 NewIrr = AvgRadiance * 6.2831853;
 #else
@@ -2212,10 +2231,16 @@ float4 BrickGICompositePS(
 		float4 S01 = PrevIndirectHistoryTex.Load(int3(H01, 0));
 		float4 S11 = PrevIndirectHistoryTex.Load(int3(H11, 0));
 
-		float W00 = (S00.w > 0.0 ? 1.0 : 0.0) * max((1.0 - Frac.x) * (1.0 - Frac.y), 0.05) * exp2(-abs(FullDepth - S00.w) * InvFullDepth * 40.0);
-		float W10 = (S10.w > 0.0 ? 1.0 : 0.0) * max(       Frac.x  * (1.0 - Frac.y), 0.05) * exp2(-abs(FullDepth - S10.w) * InvFullDepth * 40.0);
-		float W01 = (S01.w > 0.0 ? 1.0 : 0.0) * max((1.0 - Frac.x) *        Frac.y , 0.05) * exp2(-abs(FullDepth - S01.w) * InvFullDepth * 40.0);
-		float W11 = (S11.w > 0.0 ? 1.0 : 0.0) * max(       Frac.x  *        Frac.y , 0.05) * exp2(-abs(FullDepth - S11.w) * InvFullDepth * 40.0);
+		// Fast rational depth-bilateral weight (replaces 4x exp2 with FMA+RCP, matching 0.5 cutoff at 2.5% depth diff)
+		float D00 = (FullDepth - S00.w) * InvFullDepth;
+		float D10 = (FullDepth - S10.w) * InvFullDepth;
+		float D01 = (FullDepth - S01.w) * InvFullDepth;
+		float D11 = (FullDepth - S11.w) * InvFullDepth;
+
+		float W00 = (S00.w > 0.0 ? 1.0 : 0.0) * max((1.0 - Frac.x) * (1.0 - Frac.y), 0.05) * rcp(1.0 + D00 * D00 * 1600.0);
+		float W10 = (S10.w > 0.0 ? 1.0 : 0.0) * max(       Frac.x  * (1.0 - Frac.y), 0.05) * rcp(1.0 + D10 * D10 * 1600.0);
+		float W01 = (S01.w > 0.0 ? 1.0 : 0.0) * max((1.0 - Frac.x) *        Frac.y , 0.05) * rcp(1.0 + D01 * D01 * 1600.0);
+		float W11 = (S11.w > 0.0 ? 1.0 : 0.0) * max(       Frac.x  *        Frac.y , 0.05) * rcp(1.0 + D11 * D11 * 1600.0);
 
 		float WSum = W00 + W10 + W01 + W11;
 		IndirectIrradiance = (WSum > 1e-5)
