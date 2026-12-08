@@ -24,10 +24,11 @@ struct FBrickGIHit
 	uint   StepCount;
 };
 
-uint2 LoadBrickGroupMask(Texture3D<uint> GroupBitMaskTex, uint3 GroupCoord)
+uint2 LoadBrickGroupMask(Texture2D<uint> GroupBitMaskTex, uint3 GroupCoord)
 {
-	uint Lo = GroupBitMaskTex.Load(int4(GroupCoord.x, GroupCoord.y * 2u,      GroupCoord.z, 0));
-	uint Hi = GroupBitMaskTex.Load(int4(GroupCoord.x, GroupCoord.y * 2u + 1u, GroupCoord.z, 0));
+	uint BaseY = (GroupCoord.z * (WORLD_GROUPS_XY * 2u)) + GroupCoord.y * 2u;
+	uint Lo = GroupBitMaskTex.Load(int3(GroupCoord.x, BaseY,      0));
+	uint Hi = GroupBitMaskTex.Load(int3(GroupCoord.x, BaseY + 1u, 0));
 	return uint2(Lo, Hi);
 }
 
@@ -137,7 +138,7 @@ FBrickGIHit TraceBrickHDDA(
 	float3 WorldBoxOriginCm,
 	float  VoxelSizeCm,
 	uint   MaxSteps,
-	Texture3D<uint>   BrickGroupBitMaskTex,
+	Texture2D<uint>   BrickGroupBitMaskTex,
 	Texture3D<uint2>  BrickTextureTex,
 	Texture2D<uint>   BrickBitMaskTex,
 	Texture2D<uint>   BrickVoxelBitMaskTex,

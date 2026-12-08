@@ -434,13 +434,14 @@ const FBrickGICachedMeshTriangles* UBrickGISubsystem::GetOrCacheMeshTriangles(US
 				FVector3f(MinP.X, MinP.Y, MaxP.Z), FVector3f(MaxP.X, MinP.Y, MaxP.Z),
 				FVector3f(MaxP.X, MaxP.Y, MaxP.Z), FVector3f(MinP.X, MaxP.Y, MaxP.Z),
 			};
+			// UE left-handed CW winding so cross(V2 - V0, V1 - V0) in BrickVoxelize.usf points strictly outward on all 6 faces
 			static const int32 BoxIdx[36] = {
-				0,2,1, 0,3,2,  // -Z
-				4,5,6, 4,6,7,  // +Z
-				0,1,5, 0,5,4,  // -Y
-				2,3,7, 2,7,6,  // +Y
-				0,4,7, 0,7,3,  // -X
-				1,2,6, 1,6,5,  // +X
+				0,1,2, 0,2,3,  // -Z
+				4,6,5, 4,7,6,  // +Z
+				0,5,1, 0,4,5,  // -Y
+				2,7,3, 2,6,7,  // +Y
+				0,7,4, 0,3,7,  // -X
+				1,6,2, 1,5,6,  // +X
 			};
 			Cached.Triangles.Reserve(12);
 			for (int32 i = 0; i < 36; i += 3)

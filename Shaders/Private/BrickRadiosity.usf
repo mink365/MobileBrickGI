@@ -11,7 +11,7 @@
 StructuredBuffer<FLightingFaceItem> LightingFacesSRV;
 Buffer<uint> LightingFaceCounterSRV;
 
-Texture3D<uint>   BrickGroupBitMask;
+Texture2D<uint>   BrickGroupBitMask;
 Texture3D<uint2>  BrickTexture;
 Texture2D<uint>   BrickBitMask;
 Texture2D<uint>   BrickVoxelBitMask;

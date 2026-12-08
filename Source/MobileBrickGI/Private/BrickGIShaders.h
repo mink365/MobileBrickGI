@@ -67,7 +67,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint2>, RWBrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickVoxelBitMask)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint32>, RWBrickGroupBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickGroupBitMask)
 		SHADER_PARAMETER(uint32, NumDispatchBricks)
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -125,7 +125,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint2>, RWBrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickVoxelBitMask)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint32>, RWBrickGroupBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickGroupBitMask)
 		SHADER_PARAMETER(uint32, NumClearBricks)
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -154,8 +154,8 @@ public:
 	SHADER_USE_PARAMETER_STRUCT(FBrickReprojectGroupMaskCS, FGlobalShader);
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
-		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, SrcBrickGroupBitMask)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint32>, DstBrickGroupBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, SrcBrickGroupBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, DstBrickGroupBitMask)
 		SHADER_PARAMETER(FIntVector3, BrickShift)
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -209,7 +209,7 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FLightingFaceItem>, LightingFacesSRV)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint32>, LightingFaceCounterSRV)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FBrickGILightGPU>, SceneLights)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickGroupBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickGroupBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint2>, BrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVoxelBitMask)
@@ -241,7 +241,7 @@ public:
 		RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FLightingFaceItem>, LightingFacesSRV)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint32>, LightingFaceCounterSRV)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickGroupBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickGroupBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint2>, BrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVoxelBitMask)
@@ -340,11 +340,11 @@ public:
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
 };
 
-class FSetupAdaptiveProbeIndirectArgsCS : public FGlobalShader
+class FBrickGISetupAdaptiveProbeIndirectArgsCS : public FGlobalShader
 {
 public:
-	DECLARE_GLOBAL_SHADER(FSetupAdaptiveProbeIndirectArgsCS);
-	SHADER_USE_PARAMETER_STRUCT(FSetupAdaptiveProbeIndirectArgsCS, FGlobalShader);
+	DECLARE_GLOBAL_SHADER(FBrickGISetupAdaptiveProbeIndirectArgsCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickGISetupAdaptiveProbeIndirectArgsCS, FGlobalShader);
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, AdaptiveProbeCountSRV)
@@ -414,7 +414,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSHReproj_GTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSHReproj_BTex)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, AdaptiveProbeCountSRV)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickGroupBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickGroupBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint2>, BrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVoxelBitMask)

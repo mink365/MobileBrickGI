@@ -24,7 +24,7 @@ RWTexture2D<float3> RWBrickVisFacesLighting;// 1024x1024  R11G11B10F
 
 RWTexture2D<uint>   RWBrickBitMask;         // 64x128   R32_UINT (2 rows per brick = 64 bits)
 RWTexture2D<uint>   RWBrickVoxelBitMask;    // 512x128  R32_UINT (8 sub-blocks of 4x4x4 = 64 bits each = 256 KB)
-RWTexture3D<uint>   RWBrickGroupBitMask;    // 32x64x8  R32_UINT (2 rows per group = 64 bits)
+RWTexture2D<uint>   RWBrickGroupBitMask;    // 32x512 (32x64x8 flattened) R32_UINT (2 rows per group = 64 bits)
 
 uint NumDispatchBricks;
 
@@ -61,7 +61,7 @@ void BrickPrepareCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	uint  BitIdx     = InGroup.x + (InGroup.y << 2u) + (InGroup.z << 4u);
 	uint  RowOffset  = (BitIdx < 32u) ? 0u : 1u;
 	uint  BitMask    = 1u << (BitIdx & 31u);
-	InterlockedOr(RWBrickGroupBitMask[uint3(GroupCoord.x, GroupCoord.y * 2u + RowOffset, GroupCoord.z)], BitMask);
+	InterlockedOr(RWBrickGroupBitMask[uint2(GroupCoord.x, (GroupCoord.z * (WORLD_GROUPS_XY * 2u)) + GroupCoord.y * 2u + RowOffset)], BitMask);
 }
 
 // Step B: Compact all valid visible faces into 8x8 pages & populate 32-bit BrickMappingAtlas + 64-bit BrickBitMask
@@ -260,5 +260,5 @@ void BrickClearCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	uint3 InGroup    = uint3(Cmd.BrickCoord) & 3u;
 	uint  BitIdx     = InGroup.x + (InGroup.y << 2u) + (InGroup.z << 4u);
 	uint  RowOffset  = (BitIdx < 32u) ? 0u : 1u;
-	InterlockedAnd(RWBrickGroupBitMask[uint3(GroupCoord.x, GroupCoord.y * 2u + RowOffset, GroupCoord.z)], ~(1u << (BitIdx & 31u)));
+	InterlockedAnd(RWBrickGroupBitMask[uint2(GroupCoord.x, (GroupCoord.z * (WORLD_GROUPS_XY * 2u)) + GroupCoord.y * 2u + RowOffset)], ~(1u << (BitIdx & 31u)));
 }

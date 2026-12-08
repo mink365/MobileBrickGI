@@ -12,7 +12,7 @@
 StructuredBuffer<FBrickGIDispatchBrickGPU> LightingBricks;
 Texture3D<uint>   BrickMappingAtlas;
 Texture3D<float>  BrickOpacityAtlas;
-Texture3D<uint>   BrickGroupBitMask;
+Texture2D<uint>   BrickGroupBitMask;
 Texture3D<uint2>  BrickTexture;
 Texture2D<uint>   BrickBitMask;
 Texture2D<uint>   BrickVoxelBitMask;

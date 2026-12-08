@@ -67,7 +67,7 @@ float    IndirectIntensity;
 float    TemporalAlpha;
 
 // BrickGI world textures
-Texture3D<uint>   BrickGroupBitMask;
+Texture2D<uint>   BrickGroupBitMask;
 Texture3D<uint2>  BrickTexture;
 Texture2D<uint>   BrickBitMask;
 Texture2D<uint>   BrickVoxelBitMask;
@@ -176,6 +176,21 @@ float3 ReconstructWorldPosFromPixel(uint2 PixelPos, float DeviceZ)
 	return WorldH.xyz / max(abs(WorldH.w), 1e-6) * (WorldH.w < 0.0 ? -1.0 : 1.0);
 }
 
+float3 DecodeSceneWorldNormalFromDepth(uint2 PixelPos, float DeviceZ, float3 WorldPos)
+{
+	// Fallback: reconstruct smooth world normal from depth derivatives (works in Mobile Forward!)
+	uint2 MaxPx = uint2(ViewRectMinSize.xy + ViewRectMinSize.zw) - 1u;
+	uint2 PxR = min(PixelPos + uint2(1, 0), MaxPx);
+	uint2 PxD = min(PixelPos + uint2(0, 1), MaxPx);
+	float DzR = SceneDepthTex.Load(int3(PxR, 0)).r;
+	float DzD = SceneDepthTex.Load(int3(PxD, 0)).r;
+	float3 PosR = ReconstructWorldPosFromPixel(PxR, DzR);
+	float3 PosD = ReconstructWorldPosFromPixel(PxD, DzD);
+	float3 N = cross(PosD - WorldPos, PosR - WorldPos);
+	float lenSq = dot(N, N);
+	return (lenSq > 1e-6) ? (N * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
+}
+
 float3 DecodeSceneWorldNormal(uint2 PixelPos, float DeviceZ, float3 WorldPos)
 {
 	if (NormalDecodeMode == 1u)
@@ -194,18 +209,7 @@ float3 DecodeSceneWorldNormal(uint2 PixelPos, float DeviceZ, float3 WorldPos)
 		float lenSq = dot(N, N);
 		if (lenSq > 1e-4) return N * rsqrt(lenSq);
 	}
-
-	// Fallback: reconstruct smooth world normal from depth derivatives (works in Mobile Forward!)
-	uint2 MaxPx = uint2(ViewRectMinSize.xy + ViewRectMinSize.zw) - 1u;
-	uint2 PxR = min(PixelPos + uint2(1, 0), MaxPx);
-	uint2 PxD = min(PixelPos + uint2(0, 1), MaxPx);
-	float DzR = SceneDepthTex.Load(int3(PxR, 0)).r;
-	float DzD = SceneDepthTex.Load(int3(PxD, 0)).r;
-	float3 PosR = ReconstructWorldPosFromPixel(PxR, DzR);
-	float3 PosD = ReconstructWorldPosFromPixel(PxD, DzD);
-	float3 N = cross(PosD - WorldPos, PosR - WorldPos);
-	float lenSq = dot(N, N);
-	return (lenSq > 1e-6) ? (N * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
+	return DecodeSceneWorldNormalFromDepth(PixelPos, DeviceZ, WorldPos);
 }
 
 // Fast normal decode avoiding WorldPos reconstruction when GBufferA is available (SM6 & Mobile Deferred)
@@ -227,7 +231,7 @@ float3 DecodeSceneWorldNormalFast(uint2 PixelPos, float DeviceZ)
 		if (lenSq > 1e-4) return N * rsqrt(lenSq);
 	}
 	float3 WorldPos = ReconstructWorldPosFromPixel(PixelPos, DeviceZ);
-	return DecodeSceneWorldNormal(PixelPos, DeviceZ, WorldPos);
+	return DecodeSceneWorldNormalFromDepth(PixelPos, DeviceZ, WorldPos);
 }
 
 float3 ReadSceneAlbedo(uint2 PixelPos)
@@ -2131,6 +2135,26 @@ void BrickGICompositeVS(
 	OutPosition = float4(OutUV * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
 }
 
+// Lightweight GBuffer-only normal decode for Pixel Shader bilateral upsample (avoids heavy depth-derivative
+// matrix multiplications in Fragment LLVM on Apple AGX Metal compilers; returns (0,0,1) when NormalDecodeMode==0).
+float3 DecodeGBufferNormalSimple(uint2 PixelPos)
+{
+	float3 N = float3(0.0, 0.0, 1.0);
+	if (NormalDecodeMode == 1u)
+	{
+		N = GBufferATex.Load(int3(PixelPos, 0)).rgb * 2.0 - 1.0;
+	}
+	else if (NormalDecodeMode == 2u)
+	{
+		float2 Oct = GBufferATex.Load(int3(PixelPos, 0)).rg * 2.0 - 1.0;
+		N = float3(Oct.x, Oct.y, 1.0 - abs(Oct.x) - abs(Oct.y));
+		float t = saturate(-N.z);
+		N.xy += float2(N.x >= 0.0 ? -t : t, N.y >= 0.0 ? -t : t);
+	}
+	float lenSq = dot(N, N);
+	return (lenSq > 1e-4) ? (N * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
+}
+
 float4 BrickGICompositePS(
 	float4 SvPosition : SV_POSITION,
 	float2 UV : TEXCOORD0) : SV_Target0
@@ -2140,12 +2164,18 @@ float4 BrickGICompositePS(
 	LocalPx = min(LocalPx, ViewSize - 1u);
 	uint2 PixelPos = uint2(ViewRectMinSize.xy) + LocalPx;
 
-	float4 SceneColor = SceneColorTex.Load(int3(PixelPos, 0));
-	float  DeviceZ    = SceneDepthTex.Load(int3(PixelPos, 0)).r;
+	float DeviceZ = SceneDepthTex.Load(int3(PixelPos, 0)).r;
 
-	if (DebugViewMode == 4u || DeviceZ <= 1e-6)
+	if (DebugViewMode == 0u)
 	{
-		return SceneColor;
+		if (DeviceZ <= 1e-6)
+		{
+			return float4(0.0, 0.0, 0.0, 0.0);
+		}
+	}
+	else if (DebugViewMode == 4u || DeviceZ <= 1e-6)
+	{
+		return SceneColorTex.Load(int3(PixelPos, 0));
 	}
 
 	if (DebugViewMode == 3u)
@@ -2161,101 +2191,36 @@ float4 BrickGICompositePS(
 		uint2 HalfPx = min(LocalPx >> 1u, GIMapSize - 1u);
 		IndirectIrradiance = PrevIndirectHistoryTex.Load(int3(HalfPx, 0)).rgb;
 	}
-	else if (((LocalPx.x | LocalPx.y) & 1u) == 0u)
-	{
-		// Exact even-even anchor pixel (25% of full-res screen): direct 1-tap hit, zero blur, zero 2x2 loop!
-		uint2 HalfPx = min(LocalPx >> 1u, GIMapSize - 1u);
-		IndirectIrradiance = PrevIndirectHistoryTex.Load(int3(HalfPx, 0)).rgb;
-	}
 	else
 	{
-		float  FullDepth = ConvertDeviceZToLinear(DeviceZ);
-		float3 FullNorm  = DecodeSceneWorldNormalFast(PixelPos, DeviceZ);
+		// Branchless 4-tap depth-bilateral upsample (Apple AGX Metal Fragment LLVM safe, zero nested loops/pow)
+		float FullDepth    = ConvertDeviceZToLinear(DeviceZ);
+		float InvFullDepth = rcp(max(FullDepth, 10.0));
 
 		float2 HalfCoordF = float2(LocalPx) * 0.5;
 		int2   BaseH      = int2(floor(HalfCoordF));
 		float2 Frac       = HalfCoordF - float2(BaseH);
+		int2   MaxH       = int2(GIMapSize) - 1;
 
-		float3 GIAccum      = float3(0.0, 0.0, 0.0);
-		float3 NormAccum    = float3(0.0, 0.0, 0.0);
-		float  WeightSum    = 0.0;
-		float3 FallbackGI   = float3(0.0, 0.0, 0.0);
-		float  BestDepthErr = 1e30;
+		int2 H00 = clamp(BaseH + int2(0, 0), int2(0, 0), MaxH);
+		int2 H10 = clamp(BaseH + int2(1, 0), int2(0, 0), MaxH);
+		int2 H01 = clamp(BaseH + int2(0, 1), int2(0, 0), MaxH);
+		int2 H11 = clamp(BaseH + int2(1, 1), int2(0, 0), MaxH);
 
-		[unroll]
-		for (int dy = 0; dy <= 1; ++dy)
-		{
-			[unroll]
-			for (int dx = 0; dx <= 1; ++dx)
-			{
-				int2 H = clamp(BaseH + int2(dx, dy), int2(0, 0), int2(GIMapSize) - 1);
-				float4 SampleGI = PrevIndirectHistoryTex.Load(int3(H, 0));
-				if (SampleGI.w <= 0.0)
-				{
-					continue;
-				}
+		float4 S00 = PrevIndirectHistoryTex.Load(int3(H00, 0));
+		float4 S10 = PrevIndirectHistoryTex.Load(int3(H10, 0));
+		float4 S01 = PrevIndirectHistoryTex.Load(int3(H01, 0));
+		float4 S11 = PrevIndirectHistoryTex.Load(int3(H11, 0));
 
-				float DepthRel = abs(FullDepth - SampleGI.w) / max(FullDepth, 10.0);
-				if (DepthRel < BestDepthErr)
-				{
-					BestDepthErr = DepthRel;
-					FallbackGI   = SampleGI.rgb;
-				}
+		float W00 = (S00.w > 0.0 ? 1.0 : 0.0) * max((1.0 - Frac.x) * (1.0 - Frac.y), 0.05) * exp2(-abs(FullDepth - S00.w) * InvFullDepth * 40.0);
+		float W10 = (S10.w > 0.0 ? 1.0 : 0.0) * max(       Frac.x  * (1.0 - Frac.y), 0.05) * exp2(-abs(FullDepth - S10.w) * InvFullDepth * 40.0);
+		float W01 = (S01.w > 0.0 ? 1.0 : 0.0) * max((1.0 - Frac.x) *        Frac.y , 0.05) * exp2(-abs(FullDepth - S01.w) * InvFullDepth * 40.0);
+		float W11 = (S11.w > 0.0 ? 1.0 : 0.0) * max(       Frac.x  *        Frac.y , 0.05) * exp2(-abs(FullDepth - S11.w) * InvFullDepth * 40.0);
 
-				uint2 AnchorLocal = min(uint2(H) << 1u, ViewSize - 1u);
-				uint2 AnchorPx    = uint2(ViewRectMinSize.xy) + AnchorLocal;
-				// Avoid 4 redundant full-res SceneDepthTex loads when GBufferA provides normal directly (SM6 & Mobile Deferred)!
-				float AnchorDz    = (NormalDecodeMode == 0u) ? SceneDepthTex.Load(int3(AnchorPx, 0)).r : 0.0;
-				float3 AnchorNorm = DecodeSceneWorldNormalFast(AnchorPx, AnchorDz);
-
-				float Wx = (dx == 0) ? (1.0 - Frac.x) : Frac.x;
-				float Wy = (dy == 0) ? (1.0 - Frac.y) : Frac.y;
-				float Wb = max(Wx * Wy, 0.05);
-				float Wd = exp2(-DepthRel * 40.0);
-				float Wn = pow(saturate(dot(FullNorm, AnchorNorm)), 4.0);
-				float W  = Wb * Wd * Wn;
-
-				if (W > 1e-4)
-				{
-					GIAccum   += SampleGI.rgb * W;
-					NormAccum += AnchorNorm * W;
-					WeightSum += W;
-				}
-			}
-		}
-
-		IndirectIrradiance = (WeightSum > 1e-4) ? (GIAccum / WeightSum) : FallbackGI;
-
-#if BRICKGI_L1_SH || BRICKGI_OCTA
-		// Depth & normal validated 1-tap full-resolution directional normal-map modulation (zero fetch on flat walls!)
-		if (WeightSum > 1e-4)
-		{
-			float3 AvgHalfNorm = normalize(NormAccum + FullNorm * 1e-4);
-			if (dot(FullNorm, AvgHalfNorm) < 0.995)
-			{
-				uint2 ProbeCoord = min(LocalPx >> SCREEN_PROBE_TILE_SHIFT, ProbeGridSize - 1u);
-				float4 ProbePD   = ProbeWorldPosDepthTex.Load(int3(ProbeCoord, 0));
-				float4 ProbeNS   = ProbeNormalStateTex.Load(int3(ProbeCoord, 0));
-				float  ProbeDRel = abs(FullDepth - ProbePD.w) / max(FullDepth, 10.0);
-				if (ProbePD.w > 0.0 && ProbeDRel < 0.08 && dot(FullNorm, ProbeNS.xyz) > 0.25)
-				{
-#if BRICKGI_L1_SH
-					float4 SH_R = ProbeSH_RTex.Load(int3(ProbeCoord, 0));
-					float4 SH_G = ProbeSH_GTex.Load(int3(ProbeCoord, 0));
-					float4 SH_B = ProbeSH_BTex.Load(int3(ProbeCoord, 0));
-					float3 EFull = EvalL1SH_Geomerics(SH_R, SH_G, SH_B, FullNorm);
-					float3 EHalf = EvalL1SH_Geomerics(SH_R, SH_G, SH_B, AvgHalfNorm);
-#else
-					float2 InvAtlasSize = 1.0 / float2(ProbeAtlasGridSize * SCREEN_PROBE_OCT_DIM);
-					float3 EFull = SampleIrradianceOcta(OctaFilteredTex, ProbeCoord, FullNorm, InvAtlasSize);
-					float3 EHalf = SampleIrradianceOcta(OctaFilteredTex, ProbeCoord, AvgHalfNorm, InvAtlasSize);
-#endif
-					float3 Ratio = clamp((EFull + 0.02) / (EHalf + 0.02), 0.45, 1.85);
-					IndirectIrradiance *= Ratio;
-				}
-			}
-		}
-#endif
+		float WSum = W00 + W10 + W01 + W11;
+		IndirectIrradiance = (WSum > 1e-5)
+			? ((S00.rgb * W00 + S10.rgb * W10 + S01.rgb * W01 + S11.rgb * W11) * rcp(WSum))
+			: S00.rgb;
 	}
 #else
 	IndirectIrradiance = PrevIndirectHistoryTex.Load(int3(LocalPx, 0)).rgb;
@@ -2267,7 +2232,8 @@ float4 BrickGICompositePS(
 	}
 
 	// Physical Lambertian Indirect Diffuse: L_o = (Albedo / PI) * E_indirect
+	// Added directly onto SceneColorTarget via hardware additive blend (zero SceneColorCopy!)
 	float3 Albedo = ReadSceneAlbedo(PixelPos);
 	float3 IndirectDiffuse = (Albedo * (1.0 / 3.14159265)) * IndirectIrradiance;
-	return float4(SceneColor.rgb + IndirectDiffuse, SceneColor.a);
+	return float4(IndirectDiffuse, 0.0);
 }

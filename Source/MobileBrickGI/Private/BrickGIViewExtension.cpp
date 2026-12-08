@@ -164,16 +164,21 @@ void FBrickGIViewExtension::PrePostProcessPassMobile_RenderThread(
 	const FViewInfo& ViewInfo = static_cast<const FViewInfo&>(InView);
 	const FSceneTextures& SceneTextures = ViewInfo.GetSceneTextures();
 
+	const auto IsReadableMobileTexture = [](FRDGTextureRef Tex) -> bool
+	{
+		return Tex && Tex->HasBeenProduced() && !EnumHasAnyFlags(Tex->Desc.Flags, TexCreate_Memoryless);
+	};
+
 	FRDGTextureRef SceneColor = (SceneTextures.Color.Resolve && SceneTextures.Color.Resolve->HasBeenProduced())
 		? SceneTextures.Color.Resolve
 		: ((SceneTextures.Color.Target && SceneTextures.Color.Target->HasBeenProduced()) ? SceneTextures.Color.Target : Inputs.ViewFamilyTexture);
-	FRDGTextureRef SceneDepth = (SceneTextures.Depth.Resolve && SceneTextures.Depth.Resolve->HasBeenProduced()) ? SceneTextures.Depth.Resolve : Inputs.ViewFamilyDepthTexture;
-	FRDGTextureRef GBufferA   = (SceneTextures.GBufferA && SceneTextures.GBufferA->HasBeenProduced()) ? SceneTextures.GBufferA : nullptr;
-	FRDGTextureRef GBufferC   = (SceneTextures.GBufferC && SceneTextures.GBufferC->HasBeenProduced()) ? SceneTextures.GBufferC : nullptr;
+	FRDGTextureRef SceneDepth = IsReadableMobileTexture(SceneTextures.Depth.Resolve) ? SceneTextures.Depth.Resolve : Inputs.ViewFamilyDepthTexture;
+	FRDGTextureRef GBufferA   = IsReadableMobileTexture(SceneTextures.GBufferA) ? SceneTextures.GBufferA : nullptr;
+	FRDGTextureRef GBufferC   = IsReadableMobileTexture(SceneTextures.GBufferC) ? SceneTextures.GBufferC : nullptr;
 
 	// UE 5.8.4 DeferredShadingCommon.ush:721:
 	// MOBILE_EXTENDED_GBUFFER && !ALLOW_STATIC_LIGHTING -> RGB linear normal (mode 1)
-	// Otherwise Mobile Deferred uses Octahedral RG normal (mode 2); Mobile Forward uses depth-derivative (mode 0)
+	// Otherwise Mobile Deferred uses Octahedral RG normal (mode 2); Memoryless GBuffer or Mobile Forward uses depth-derivative (mode 0)
 	const bool bMobileRGBNormal = MobileUsesExtendedGBuffer(ViewInfo.GetShaderPlatform()) && !IsStaticLightingAllowed();
 	const uint32 NormalMode = GBufferA ? (bMobileRGBNormal ? 1u : 2u) : 0u;
 	ExecuteBrickGI_RenderThread(GraphBuilder, InView, SceneColor, SceneDepth, GBufferA, GBufferC, NormalMode);
@@ -212,10 +217,11 @@ FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextur
 	}
 
 	const ETextureCreateFlags TexFlags = TexCreate_ShaderResource | TexCreate_UAV;
+	const ETextureCreateFlags AtomicTexFlags = TexFlags | TexCreate_AtomicCompatible;
 
-	const FRDGTextureDesc GroupMaskDesc = FRDGTextureDesc::Create3D(
-		FIntVector(BrickGIConstants::WorldGroupsXY, BrickGIConstants::WorldGroupsXY * 2, BrickGIConstants::WorldGroupsZ),
-		PF_R32_UINT, FClearValueBinding::None, TexFlags);
+	const FRDGTextureDesc GroupMaskDesc = FRDGTextureDesc::Create2D(
+		FIntPoint(BrickGIConstants::WorldGroupsXY, BrickGIConstants::WorldGroupsXY * 2 * BrickGIConstants::WorldGroupsZ),
+		PF_R32_UINT, FClearValueBinding::None, AtomicTexFlags);
 
 	const FRDGTextureDesc BrickTexDesc = FRDGTextureDesc::Create3D(
 		FIntVector(BrickGIConstants::WorldBricksXY, BrickGIConstants::WorldBricksXY, BrickGIConstants::WorldBricksZ),
@@ -223,11 +229,11 @@ FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextur
 
 	const FRDGTextureDesc BrickMaskDesc = FRDGTextureDesc::Create2D(
 		FIntPoint(BrickGIConstants::MappingAtlasBricksX, BrickGIConstants::MappingAtlasBricksY * 2),
-		PF_R32_UINT, FClearValueBinding::None, TexFlags);
+		PF_R32_UINT, FClearValueBinding::None, AtomicTexFlags);
 
 	const FRDGTextureDesc VoxelBitMaskDesc = FRDGTextureDesc::Create2D(
 		FIntPoint(BrickGIConstants::MappingAtlasBricksX * 8, BrickGIConstants::MappingAtlasBricksY * 2),
-		PF_R32_UINT, FClearValueBinding::None, TexFlags);
+		PF_R32_UINT, FClearValueBinding::None, AtomicTexFlags);
 
 	const FRDGTextureDesc OpacityDesc = FRDGTextureDesc::Create3D(
 		FIntVector(BrickGIConstants::MappingAtlasBricksX * BrickGIConstants::BrickVoxelDim,
@@ -981,12 +987,12 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 
 		// Pass 3A.5c: Build DispatchIndirect args for (Uniform + NumAdaptive) active probe rows
 		{
-			auto* Params = GraphBuilder.AllocParameters<FSetupAdaptiveProbeIndirectArgsCS::FParameters>();
+			auto* Params = GraphBuilder.AllocParameters<FBrickGISetupAdaptiveProbeIndirectArgsCS::FParameters>();
 			Params->AdaptiveProbeCountSRV = GraphBuilder.CreateSRV(AdaptiveProbeCountBuf, PF_R32_UINT);
 			Params->RWProbeIndirectArgs = GraphBuilder.CreateUAV(ProbeIndirectArgsBuf, PF_R32_UINT);
 			Params->ProbeGridSize = ProbeGridSize;
 			Params->MaxAdaptiveProbes = MaxAdaptiveProbes;
-			TShaderMapRef<FSetupAdaptiveProbeIndirectArgsCS> CS(ShaderMap);
+			TShaderMapRef<FBrickGISetupAdaptiveProbeIndirectArgsCS> CS(ShaderMap);
 			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("SetupAdaptiveProbeIndirectArgs"), CS, Params, FIntVector(1, 1, 1));
 		}
 
@@ -1283,18 +1289,24 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 			FIntVector(FMath::DivideAndRoundUp(GIMapSize.X, 8), FMath::DivideAndRoundUp(GIMapSize.Y, 8), 1));
 	}
 
-	// 3G. Composite into SceneColorTarget via Pixel Shader (zero UAV requirement on SceneColor!)
+	// 3G. Composite into SceneColorTarget via Pixel Shader (hardware additive blend when DebugView==0 -> zero SceneColorCopy!)
 	{
-		const FRDGTextureDesc CopyDesc = FRDGTextureDesc::Create2D(
-			SceneColorTarget->Desc.Extent,
-			SceneColorTarget->Desc.Format,
-			FClearValueBinding::None,
-			TexCreate_ShaderResource | TexCreate_RenderTargetable);
-		FRDGTextureRef SceneColorCopy = GraphBuilder.CreateTexture(CopyDesc, TEXT("BrickGI.SceneColorCopy"));
-		AddCopyTexturePass(GraphBuilder, SceneColorTarget, SceneColorCopy);
+		const bool bUseAdditiveBlend = (DebugView == 0u);
+		FRDGTextureRef SceneColorSrc = GSystemTextures.GetBlackDummy(GraphBuilder);
+		if (!bUseAdditiveBlend)
+		{
+			const FRDGTextureDesc CopyDesc = FRDGTextureDesc::Create2D(
+				SceneColorTarget->Desc.Extent,
+				SceneColorTarget->Desc.Format,
+				FClearValueBinding::None,
+				TexCreate_ShaderResource | TexCreate_RenderTargetable);
+			FRDGTextureRef SceneColorCopy = GraphBuilder.CreateTexture(CopyDesc, TEXT("BrickGI.SceneColorCopy"));
+			AddCopyTexturePass(GraphBuilder, SceneColorTarget, SceneColorCopy);
+			SceneColorSrc = SceneColorCopy;
+		}
 
 		auto* Params = GraphBuilder.AllocParameters<FBrickGICompositePS::FParameters>();
-		Params->SceneColorTex = SceneColorCopy;
+		Params->SceneColorTex = SceneColorSrc;
 		Params->SceneDepthTex = SceneDepthTex;
 		Params->GBufferATex = SafeGBufferA;
 		Params->GBufferCTex = SafeGBufferC;
@@ -1329,11 +1341,13 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 			RDG_EVENT_NAME("BrickGIComposite"),
 			Params,
 			ERDGPassFlags::Raster,
-			[VS, PS, Params, ViewRect](FRHICommandList& RHICmdList)
+			[VS, PS, Params, ViewRect, bUseAdditiveBlend](FRHICommandList& RHICmdList)
 			{
 				FGraphicsPipelineStateInitializer GraphicsPSOInit;
 				RHICmdList.ApplyCachedRenderTargets(GraphicsPSOInit);
-				GraphicsPSOInit.BlendState = TStaticBlendState<>::GetRHI();
+				GraphicsPSOInit.BlendState = bUseAdditiveBlend
+					? TStaticBlendState<CW_RGB, BO_Add, BF_One, BF_One>::GetRHI()
+					: TStaticBlendState<>::GetRHI();
 				GraphicsPSOInit.RasterizerState = TStaticRasterizerState<>::GetRHI();
 				GraphicsPSOInit.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
 				GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI = GEmptyVertexDeclaration.VertexDeclarationRHI;
