@@ -116,6 +116,10 @@ TAutoConsoleVariable<int32> CVarBrickGILightingUpdateInterval(
 	TEXT("r.BrickGI.LightingUpdateInterval"), 1,
 	TEXT("Steady-state voxel LightingInjection frame interval: 1=every frame, 2=every 2nd frame (newly voxelized bricks still light immediately)."), ECVF_RenderThreadSafe);
 
+TAutoConsoleVariable<int32> CVarBrickGITileComposite(
+	TEXT("r.BrickGI.TileComposite"), 0,
+	TEXT("Engine TBDR merge (opt-in, requires engine hook): 0=standalone BrickGIComposite pass, 1=merge BrickGIComposite into Mobile Deferred LightingAndFog tile RenderPass."), ECVF_RenderThreadSafe);
+
 void UBrickGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);

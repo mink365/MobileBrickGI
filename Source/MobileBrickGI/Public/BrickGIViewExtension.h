@@ -6,6 +6,9 @@
 #include "BrickGITypes.h"
 
 class UWorld;
+class FViewInfo;
+struct FSceneTextures;
+struct FRenderTargetBindingSlots;
 
 struct FBrickGIViewHistory
 {
@@ -127,6 +130,56 @@ public:
 	virtual bool IsActiveThisFrame_Internal(const FSceneViewExtensionContext& Context) const override;
 
 private:
+	struct FPendingCompositeData
+	{
+		const FRDGBuilder* GraphBuilderPtr = nullptr;
+		FRDGTextureRef ExpectedSceneColor = nullptr;
+		FRDGTextureRef SceneDepthTex = nullptr;
+		FRDGTextureRef SafeGBufferA = nullptr;
+		FRDGTextureRef SafeGBufferC = nullptr;
+		FRDGTextureRef ProbeRadianceAtlas = nullptr;
+		FRDGTextureRef IndirectHistoryOut = nullptr;
+		FRDGTextureRef ProbeWorldPosDepth = nullptr;
+		FRDGTextureRef ProbeNormalState = nullptr;
+		FRDGTextureRef OctaFiltered = nullptr;
+		FRDGTextureRef ProbeSHFiltered_R = nullptr;
+		FRDGTextureRef ProbeSHFiltered_G = nullptr;
+		FRDGTextureRef ProbeSHFiltered_B = nullptr;
+		FMatrix44f ClipToWorld = FMatrix44f::Identity;
+		FVector4f ViewRectMinSize = FVector4f::Zero();
+		FVector4f InvZTransform = FVector4f::Zero();
+		FIntRect ViewRect;
+		FIntPoint ProbeGridSize = FIntPoint::ZeroValue;
+		FIntPoint ProbeAtlasGridSize = FIntPoint::ZeroValue;
+		FIntPoint GIMapSize = FIntPoint::ZeroValue;
+		uint32 NormalDecodeMode = 0;
+		uint32 HasGBufferC = 0;
+		uint32 DebugView = 0;
+		bool bUseHalfRes = false;
+		bool bUseL1SH = false;
+		bool bUseOcta = false;
+		bool bValid = false;
+	};
+
+	void HandleMobilePreLightingCompute(FRDGBuilder& GraphBuilder, const FViewInfo& View, const FSceneTextures& SceneTextures);
+	void HandleMobileInLightingComposite(FRDGBuilder& GraphBuilder, const FViewInfo& View, const FSceneTextures& SceneTextures, const FRenderTargetBindingSlots& LightingRenderTargets);
+
+	FPendingCompositeData ExecuteBrickGI_ComputeOnly(
+		FRDGBuilder& GraphBuilder,
+		const FSceneView& InView,
+		FRDGTextureRef SceneColorTarget,
+		FRDGTextureRef SceneDepthTex,
+		FRDGTextureRef GBufferATex,
+		FRDGTextureRef GBufferCTex,
+		uint32 NormalDecodeMode);
+
+	void AddBrickGICompositePass(
+		FRDGBuilder& GraphBuilder,
+		const FViewInfo& ViewInfo,
+		FRDGTextureRef SceneColorTarget,
+		const FPendingCompositeData& Data,
+		const FRenderTargetBindingSlots* OverrideRenderTargets);
+
 	void ExecuteBrickGI_RenderThread(
 		FRDGBuilder& GraphBuilder,
 		const FSceneView& InView,
@@ -163,4 +216,6 @@ private:
 
 	FBrickGIGPUPool GPUPool;
 	FAutoConsoleCommand DumpStatsCmd;
+	TMap<const FSceneView*, FPendingCompositeData> PendingTileComposites;
+	TMap<const FSceneView*, const FRDGBuilder*> CompositedInLightingViews;
 };

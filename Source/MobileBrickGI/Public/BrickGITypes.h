@@ -153,3 +153,4 @@ extern TAutoConsoleVariable<int32> CVarBrickGIHwVoxelize;
 extern TAutoConsoleVariable<int32> CVarBrickGIUniformSampling;
 extern TAutoConsoleVariable<int32> CVarBrickGIHalfProbeRays;
 extern TAutoConsoleVariable<int32> CVarBrickGILightingUpdateInterval;
+extern TAutoConsoleVariable<int32> CVarBrickGITileComposite;

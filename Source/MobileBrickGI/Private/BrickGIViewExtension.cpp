@@ -15,6 +15,12 @@
 #include "PipelineStateCache.h"
 #include "RHIStaticStates.h"
 #include "CommonRenderResources.h"
+#if defined(__has_include) && __has_include("MobileTileCompositeHook.h")
+#define BRICKGI_HAS_MOBILE_TILE_HOOK 1
+#include "MobileTileCompositeHook.h"
+#else
+#define BRICKGI_HAS_MOBILE_TILE_HOOK 0
+#endif
 
 static uint64 CalcTexBytes(const FRDGTextureDesc& Desc)
 {
@@ -32,10 +38,18 @@ FBrickGIViewExtension::FBrickGIViewExtension(const FAutoRegister& AutoReg)
 		TEXT("Logs exact Mobile BrickGI VRAM breakdown, active bricks, pages, and config."),
 		FConsoleCommandDelegate::CreateRaw(this, &FBrickGIViewExtension::DumpStatsToLog))
 {
+#if BRICKGI_HAS_MOBILE_TILE_HOOK
+	FMobileTileCompositeHooks::PreLightingComputeDelegate.BindRaw(this, &FBrickGIViewExtension::HandleMobilePreLightingCompute);
+	FMobileTileCompositeHooks::InLightingCompositeDelegate.BindRaw(this, &FBrickGIViewExtension::HandleMobileInLightingComposite);
+#endif
 }
 
 FBrickGIViewExtension::~FBrickGIViewExtension()
 {
+#if BRICKGI_HAS_MOBILE_TILE_HOOK
+	FMobileTileCompositeHooks::PreLightingComputeDelegate.Unbind();
+	FMobileTileCompositeHooks::InLightingCompositeDelegate.Unbind();
+#endif
 	GPUPool.ReleaseAll();
 }
 
@@ -156,8 +170,19 @@ void FBrickGIViewExtension::PrePostProcessPassMobile_RenderThread(
 	const FSceneView& InView,
 	const FMobilePostProcessingInputs& Inputs)
 {
+	if (const FRDGBuilder** CompositedGB = CompositedInLightingViews.Find(&InView))
+	{
+		const bool bAlreadyComposited = (*CompositedGB == &GraphBuilder);
+		CompositedInLightingViews.Remove(&InView);
+		if (bAlreadyComposited)
+		{
+			return;
+		}
+	}
+
 	if (CVarBrickGIEnable.GetValueOnRenderThread() == 0)
 	{
+		PendingTileComposites.Remove(&InView);
 		return;
 	}
 
@@ -172,6 +197,20 @@ void FBrickGIViewExtension::PrePostProcessPassMobile_RenderThread(
 	FRDGTextureRef SceneColor = (SceneTextures.Color.Resolve && SceneTextures.Color.Resolve->HasBeenProduced())
 		? SceneTextures.Color.Resolve
 		: ((SceneTextures.Color.Target && SceneTextures.Color.Target->HasBeenProduced()) ? SceneTextures.Color.Target : Inputs.ViewFamilyTexture);
+
+	// Fallback: if Compute ran in PreLighting but InLightingComposite didn't execute, finish Composite here.
+	if (FPendingCompositeData* Pending = PendingTileComposites.Find(&InView))
+	{
+		const bool bValidPending = Pending->bValid && (Pending->GraphBuilderPtr == &GraphBuilder);
+		FPendingCompositeData PendingCopy = *Pending;
+		PendingTileComposites.Remove(&InView);
+		if (bValidPending && SceneColor)
+		{
+			AddBrickGICompositePass(GraphBuilder, ViewInfo, SceneColor, PendingCopy, nullptr);
+			return;
+		}
+	}
+
 	FRDGTextureRef SceneDepth = IsReadableMobileTexture(SceneTextures.Depth.Resolve) ? SceneTextures.Depth.Resolve : Inputs.ViewFamilyDepthTexture;
 	FRDGTextureRef GBufferA   = IsReadableMobileTexture(SceneTextures.GBufferA) ? SceneTextures.GBufferA : nullptr;
 	FRDGTextureRef GBufferC   = IsReadableMobileTexture(SceneTextures.GBufferC) ? SceneTextures.GBufferC : nullptr;
@@ -182,6 +221,75 @@ void FBrickGIViewExtension::PrePostProcessPassMobile_RenderThread(
 	const bool bMobileRGBNormal = MobileUsesExtendedGBuffer(ViewInfo.GetShaderPlatform()) && !IsStaticLightingAllowed();
 	const uint32 NormalMode = GBufferA ? (bMobileRGBNormal ? 1u : 2u) : 0u;
 	ExecuteBrickGI_RenderThread(GraphBuilder, InView, SceneColor, SceneDepth, GBufferA, GBufferC, NormalMode);
+}
+
+void FBrickGIViewExtension::HandleMobilePreLightingCompute(
+	FRDGBuilder& GraphBuilder,
+	const FViewInfo& View,
+	const FSceneTextures& SceneTextures)
+{
+	PendingTileComposites.Remove(&View);
+	CompositedInLightingViews.Remove(&View);
+
+	const uint32 DebugView = uint32(FMath::Clamp(CVarBrickGIDebugView.GetValueOnRenderThread(), 0, 6));
+	if (CVarBrickGIEnable.GetValueOnRenderThread() == 0 ||
+		CVarBrickGITileComposite.GetValueOnRenderThread() == 0 ||
+		DebugView != 0u)
+	{
+		return;
+	}
+
+	const auto IsReadableMobileTexture = [](FRDGTextureRef Tex) -> bool
+	{
+		return Tex && Tex->HasBeenProduced() && !EnumHasAnyFlags(Tex->Desc.Flags, TexCreate_Memoryless);
+	};
+
+	FRDGTextureRef SceneColor = (SceneTextures.Color.Target && SceneTextures.Color.Target->HasBeenProduced()) ? SceneTextures.Color.Target : nullptr;
+	FRDGTextureRef SceneDepth = IsReadableMobileTexture(SceneTextures.Depth.Resolve)
+		? SceneTextures.Depth.Resolve
+		: (IsReadableMobileTexture(SceneTextures.Depth.Target) ? SceneTextures.Depth.Target : nullptr);
+	FRDGTextureRef GBufferA   = IsReadableMobileTexture(SceneTextures.GBufferA) ? SceneTextures.GBufferA : nullptr;
+	FRDGTextureRef GBufferC   = IsReadableMobileTexture(SceneTextures.GBufferC) ? SceneTextures.GBufferC : nullptr;
+	if (!SceneColor || !SceneDepth)
+	{
+		return;
+	}
+
+	const bool bMobileRGBNormal = MobileUsesExtendedGBuffer(View.GetShaderPlatform()) && !IsStaticLightingAllowed();
+	const uint32 NormalMode = GBufferA ? (bMobileRGBNormal ? 1u : 2u) : 0u;
+
+	FPendingCompositeData CompData = ExecuteBrickGI_ComputeOnly(GraphBuilder, View, SceneColor, SceneDepth, GBufferA, GBufferC, NormalMode);
+	if (CompData.bValid)
+	{
+		CompData.GraphBuilderPtr = &GraphBuilder;
+		CompData.ExpectedSceneColor = SceneColor;
+		PendingTileComposites.Add(&View, CompData);
+	}
+}
+
+void FBrickGIViewExtension::HandleMobileInLightingComposite(
+	FRDGBuilder& GraphBuilder,
+	const FViewInfo& View,
+	const FSceneTextures& SceneTextures,
+	const FRenderTargetBindingSlots& LightingRenderTargets)
+{
+	FPendingCompositeData CompData;
+	if (!PendingTileComposites.RemoveAndCopyValue(&View, CompData))
+	{
+		return;
+	}
+
+	FRDGTextureRef LightingSceneColor = LightingRenderTargets[0].GetTexture();
+	if (!CompData.bValid ||
+		CompData.GraphBuilderPtr != &GraphBuilder ||
+		!LightingSceneColor ||
+		LightingSceneColor != CompData.ExpectedSceneColor)
+	{
+		return;
+	}
+
+	AddBrickGICompositePass(GraphBuilder, View, LightingSceneColor, CompData, &LightingRenderTargets);
+	CompositedInLightingViews.Add(&View, &GraphBuilder);
 }
 
 FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextures(FRDGBuilder& GraphBuilder, bool bForceClear)
@@ -316,9 +424,28 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 	FRDGTextureRef GBufferCTex,
 	uint32 NormalDecodeMode)
 {
+	FPendingCompositeData CompData = ExecuteBrickGI_ComputeOnly(
+		GraphBuilder, InView, SceneColorTarget, SceneDepthTex, GBufferATex, GBufferCTex, NormalDecodeMode);
+	if (CompData.bValid)
+	{
+		const FViewInfo& ViewInfo = static_cast<const FViewInfo&>(InView);
+		AddBrickGICompositePass(GraphBuilder, ViewInfo, SceneColorTarget, CompData, nullptr);
+	}
+}
+
+FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrickGI_ComputeOnly(
+	FRDGBuilder& GraphBuilder,
+	const FSceneView& InView,
+	FRDGTextureRef SceneColorTarget,
+	FRDGTextureRef SceneDepthTex,
+	FRDGTextureRef GBufferATex,
+	FRDGTextureRef GBufferCTex,
+	uint32 NormalDecodeMode)
+{
+	FPendingCompositeData OutComp;
 	if (!SceneColorTarget || !SceneDepthTex)
 	{
-		return;
+		return OutComp;
 	}
 
 	TSharedPtr<FBrickGIFrameUpload> Upload;
@@ -346,7 +473,7 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 
 	if (!Upload.IsValid())
 	{
-		return;
+		return OutComp;
 	}
 
 	const FViewInfo& ViewInfo = static_cast<const FViewInfo&>(InView);
@@ -362,14 +489,14 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 			QueuedMutations.Append(Queue);
 			Queue = MoveTemp(QueuedMutations);
 		}
-		return;
+		return OutComp;
 	}
 
 	const ERHIFeatureLevel::Type FeatureLevel = ViewInfo.GetFeatureLevel();
 	FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(FeatureLevel);
 	if (!ShaderMap)
 	{
-		return;
+		return OutComp;
 	}
 
 	RDG_EVENT_SCOPE(GraphBuilder, "MobileBrickGI");
@@ -1323,79 +1450,6 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 			FIntVector(FMath::DivideAndRoundUp(GIMapSize.X, 8), FMath::DivideAndRoundUp(GIMapSize.Y, 8), 1));
 	}
 
-	// 3G. Composite into SceneColorTarget via Pixel Shader (hardware additive blend when DebugView==0 -> zero SceneColorCopy!)
-	{
-		const bool bUseAdditiveBlend = (DebugView == 0u);
-		FRDGTextureRef SceneColorSrc = GSystemTextures.GetBlackDummy(GraphBuilder);
-		if (!bUseAdditiveBlend)
-		{
-			const FRDGTextureDesc CopyDesc = FRDGTextureDesc::Create2D(
-				SceneColorTarget->Desc.Extent,
-				SceneColorTarget->Desc.Format,
-				FClearValueBinding::None,
-				TexCreate_ShaderResource | TexCreate_RenderTargetable);
-			FRDGTextureRef SceneColorCopy = GraphBuilder.CreateTexture(CopyDesc, TEXT("BrickGI.SceneColorCopy"));
-			AddCopyTexturePass(GraphBuilder, SceneColorTarget, SceneColorCopy);
-			SceneColorSrc = SceneColorCopy;
-		}
-
-		auto* Params = GraphBuilder.AllocParameters<FBrickGICompositePS::FParameters>();
-		Params->SceneColorTex = SceneColorSrc;
-		Params->SceneDepthTex = SceneDepthTex;
-		Params->GBufferATex = SafeGBufferA;
-		Params->GBufferCTex = SafeGBufferC;
-		Params->ProbeRadianceAtlasTex = ProbeRadianceAtlas;
-		Params->PrevIndirectHistoryTex = IndirectHistoryOut;
-		Params->ProbeWorldPosDepthTex = ProbeWorldPosDepth;
-		Params->ProbeNormalStateTex = ProbeNormalState;
-		Params->OctaFilteredTex = bUseOcta ? OctaFiltered : nullptr;
-		Params->ProbeSH_RTex = bUseL1SH ? ProbeSHFiltered_R : nullptr;
-		Params->ProbeSH_GTex = bUseL1SH ? ProbeSHFiltered_G : nullptr;
-		Params->ProbeSH_BTex = bUseL1SH ? ProbeSHFiltered_B : nullptr;
-		Params->LinearClampSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
-		Params->ClipToWorld = ClipToWorld;
-		Params->ViewRectMinSize = ViewRectMinSize;
-		Params->InvDeviceZToWorldZTransform = InvZTransform;
-		Params->ProbeGridSize = ProbeGridSize;
-		Params->ProbeAtlasGridSize = ProbeAtlasGridSize;
-		Params->GIMapSize = GIMapSize;
-		Params->NormalDecodeMode = NormalDecodeMode;
-		Params->HasGBufferC = GBufferCTex ? 1u : 0u;
-		Params->DebugViewMode = DebugView;
-		Params->RenderTargets[0] = FRenderTargetBinding(SceneColorTarget, ERenderTargetLoadAction::ELoad);
-
-		TShaderMapRef<FBrickGICompositeVS> VS(ShaderMap);
-		FBrickGICompositePS::FPermutationDomain CompPerm;
-		CompPerm.Set<FBrickGICompositePS::FUseHalfResDim>(bUseHalfRes);
-		CompPerm.Set<FBrickGICompositePS::FUseL1SHDim>(bUseL1SH);
-		CompPerm.Set<FBrickGICompositePS::FUseOctaDim>(bUseOcta);
-		TShaderMapRef<FBrickGICompositePS> PS(ShaderMap, CompPerm);
-
-		GraphBuilder.AddPass(
-			RDG_EVENT_NAME("BrickGIComposite"),
-			Params,
-			ERDGPassFlags::Raster,
-			[VS, PS, Params, ViewRect, bUseAdditiveBlend](FRHICommandList& RHICmdList)
-			{
-				FGraphicsPipelineStateInitializer GraphicsPSOInit;
-				RHICmdList.ApplyCachedRenderTargets(GraphicsPSOInit);
-				GraphicsPSOInit.BlendState = bUseAdditiveBlend
-					? TStaticBlendState<CW_RGB, BO_Add, BF_One, BF_One>::GetRHI()
-					: TStaticBlendState<>::GetRHI();
-				GraphicsPSOInit.RasterizerState = TStaticRasterizerState<>::GetRHI();
-				GraphicsPSOInit.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
-				GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI = GEmptyVertexDeclaration.VertexDeclarationRHI;
-				GraphicsPSOInit.BoundShaderState.VertexShaderRHI = VS.GetVertexShader();
-				GraphicsPSOInit.BoundShaderState.PixelShaderRHI = PS.GetPixelShader();
-				GraphicsPSOInit.PrimitiveType = PT_TriangleList;
-				SetGraphicsPipelineState(RHICmdList, GraphicsPSOInit, 0);
-
-				RHICmdList.SetViewport(float(ViewRect.Min.X), float(ViewRect.Min.Y), 0.0f, float(ViewRect.Max.X), float(ViewRect.Max.Y), 1.0f);
-				SetShaderParameters(RHICmdList, PS, PS.GetPixelShader(), *Params);
-				RHICmdList.DrawPrimitive(0, 1, 1);
-			});
-	}
-
 	// Queue per-view history extractions for next frame (skip ProbeIrradiance during DebugView 6 heatmap so debug colors never pollute GI history!)
 	GraphBuilder.QueueTextureExtraction(ProbeWorldPosDepth, &ViewHist.PrevProbeWorldPosDepth);
 	GraphBuilder.QueueTextureExtraction(ProbeNormalState,   &ViewHist.PrevProbeNormalState);
@@ -1441,4 +1495,129 @@ void FBrickGIViewExtension::ExecuteBrickGI_RenderThread(
 		ScreenProbeBytes += CalcTexBytes(ProbeRadDesc) * 3;
 	}
 	GPUPool.MemoryStats.ScreenProbeAtlasBytes = ScreenProbeBytes;
+
+	OutComp.SceneDepthTex = SceneDepthTex;
+	OutComp.SafeGBufferA = SafeGBufferA;
+	OutComp.SafeGBufferC = SafeGBufferC;
+	OutComp.ProbeRadianceAtlas = ProbeRadianceAtlas;
+	OutComp.IndirectHistoryOut = IndirectHistoryOut;
+	OutComp.ProbeWorldPosDepth = ProbeWorldPosDepth;
+	OutComp.ProbeNormalState = ProbeNormalState;
+	OutComp.OctaFiltered = OctaFiltered;
+	OutComp.ProbeSHFiltered_R = ProbeSHFiltered_R;
+	OutComp.ProbeSHFiltered_G = ProbeSHFiltered_G;
+	OutComp.ProbeSHFiltered_B = ProbeSHFiltered_B;
+	OutComp.ClipToWorld = ClipToWorld;
+	OutComp.ViewRectMinSize = ViewRectMinSize;
+	OutComp.InvZTransform = InvZTransform;
+	OutComp.ViewRect = ViewRect;
+	OutComp.ProbeGridSize = ProbeGridSize;
+	OutComp.ProbeAtlasGridSize = ProbeAtlasGridSize;
+	OutComp.GIMapSize = GIMapSize;
+	OutComp.NormalDecodeMode = NormalDecodeMode;
+	OutComp.HasGBufferC = GBufferCTex ? 1u : 0u;
+	OutComp.DebugView = DebugView;
+	OutComp.bUseHalfRes = bUseHalfRes;
+	OutComp.bUseL1SH = bUseL1SH;
+	OutComp.bUseOcta = bUseOcta;
+	OutComp.bValid = true;
+	return OutComp;
+}
+
+void FBrickGIViewExtension::AddBrickGICompositePass(
+	FRDGBuilder& GraphBuilder,
+	const FViewInfo& ViewInfo,
+	FRDGTextureRef SceneColorTarget,
+	const FPendingCompositeData& Data,
+	const FRenderTargetBindingSlots* OverrideRenderTargets)
+{
+	if (!Data.bValid || !SceneColorTarget)
+	{
+		return;
+	}
+
+	FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(ViewInfo.GetFeatureLevel());
+	if (!ShaderMap)
+	{
+		return;
+	}
+
+	// 3G. Composite into SceneColorTarget via Pixel Shader (hardware additive blend when DebugView==0 -> zero SceneColorCopy!)
+	const bool bUseAdditiveBlend = (Data.DebugView == 0u);
+	FRDGTextureRef SceneColorSrc = GSystemTextures.GetBlackDummy(GraphBuilder);
+	if (!bUseAdditiveBlend)
+	{
+		const FRDGTextureDesc CopyDesc = FRDGTextureDesc::Create2D(
+			SceneColorTarget->Desc.Extent,
+			SceneColorTarget->Desc.Format,
+			FClearValueBinding::None,
+			TexCreate_ShaderResource | TexCreate_RenderTargetable);
+		FRDGTextureRef SceneColorCopy = GraphBuilder.CreateTexture(CopyDesc, TEXT("BrickGI.SceneColorCopy"));
+		AddCopyTexturePass(GraphBuilder, SceneColorTarget, SceneColorCopy);
+		SceneColorSrc = SceneColorCopy;
+	}
+
+	auto* Params = GraphBuilder.AllocParameters<FBrickGICompositePS::FParameters>();
+	Params->SceneColorTex = SceneColorSrc;
+	Params->SceneDepthTex = Data.SceneDepthTex;
+	Params->GBufferATex = Data.SafeGBufferA;
+	Params->GBufferCTex = Data.SafeGBufferC;
+	Params->ProbeRadianceAtlasTex = Data.ProbeRadianceAtlas;
+	Params->PrevIndirectHistoryTex = Data.IndirectHistoryOut;
+	Params->ProbeWorldPosDepthTex = Data.ProbeWorldPosDepth;
+	Params->ProbeNormalStateTex = Data.ProbeNormalState;
+	Params->OctaFilteredTex = Data.bUseOcta ? Data.OctaFiltered : nullptr;
+	Params->ProbeSH_RTex = Data.bUseL1SH ? Data.ProbeSHFiltered_R : nullptr;
+	Params->ProbeSH_GTex = Data.bUseL1SH ? Data.ProbeSHFiltered_G : nullptr;
+	Params->ProbeSH_BTex = Data.bUseL1SH ? Data.ProbeSHFiltered_B : nullptr;
+	Params->LinearClampSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+	Params->ClipToWorld = Data.ClipToWorld;
+	Params->ViewRectMinSize = Data.ViewRectMinSize;
+	Params->InvDeviceZToWorldZTransform = Data.InvZTransform;
+	Params->ProbeGridSize = Data.ProbeGridSize;
+	Params->ProbeAtlasGridSize = Data.ProbeAtlasGridSize;
+	Params->GIMapSize = Data.GIMapSize;
+	Params->NormalDecodeMode = Data.NormalDecodeMode;
+	Params->HasGBufferC = Data.HasGBufferC;
+	Params->DebugViewMode = Data.DebugView;
+	if (OverrideRenderTargets)
+	{
+		Params->RenderTargets = *OverrideRenderTargets;
+	}
+	else
+	{
+		Params->RenderTargets[0] = FRenderTargetBinding(SceneColorTarget, ERenderTargetLoadAction::ELoad);
+	}
+
+	TShaderMapRef<FBrickGICompositeVS> VS(ShaderMap);
+	FBrickGICompositePS::FPermutationDomain CompPerm;
+	CompPerm.Set<FBrickGICompositePS::FUseHalfResDim>(Data.bUseHalfRes);
+	CompPerm.Set<FBrickGICompositePS::FUseL1SHDim>(Data.bUseL1SH);
+	CompPerm.Set<FBrickGICompositePS::FUseOctaDim>(Data.bUseOcta);
+	TShaderMapRef<FBrickGICompositePS> PS(ShaderMap, CompPerm);
+
+	const FIntRect ViewRect = Data.ViewRect;
+	GraphBuilder.AddPass(
+		RDG_EVENT_NAME("BrickGIComposite"),
+		Params,
+		ERDGPassFlags::Raster,
+		[VS, PS, Params, ViewRect, bUseAdditiveBlend](FRHICommandList& RHICmdList)
+		{
+			FGraphicsPipelineStateInitializer GraphicsPSOInit;
+			RHICmdList.ApplyCachedRenderTargets(GraphicsPSOInit);
+			GraphicsPSOInit.BlendState = bUseAdditiveBlend
+				? TStaticBlendState<CW_RGB, BO_Add, BF_One, BF_One>::GetRHI()
+				: TStaticBlendState<>::GetRHI();
+			GraphicsPSOInit.RasterizerState = TStaticRasterizerState<>::GetRHI();
+			GraphicsPSOInit.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
+			GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI = GEmptyVertexDeclaration.VertexDeclarationRHI;
+			GraphicsPSOInit.BoundShaderState.VertexShaderRHI = VS.GetVertexShader();
+			GraphicsPSOInit.BoundShaderState.PixelShaderRHI = PS.GetPixelShader();
+			GraphicsPSOInit.PrimitiveType = PT_TriangleList;
+			SetGraphicsPipelineState(RHICmdList, GraphicsPSOInit, 0);
+
+			RHICmdList.SetViewport(float(ViewRect.Min.X), float(ViewRect.Min.Y), 0.0f, float(ViewRect.Max.X), float(ViewRect.Max.Y), 1.0f);
+			SetShaderParameters(RHICmdList, PS, PS.GetPixelShader(), *Params);
+			RHICmdList.DrawPrimitive(0, 1, 1);
+		});
 }
