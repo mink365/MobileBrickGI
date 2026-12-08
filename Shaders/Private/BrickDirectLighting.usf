@@ -121,15 +121,15 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	uint3 GlobalVoxel = BrickCoord * BRICK_VOXEL_DIM + LocalVoxel;
 	float3 VoxelCenterCm = WorldOriginCm + (float3(GlobalVoxel) + 0.5) * VoxelSizeCm;
 
-	float3 Albedo   = UnpackRGBA8(BrickVisFacesAlbedo.Load(int3(Texel, 0))).rgb;
-	float3 Normal   = UnpackNormalU32(BrickVisFacesNormal.Load(int3(Texel, 0)));
-	float3 Emissive = BrickVisFacesEmissive.Load(int3(Texel, 0));
-	float3 FaceDir  = kFaceNormals[Item.FaceIndex];
+	bhalf3 Albedo   = UnpackRGBA8Half(BrickVisFacesAlbedo.Load(int3(Texel, 0))).rgb;
+	bhalf3 Normal   = UnpackNormalU32Half(BrickVisFacesNormal.Load(int3(Texel, 0)));
+	bhalf3 Emissive = bhalf3(BrickVisFacesEmissive.Load(int3(Texel, 0)));
+	bhalf3 FaceDir  = bhalf3(kFaceNormals[Item.FaceIndex]);
 
 	// Offset ray start outward along face axis to avoid self-intersection inside the voxel (SIGGRAPH 2024 p.19)
-	float3 RayOrigin = VoxelCenterCm + FaceDir * (VoxelSizeCm * 0.62);
+	float3 RayOrigin = VoxelCenterCm + float3(FaceDir) * (VoxelSizeCm * 0.62);
 
-	float3 DirectRadiance = float3(0.0, 0.0, 0.0);
+	bhalf3 DirectRadiance = bhalf3(0.0, 0.0, 0.0);
 
 	for (uint li = 0u; li < NumLights; ++li)
 	{
@@ -137,7 +137,7 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		uint LightType = uint(Light.Color_Type.w + 0.5);
 		float3 L;
 		float MaxDist = 12000.0; // 120m directional shadow trace
-		float Atten = 1.0;
+		bhalf Atten = bhalf(1.0);
 
 		if (LightType == 0u)
 		{
@@ -155,20 +155,22 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			}
 			L = ToLight / Dist;
 			MaxDist = max(Dist - VoxelSizeCm * 0.5, 1.0);
-			float Falloff = saturate(1.0 - (Dist / Radius));
-			Atten = (Falloff * Falloff) / (1.0 + (Dist * 0.01) * (Dist * 0.01));
+			bhalf Falloff = saturate(bhalf(1.0 - (Dist / Radius)));
+			bhalf DistM = bhalf(Dist * 0.01);
+			Atten = (Falloff * Falloff) * rcp(bhalf(1.0) + DistM * DistM);
 
 			if (LightType == 2u)
 			{
-				float CosAng = dot(-L, normalize(Light.Direction_CosOuter.xyz));
-				float CosOuter = Light.Direction_CosOuter.w;
-				Atten *= smoothstep(CosOuter, min(CosOuter + 0.15, 0.999), CosAng);
+				bhalf CosAng = dot(bhalf3(-L), bhalf3(normalize(Light.Direction_CosOuter.xyz)));
+				bhalf CosOuter = bhalf(Light.Direction_CosOuter.w);
+				Atten *= smoothstep(CosOuter, min(CosOuter + bhalf(0.15), bhalf(0.999)), CosAng);
 			}
 		}
 
-		float NdotL = max(dot(Normal, L), 0.0);
+		bhalf3 Lh = bhalf3(L);
+		bhalf NdotL = max(dot(Normal, Lh), bhalf(0.0));
 		// Also enforce hemisphere alignment with the voxel face normal to prevent back-face lighting leaks
-		if (NdotL <= 0.001 || dot(FaceDir, L) <= -0.15 || Atten <= 0.0001)
+		if (NdotL <= bhalf(0.001) || dot(FaceDir, Lh) <= bhalf(-0.15) || Atten <= bhalf(0.0005))
 		{
 			continue;
 		}
@@ -180,9 +182,9 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 		if (!ShadowHit.bHit)
 		{
-			DirectRadiance += (Albedo * (1.0 / 3.14159265)) * Light.Color_Type.rgb * (NdotL * Atten);
+			DirectRadiance += (Albedo * bhalf(1.0 / 3.14159265)) * bhalf3(Light.Color_Type.rgb) * (NdotL * Atten);
 		}
 	}
 
-	RWBrickVisFacesDirect[Texel] = Emissive + DirectRadiance;
+	RWBrickVisFacesDirect[Texel] = float3(Emissive + DirectRadiance);
 }

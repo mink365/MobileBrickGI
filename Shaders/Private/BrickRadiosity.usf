@@ -66,14 +66,15 @@ void BrickRadiosityCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	uint3 GlobalVoxel = BrickCoord * BRICK_VOXEL_DIM + LocalVoxel;
 	float3 VoxelCenterCm = WorldOriginCm + (float3(GlobalVoxel) + 0.5) * VoxelSizeCm;
 
-	float3 Albedo  = UnpackRGBA8(BrickVisFacesAlbedo.Load(int3(Texel, 0))).rgb;
-	float3 Normal  = UnpackNormalU32(BrickVisFacesNormal.Load(int3(Texel, 0)));
+	bhalf3 Albedo  = UnpackRGBA8Half(BrickVisFacesAlbedo.Load(int3(Texel, 0))).rgb;
+	float3 Normal  = float3(UnpackNormalU32Half(BrickVisFacesNormal.Load(int3(Texel, 0))));
 	float3 FaceDir = kFaceNormals[Item.FaceIndex];
 
 	// Push start point cleanly outside the voxel along its face direction
 	float3 RayOrigin = VoxelCenterCm + FaceDir * (VoxelSizeCm * 0.65);
 
-	float3 RadianceSum = float3(0.0, 0.0, 0.0);
+	bhalf3 RadianceSum = bhalf3(0.0, 0.0, 0.0);
+	bhalf3 SkyRadiance = bhalf3(SkyAmbientColor) * bhalf(SkyIntensity);
 	uint BaseHash = BrickGIHash((Texel.x * 1973u) ^ (Texel.y * 9277u));
 	float2 SpatialShift = BrickGIRand2(BaseHash);
 	float2 TemporalShift = BrickGIR2Sequence(FrameIndex);
@@ -105,27 +106,27 @@ void BrickRadiosityCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		{
 			if (Hit.VisFaceTexel.x < VISFACES_ATLAS_SIZE)
 			{
-				RadianceSum += BrickVisFacesLightingPrev.Load(int3(Hit.VisFaceTexel, 0));
+				RadianceSum += bhalf3(BrickVisFacesLightingPrev.Load(int3(Hit.VisFaceTexel, 0)));
 			}
 		}
 		else
 		{
 			// Escaped to sky
-			RadianceSum += SkyAmbientColor * SkyIntensity;
+			RadianceSum += SkyRadiance;
 		}
 	}
 
 	// Cosine-weighted PDF cancels PI/NdotL -> Radiance integral = (Albedo) * Avg(L_i)
 	// Clamp bounce reflectance slightly below 0.92 for energy stability
-	float3 BounceRadiance = min(Albedo, float3(0.92, 0.92, 0.92)) * (RadianceSum / float(NumRadiosityRays));
-	float3 NewTotal = Direct + BounceRadiance;
+	bhalf3 BounceRadiance = min(Albedo, bhalf3(0.92, 0.92, 0.92)) * (RadianceSum * rcp(bhalf(NumRadiosityRays)));
+	bhalf3 NewTotal = bhalf3(Direct) + BounceRadiance;
 
-	float3 PrevTotal = BrickVisFacesLightingPrev.Load(int3(Texel, 0));
+	bhalf3 PrevTotal = bhalf3(BrickVisFacesLightingPrev.Load(int3(Texel, 0)));
 	// Instant init on first lighting pass; balanced alpha (0.22) tracks dynamic lights/doors smoothly
 	// while 4x4 stratified R2 rays + downstream Probe/Pixel temporal filters guarantee zero flicker.
-	float PrevEnergy = max(PrevTotal.r, max(PrevTotal.g, PrevTotal.b));
-	float BlendAlpha = (PrevEnergy < 1e-5) ? 1.0 : 0.22;
-	RWLightingStagingOut[Idx] = float4(lerp(PrevTotal, NewTotal, BlendAlpha), 0.0);
+	bhalf PrevEnergy = max(PrevTotal.r, max(PrevTotal.g, PrevTotal.b));
+	bhalf BlendAlpha = (PrevEnergy < bhalf(1e-4)) ? bhalf(1.0) : bhalf(0.22);
+	RWLightingStagingOut[Idx] = float4(float3(lerp(PrevTotal, NewTotal, BlendAlpha)), 0.0);
 }
 
 // Scatter ONLY the updated visible faces (~0.1-1% of 1024x1024 atlas) back into VisFacesLightingAtlas.

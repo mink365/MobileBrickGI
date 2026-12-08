@@ -270,30 +270,30 @@ float3 SampleUniformHemisphere(float2 Xi, float3 N)
 	return normalize(Tangent * (cos(Phi) * SinTheta) + Bitangent * (sin(Phi) * SinTheta) + N * CosTheta);
 }
 
-// Geomerics energy-conserving non-linear L1 SH irradiance reconstruction (zero negative ringing!)
-// Input SH = float4(L0, L1x, L1y, L1z) where L0 = (PI/2)*avg(L_i), L1 = PI*avg(L_i * w_i)
-float EvalL1SHChannel_Geomerics(float4 SH, float3 N)
+// Geomerics energy-conserving non-linear L1 SH irradiance reconstruction (zero negative ringing, native FP16!)
+// Input SH = bhalf4(L0, L1x, L1y, L1z) where L0 = (PI/2)*avg(L_i), L1 = PI*avg(L_i * w_i)
+bhalf EvalL1SHChannel_Geomerics(bhalf4 SH, bhalf3 N)
 {
-	float L0 = max(SH.x, 0.0);
-	if (L0 <= 1e-6)
+	bhalf L0 = max(SH.x, bhalf(0.0));
+	if (L0 <= bhalf(1e-4))
 	{
-		return 0.0;
+		return bhalf(0.0);
 	}
-	float3 L1 = SH.yzw;
-	float LenL1 = length(L1);
-	if (LenL1 <= 1e-6)
+	bhalf3 L1 = SH.yzw;
+	bhalf LenL1 = length(L1);
+	if (LenL1 <= bhalf(1e-4))
 	{
 		return L0;
 	}
-	float r = saturate(LenL1 / (2.0 * L0));
-	float q = saturate(0.5 * (1.0 + dot(L1, N) / LenL1));
-	float p = 1.0 + 2.0 * r;
-	return L0 * ((1.0 - r) + 2.0 * r * (1.0 + r) * pow(max(q, 1e-5), p));
+	bhalf r = saturate(LenL1 * rcp(bhalf(2.0) * L0));
+	bhalf q = saturate(bhalf(0.5) * (bhalf(1.0) + dot(L1, N) * rcp(LenL1)));
+	bhalf p = bhalf(1.0) + bhalf(2.0) * r;
+	return L0 * ((bhalf(1.0) - r) + bhalf(2.0) * r * (bhalf(1.0) + r) * pow(max(q, bhalf(1e-4)), p));
 }
 
-float3 EvalL1SH_Geomerics(float4 SH_R, float4 SH_G, float4 SH_B, float3 N)
+bhalf3 EvalL1SH_Geomerics(bhalf4 SH_R, bhalf4 SH_G, bhalf4 SH_B, bhalf3 N)
 {
-	return float3(
+	return bhalf3(
 		EvalL1SHChannel_Geomerics(SH_R, N),
 		EvalL1SHChannel_Geomerics(SH_G, N),
 		EvalL1SHChannel_Geomerics(SH_B, N));
@@ -642,15 +642,17 @@ void ReprojectScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float2 PrevProbeF = (PrevUV * ViewRectMinSize.zw) * (1.0 / float(SCREEN_PROBE_TILE_SIZE));
 	int2 BasePrev = int2(floor(PrevProbeF - 0.5));
 
-	float3 WeightedIrr = float3(0.0, 0.0, 0.0);
+	bhalf3 WeightedIrr = bhalf3(0.0, 0.0, 0.0);
 #if BRICKGI_L1_SH
-	float4 WeightedSH_R = float4(0.0, 0.0, 0.0, 0.0);
-	float4 WeightedSH_G = float4(0.0, 0.0, 0.0, 0.0);
-	float4 WeightedSH_B = float4(0.0, 0.0, 0.0, 0.0);
+	bhalf4 WeightedSH_R = bhalf4(0.0, 0.0, 0.0, 0.0);
+	bhalf4 WeightedSH_G = bhalf4(0.0, 0.0, 0.0, 0.0);
+	bhalf4 WeightedSH_B = bhalf4(0.0, 0.0, 0.0, 0.0);
 #endif
-	float  WeightSum   = 0.0;
+	bhalf  WeightSum   = bhalf(0.0);
 	float  MaxPlaneTol = max(20.0, CurPosDepth.w * 0.025);
 	float  MaxDistTol  = max(75.0, CurPosDepth.w * 0.10);
+	float  InvPlaneTol = 1.0 / max(8.0, CurPosDepth.w * 0.01);
+	bhalf3 CurNormH    = bhalf3(CurNormStat.xyz);
 
 	[unroll]
 	for (int dy = 0; dy <= 1; ++dy)
@@ -660,7 +662,7 @@ void ReprojectScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		{
 			int2 Cand = clamp(BasePrev + int2(dx, dy), int2(0, 0), int2(ProbeGridSize) - 1);
 			float4 PrevPD = PrevProbeWorldPosDepthTex.Load(int3(Cand, 0));
-			float4 PrevNS = PrevProbeNormalStateTex.Load(int3(Cand, 0));
+			bhalf4 PrevNS = bhalf4(PrevProbeNormalStateTex.Load(int3(Cand, 0)));
 			if (PrevPD.w <= 0.0)
 			{
 				continue;
@@ -669,21 +671,23 @@ void ReprojectScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			float3 Diff = CurPosDepth.xyz - PrevPD.xyz;
 			float PlaneDist = abs(dot(Diff, CurNormStat.xyz));
 			float WorldDist = length(Diff);
-			float NormalDot = dot(CurNormStat.xyz, PrevNS.xyz);
+			bhalf NormalDot = dot(CurNormH, PrevNS.xyz);
 
-			if (NormalDot > 0.82 && PlaneDist < MaxPlaneTol && WorldDist < MaxDistTol)
+			if (NormalDot > bhalf(0.82) && PlaneDist < MaxPlaneTol && WorldDist < MaxDistTol)
 			{
-				float2 dP = float2(Cand) + 0.5 - PrevProbeF;
-				float SpatialW = exp2(-1.5 * dot(dP, dP));
-				float PlaneW   = exp2(-PlaneDist / max(8.0, CurPosDepth.w * 0.01));
-				float W        = SpatialW * PlaneW * pow(saturate(NormalDot), 4.0);
-				if (W > 1e-4)
+				bhalf2 dP = bhalf2(float2(Cand) + 0.5 - PrevProbeF);
+				bhalf SpatialW = exp2(bhalf(-1.5) * dot(dP, dP));
+				bhalf PlaneW   = exp2(bhalf(-PlaneDist * InvPlaneTol));
+				bhalf nd2      = saturate(NormalDot);
+				nd2 *= nd2;
+				bhalf W        = SpatialW * PlaneW * (nd2 * nd2);
+				if (W > bhalf(1e-4))
 				{
-					WeightedIrr += PrevProbeIrradianceTex.Load(int3(Cand, 0)) * W;
+					WeightedIrr += bhalf3(PrevProbeIrradianceTex.Load(int3(Cand, 0))) * W;
 #if BRICKGI_L1_SH
-					WeightedSH_R += PrevProbeSH_RTex.Load(int3(Cand, 0)) * W;
-					WeightedSH_G += PrevProbeSH_GTex.Load(int3(Cand, 0)) * W;
-					WeightedSH_B += PrevProbeSH_BTex.Load(int3(Cand, 0)) * W;
+					WeightedSH_R += bhalf4(PrevProbeSH_RTex.Load(int3(Cand, 0))) * W;
+					WeightedSH_G += bhalf4(PrevProbeSH_GTex.Load(int3(Cand, 0))) * W;
+					WeightedSH_B += bhalf4(PrevProbeSH_BTex.Load(int3(Cand, 0))) * W;
 #endif
 					WeightSum += W;
 				}
@@ -691,14 +695,14 @@ void ReprojectScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 	}
 
-	if (WeightSum > 1e-4)
+	if (WeightSum > bhalf(1e-4))
 	{
-		float InvW = 1.0 / WeightSum;
-		RWProbeIrradiance[ProbeCoord]  = WeightedIrr * InvW;
+		bhalf InvW = rcp(WeightSum);
+		RWProbeIrradiance[ProbeCoord]  = float3(WeightedIrr * InvW);
 #if BRICKGI_L1_SH
-		RWProbeSH_R[ProbeCoord] = WeightedSH_R * InvW;
-		RWProbeSH_G[ProbeCoord] = WeightedSH_G * InvW;
-		RWProbeSH_B[ProbeCoord] = WeightedSH_B * InvW;
+		RWProbeSH_R[ProbeCoord] = float4(WeightedSH_R * InvW);
+		RWProbeSH_G[ProbeCoord] = float4(WeightedSH_G * InvW);
+		RWProbeSH_B[ProbeCoord] = float4(WeightedSH_B * InvW);
 #endif
 		RWProbeNormalState[ProbeCoord] = float4(CurNormStat.xyz, bScheduledTrace ? 3.0 : 1.0);
 	}
@@ -928,10 +932,10 @@ void OctaFilterCS(
 // Pass 3: TraceScreenProbesHDDACS (64 stratified R2 HDDA rays + Scalar / L1 SH / World-Space Octa Irradiance)
 // ============================================================================
 #if BRICKGI_L1_SH
-groupshared float4 SharedSH_R[BRICKGI_PROBE_RAY_COUNT];
-groupshared float4 SharedSH_G[BRICKGI_PROBE_RAY_COUNT];
-groupshared float4 SharedSH_B[BRICKGI_PROBE_RAY_COUNT];
-groupshared float  SharedSteps[BRICKGI_PROBE_RAY_COUNT];
+groupshared bhalf4 SharedSH_R[BRICKGI_PROBE_RAY_COUNT];
+groupshared bhalf4 SharedSH_G[BRICKGI_PROBE_RAY_COUNT];
+groupshared bhalf4 SharedSH_B[BRICKGI_PROBE_RAY_COUNT];
+groupshared bhalf  SharedSteps[BRICKGI_PROBE_RAY_COUNT];
 #elif BRICKGI_OCTA
 #if BRICKGI_OCTA_SH_CONV
 groupshared float3 SharedSH3[9][64];
@@ -942,7 +946,7 @@ groupshared float3 SharedRayRad[64];
 groupshared float  SharedSteps[64];
 #endif
 #else
-groupshared float4 SharedIrradiance[BRICKGI_PROBE_RAY_COUNT];
+groupshared bhalf4 SharedIrradiance[BRICKGI_PROBE_RAY_COUNT];
 #endif
 
 [numthreads(8, BRICKGI_PROBE_THREADS_Y, 1)]
@@ -1059,10 +1063,12 @@ void TraceScreenProbesHDDACS(
 	}
 
 #if BRICKGI_L1_SH
-	SharedSH_R[GroupIndex]  = float4(RayRadiance.r, RayRadiance.r * RayDir);
-	SharedSH_G[GroupIndex]  = float4(RayRadiance.g, RayRadiance.g * RayDir);
-	SharedSH_B[GroupIndex]  = float4(RayRadiance.b, RayRadiance.b * RayDir);
-	SharedSteps[GroupIndex] = float(Hit.StepCount);
+	bhalf3 RayRadH = bhalf3(RayRadiance);
+	bhalf3 RayDirH = bhalf3(RayDir);
+	SharedSH_R[GroupIndex]  = bhalf4(RayRadH.r, RayRadH.r * RayDirH);
+	SharedSH_G[GroupIndex]  = bhalf4(RayRadH.g, RayRadH.g * RayDirH);
+	SharedSH_B[GroupIndex]  = bhalf4(RayRadH.b, RayRadH.b * RayDirH);
+	SharedSteps[GroupIndex] = bhalf(Hit.StepCount);
 	GroupMemoryBarrierWithGroupSync();
 
 	[unroll]
@@ -1082,13 +1088,13 @@ void TraceScreenProbesHDDACS(
 	{
 		if (DebugViewMode == 6u)
 		{
-			float AvgSteps = SharedSteps[0] * (1.0 / float(BRICKGI_PROBE_RAY_COUNT));
-			float t = saturate(AvgSteps * (1.0 / 32.0));
-			float3 Heat = float3(
-				saturate(t * 2.0 - 0.5),
-				saturate(1.5 - abs(t * 2.0 - 1.0) * 1.5),
-				saturate(1.0 - t * 2.0));
-			RWProbeIrradiance[ProbeCoord] = Heat;
+			bhalf AvgSteps = SharedSteps[0] * bhalf(1.0 / float(BRICKGI_PROBE_RAY_COUNT));
+			bhalf t = saturate(AvgSteps * bhalf(1.0 / 32.0));
+			bhalf3 Heat = bhalf3(
+				saturate(t * bhalf(2.0) - bhalf(0.5)),
+				saturate(bhalf(1.5) - abs(t * bhalf(2.0) - bhalf(1.0)) * bhalf(1.5)),
+				saturate(bhalf(1.0) - t * bhalf(2.0)));
+			RWProbeIrradiance[ProbeCoord] = float3(Heat);
 			RWProbeSH_R[ProbeCoord] = float4(0.0, 0.0, 0.0, 0.0);
 			RWProbeSH_G[ProbeCoord] = float4(0.0, 0.0, 0.0, 0.0);
 			RWProbeSH_B[ProbeCoord] = float4(0.0, 0.0, 0.0, 0.0);
@@ -1097,37 +1103,37 @@ void TraceScreenProbesHDDACS(
 
 		// Exact Ramamoorthi/Geomerics pre-scaled L1 SH coefficients:
 		// L0 = (PI/2) * avg(L_i), L1 = PI * avg(L_i * w_i)
-		const float InvRayCount = 1.0 / float(BRICKGI_PROBE_RAY_COUNT);
-		const float4 SHScale = float4(3.14159265 * 0.5 * InvRayCount, 3.14159265 * InvRayCount, 3.14159265 * InvRayCount, 3.14159265 * InvRayCount);
-		float4 NewSH_R = SharedSH_R[0] * SHScale;
-		float4 NewSH_G = SharedSH_G[0] * SHScale;
-		float4 NewSH_B = SharedSH_B[0] * SHScale;
+		const bhalf InvRayCount = bhalf(1.0 / float(BRICKGI_PROBE_RAY_COUNT));
+		const bhalf4 SHScale = bhalf4(bhalf(3.14159265 * 0.5) * InvRayCount, bhalf(3.14159265) * InvRayCount, bhalf(3.14159265) * InvRayCount, bhalf(3.14159265) * InvRayCount);
+		bhalf4 NewSH_R = SharedSH_R[0] * SHScale;
+		bhalf4 NewSH_G = SharedSH_G[0] * SHScale;
+		bhalf4 NewSH_B = SharedSH_B[0] * SHScale;
 
-		float4 OutSH_R = NewSH_R;
-		float4 OutSH_G = NewSH_G;
-		float4 OutSH_B = NewSH_B;
+		bhalf4 OutSH_R = NewSH_R;
+		bhalf4 OutSH_G = NewSH_G;
+		bhalf4 OutSH_B = NewSH_B;
 
 		if (NormStat.w >= 2.5)
 		{
-			float4 PrevSH_R = ProbeSHReproj_RTex.Load(int3(ProbeCoord, 0));
-			float4 PrevSH_G = ProbeSHReproj_GTex.Load(int3(ProbeCoord, 0));
-			float4 PrevSH_B = ProbeSHReproj_BTex.Load(int3(ProbeCoord, 0));
+			bhalf4 PrevSH_R = bhalf4(ProbeSHReproj_RTex.Load(int3(ProbeCoord, 0)));
+			bhalf4 PrevSH_G = bhalf4(ProbeSHReproj_GTex.Load(int3(ProbeCoord, 0)));
+			bhalf4 PrevSH_B = bhalf4(ProbeSHReproj_BTex.Load(int3(ProbeCoord, 0)));
 
 			// Uniform scalar firefly clamp preserves exact L1/L0 direction and non-negativity!
-			float NewL0Sum  = NewSH_R.x + NewSH_G.x + NewSH_B.x;
-			float PrevL0Sum = PrevSH_R.x + PrevSH_G.x + PrevSH_B.x;
-			float MaxAllowed = max(PrevL0Sum * 2.5 + 0.75, 2.25);
-			float ClampScale = (NewL0Sum > 1e-5) ? min(1.0, MaxAllowed / NewL0Sum) : 1.0;
+			bhalf NewL0Sum  = NewSH_R.x + NewSH_G.x + NewSH_B.x;
+			bhalf PrevL0Sum = PrevSH_R.x + PrevSH_G.x + PrevSH_B.x;
+			bhalf MaxAllowed = max(PrevL0Sum * bhalf(2.5) + bhalf(0.75), bhalf(2.25));
+			bhalf ClampScale = (NewL0Sum > bhalf(1e-4)) ? min(bhalf(1.0), MaxAllowed * rcp(NewL0Sum)) : bhalf(1.0);
 
-			OutSH_R = lerp(PrevSH_R, NewSH_R * ClampScale, 0.14);
-			OutSH_G = lerp(PrevSH_G, NewSH_G * ClampScale, 0.14);
-			OutSH_B = lerp(PrevSH_B, NewSH_B * ClampScale, 0.14);
+			OutSH_R = lerp(PrevSH_R, NewSH_R * ClampScale, bhalf(0.14));
+			OutSH_G = lerp(PrevSH_G, NewSH_G * ClampScale, bhalf(0.14));
+			OutSH_B = lerp(PrevSH_B, NewSH_B * ClampScale, bhalf(0.14));
 		}
 
-		RWProbeSH_R[ProbeCoord] = OutSH_R;
-		RWProbeSH_G[ProbeCoord] = OutSH_G;
-		RWProbeSH_B[ProbeCoord] = OutSH_B;
-		RWProbeIrradiance[ProbeCoord] = EvalL1SH_Geomerics(OutSH_R, OutSH_G, OutSH_B, WorldNorm);
+		RWProbeSH_R[ProbeCoord] = float4(OutSH_R);
+		RWProbeSH_G[ProbeCoord] = float4(OutSH_G);
+		RWProbeSH_B[ProbeCoord] = float4(OutSH_B);
+		RWProbeIrradiance[ProbeCoord] = float3(EvalL1SH_Geomerics(OutSH_R, OutSH_G, OutSH_B, bhalf3(WorldNorm)));
 	}
 #elif BRICKGI_OCTA
 #if BRICKGI_OCTA_SH_CONV
@@ -1297,9 +1303,9 @@ void TraceScreenProbesHDDACS(
 #endif
 #else
 #if BRICKGI_UNIFORM
-	SharedIrradiance[GroupIndex] = float4(RayRadiance * dot(RayDir, WorldNorm), float(Hit.StepCount));
+	SharedIrradiance[GroupIndex] = bhalf4(bhalf3(RayRadiance) * bhalf(dot(RayDir, WorldNorm)), bhalf(Hit.StepCount));
 #else
-	SharedIrradiance[GroupIndex] = float4(RayRadiance, float(Hit.StepCount));
+	SharedIrradiance[GroupIndex] = bhalf4(bhalf3(RayRadiance), bhalf(Hit.StepCount));
 #endif
 	GroupMemoryBarrierWithGroupSync();
 
@@ -1317,32 +1323,32 @@ void TraceScreenProbesHDDACS(
 	{
 		if (DebugViewMode == 6u)
 		{
-			float AvgSteps = SharedIrradiance[0].w * (1.0 / float(BRICKGI_PROBE_RAY_COUNT));
-			float t = saturate(AvgSteps * (1.0 / 32.0));
-			float3 Heat = float3(
-				saturate(t * 2.0 - 0.5),
-				saturate(1.5 - abs(t * 2.0 - 1.0) * 1.5),
-				saturate(1.0 - t * 2.0));
-			RWProbeIrradiance[ProbeCoord] = Heat;
+			bhalf AvgSteps = SharedIrradiance[0].w * bhalf(1.0 / float(BRICKGI_PROBE_RAY_COUNT));
+			bhalf t = saturate(AvgSteps * bhalf(1.0 / 32.0));
+			bhalf3 Heat = bhalf3(
+				saturate(t * bhalf(2.0) - bhalf(0.5)),
+				saturate(bhalf(1.5) - abs(t * bhalf(2.0) - bhalf(1.0)) * bhalf(1.5)),
+				saturate(bhalf(1.0) - t * bhalf(2.0)));
+			RWProbeIrradiance[ProbeCoord] = float3(Heat);
 			return;
 		}
 
-		float3 AvgRadiance = SharedIrradiance[0].rgb * (1.0 / float(BRICKGI_PROBE_RAY_COUNT));
+		bhalf3 AvgRadiance = SharedIrradiance[0].rgb * bhalf(1.0 / float(BRICKGI_PROBE_RAY_COUNT));
 #if BRICKGI_UNIFORM
-		float3 NewIrr = AvgRadiance * 6.2831853;
+		bhalf3 NewIrr = AvgRadiance * bhalf(6.2831853);
 #else
-		float3 NewIrr = AvgRadiance * 3.14159265;
+		bhalf3 NewIrr = AvgRadiance * bhalf(3.14159265);
 #endif
 
 		if (NormStat.w >= 2.5)
 		{
-			float3 PrevIrr = ProbeIrradianceReprojTex.Load(int3(ProbeCoord, 0));
-			float3 SafeNew = min(NewIrr, max(PrevIrr * 2.5 + 0.5, float3(1.5, 1.5, 1.5)));
-			RWProbeIrradiance[ProbeCoord] = lerp(PrevIrr, SafeNew, 0.14);
+			bhalf3 PrevIrr = bhalf3(ProbeIrradianceReprojTex.Load(int3(ProbeCoord, 0)));
+			bhalf3 SafeNew = min(NewIrr, max(PrevIrr * bhalf(2.5) + bhalf(0.5), bhalf3(1.5, 1.5, 1.5)));
+			RWProbeIrradiance[ProbeCoord] = float3(lerp(PrevIrr, SafeNew, bhalf(0.14)));
 		}
 		else
 		{
-			RWProbeIrradiance[ProbeCoord] = NewIrr;
+			RWProbeIrradiance[ProbeCoord] = float3(NewIrr);
 		}
 	}
 #endif
@@ -1398,14 +1404,15 @@ void FilterScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		return;
 	}
 
-	float3 IrrSum = CenterIrr * 1.5;
+	bhalf3 IrrSum = bhalf3(CenterIrr) * bhalf(1.5);
 #if BRICKGI_L1_SH
-	float4 SHSum_R = ProbeSH_RTex.Load(int3(ProbeCoord, 0)) * 1.5;
-	float4 SHSum_G = ProbeSH_GTex.Load(int3(ProbeCoord, 0)) * 1.5;
-	float4 SHSum_B = ProbeSH_BTex.Load(int3(ProbeCoord, 0)) * 1.5;
+	bhalf4 SHSum_R = bhalf4(ProbeSH_RTex.Load(int3(ProbeCoord, 0))) * bhalf(1.5);
+	bhalf4 SHSum_G = bhalf4(ProbeSH_GTex.Load(int3(ProbeCoord, 0))) * bhalf(1.5);
+	bhalf4 SHSum_B = bhalf4(ProbeSH_BTex.Load(int3(ProbeCoord, 0))) * bhalf(1.5);
 #endif
-	float WeightSum = 1.5;
+	bhalf WeightSum = bhalf(1.5);
 	float InvPlaneScale = 1.0 / max(18.0, CenterPD.w * 0.025);
+	bhalf3 CenterNormH = bhalf3(CenterNS.xyz);
 
 	[unroll]
 	for (int dy = -1; dy <= 1; ++dy)
@@ -1416,37 +1423,40 @@ void FilterScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			if (!bIsAdaptive && dx == 0 && dy == 0) continue;
 			int2 NC = clamp(HomeTile + int2(dx, dy), int2(0, 0), int2(ProbeGridSize) - 1);
 			float4 NPD = ProbeWorldPosDepthTex.Load(int3(NC, 0));
-			float4 NNS = ProbeNormalStateTex.Load(int3(NC, 0));
+			bhalf4 NNS = bhalf4(ProbeNormalStateTex.Load(int3(NC, 0)));
 			if (NPD.w <= 0.0)
 			{
 				continue;
 			}
 
 			float PlaneDist = abs(dot(NPD.xyz - CenterPD.xyz, CenterNS.xyz));
-			float PlaneW    = exp2(-PlaneDist * InvPlaneScale);
-			float NormW     = pow(saturate(dot(CenterNS.xyz, NNS.xyz)), 8.0);
-			float SpatialW  = (dx == 0 && dy == 0) ? 0.85 : ((dx == 0 || dy == 0) ? 0.85 : 0.55);
-			float W         = SpatialW * PlaneW * NormW;
+			bhalf PlaneW    = exp2(bhalf(-PlaneDist * InvPlaneScale));
+			bhalf nd        = saturate(dot(CenterNormH, NNS.xyz));
+			bhalf nd2       = nd * nd;
+			bhalf nd4       = nd2 * nd2;
+			bhalf NormW     = nd4 * nd4;
+			bhalf SpatialW  = (dx == 0 && dy == 0) ? bhalf(0.85) : ((dx == 0 || dy == 0) ? bhalf(0.85) : bhalf(0.55));
+			bhalf W         = SpatialW * PlaneW * NormW;
 
-			if (W > 1e-4)
+			if (W > bhalf(1e-4))
 			{
-				IrrSum += ProbeIrradianceTex.Load(int3(NC, 0)) * W;
+				IrrSum += bhalf3(ProbeIrradianceTex.Load(int3(NC, 0))) * W;
 #if BRICKGI_L1_SH
-				SHSum_R += ProbeSH_RTex.Load(int3(NC, 0)) * W;
-				SHSum_G += ProbeSH_GTex.Load(int3(NC, 0)) * W;
-				SHSum_B += ProbeSH_BTex.Load(int3(NC, 0)) * W;
+				SHSum_R += bhalf4(ProbeSH_RTex.Load(int3(NC, 0))) * W;
+				SHSum_G += bhalf4(ProbeSH_GTex.Load(int3(NC, 0))) * W;
+				SHSum_B += bhalf4(ProbeSH_BTex.Load(int3(NC, 0))) * W;
 #endif
 				WeightSum += W;
 			}
 		}
 	}
 
-	float InvW = 1.0 / WeightSum;
-	RWProbeIrradianceFiltered[ProbeCoord] = IrrSum * InvW;
+	bhalf InvW = rcp(WeightSum);
+	RWProbeIrradianceFiltered[ProbeCoord] = float3(IrrSum * InvW);
 #if BRICKGI_L1_SH
-	RWProbeSHFiltered_R[ProbeCoord] = SHSum_R * InvW;
-	RWProbeSHFiltered_G[ProbeCoord] = SHSum_G * InvW;
-	RWProbeSHFiltered_B[ProbeCoord] = SHSum_B * InvW;
+	RWProbeSHFiltered_R[ProbeCoord] = float4(SHSum_R * InvW);
+	RWProbeSHFiltered_G[ProbeCoord] = float4(SHSum_G * InvW);
+	RWProbeSHFiltered_B[ProbeCoord] = float4(SHSum_B * InvW);
 #endif
 }
 
@@ -1865,12 +1875,13 @@ void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 #if BRICKGI_L1_SH
 	if (DebugViewMode != 6u)
 	{
-		float4 SHAccum_R = float4(0.0, 0.0, 0.0, 0.0);
-		float4 SHAccum_G = float4(0.0, 0.0, 0.0, 0.0);
-		float4 SHAccum_B = float4(0.0, 0.0, 0.0, 0.0);
-		float  WeightSum = 0.0;
+		bhalf4 SHAccum_R = bhalf4(0.0, 0.0, 0.0, 0.0);
+		bhalf4 SHAccum_G = bhalf4(0.0, 0.0, 0.0, 0.0);
+		bhalf4 SHAccum_B = bhalf4(0.0, 0.0, 0.0, 0.0);
+		bhalf  WeightSum = bhalf(0.0);
 		uint2  HomeTile  = min(LocalFullPx >> SCREEN_PROBE_TILE_SHIFT, ProbeGridSize - 1u);
-		float  HomeGeoW  = 0.0;
+		bhalf  HomeGeoW  = bhalf(0.0);
+		bhalf3 WorldNormH = bhalf3(WorldNorm);
 
 		[unroll]
 		for (int dy = -1; dy <= 1; ++dy)
@@ -1880,38 +1891,38 @@ void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			{
 				int2 PC = clamp(CenterProbe + int2(dx, dy), int2(0, 0), int2(ProbeGridSize) - 1);
 				float4 PD = ProbeWorldPosDepthTex.Load(int3(PC, 0));
-				float4 NS = ProbeNormalStateTex.Load(int3(PC, 0));
+				bhalf4 NS = bhalf4(ProbeNormalStateTex.Load(int3(PC, 0)));
 				if (PD.w <= 0.0)
 				{
 					continue;
 				}
 
-				float2 dP = float2(PC) - ProbeCoordF;
-				float SpatialW  = exp2(-0.85 * dot(dP, dP));
+				bhalf2 dP = bhalf2(float2(PC) - ProbeCoordF);
+				bhalf SpatialW  = exp2(bhalf(-0.85) * dot(dP, dP));
 				float PlaneDist = abs(dot(WorldPos - PD.xyz, WorldNorm));
-				float PlaneW    = exp2(-PlaneDist * InvPlaneScale);
+				bhalf PlaneW    = exp2(bhalf(-PlaneDist * InvPlaneScale));
 				// Relaxed normal falloff (pow 2) because L1 SH covers the full hemisphere for normal-mapped bumps!
-				float NormDot   = saturate(dot(WorldNorm, NS.xyz));
-				float NormW     = NormDot * NormDot;
-				float GeoW      = PlaneW * NormW;
+				bhalf NormDot   = saturate(dot(WorldNormH, NS.xyz));
+				bhalf NormW     = NormDot * NormDot;
+				bhalf GeoW      = PlaneW * NormW;
 				if (PC.x == int(HomeTile.x) && PC.y == int(HomeTile.y))
 				{
 					HomeGeoW = GeoW;
 				}
-				float W         = SpatialW * GeoW;
+				bhalf W         = SpatialW * GeoW;
 
-				if (W > 1e-4)
+				if (W > bhalf(1e-4))
 				{
-					SHAccum_R += ProbeSH_RTex.Load(int3(PC, 0)) * W;
-					SHAccum_G += ProbeSH_GTex.Load(int3(PC, 0)) * W;
-					SHAccum_B += ProbeSH_BTex.Load(int3(PC, 0)) * W;
+					SHAccum_R += bhalf4(ProbeSH_RTex.Load(int3(PC, 0))) * W;
+					SHAccum_G += bhalf4(ProbeSH_GTex.Load(int3(PC, 0))) * W;
+					SHAccum_B += bhalf4(ProbeSH_BTex.Load(int3(PC, 0))) * W;
 					WeightSum += W;
 				}
 			}
 		}
 
 #if BRICKGI_ADAPTIVE_PROBES
-		if (HomeGeoW < 0.05 || WeightSum < 0.05)
+		if (HomeGeoW < bhalf(0.05) || WeightSum < bhalf(0.05))
 		{
 			uint NumUniform = ProbeGridSize.x * ProbeGridSize.y;
 			uint TileIdx    = HomeTile.y * ProbeGridSize.x + HomeTile.x;
@@ -1923,21 +1934,21 @@ void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 				uint  LinearIdx = NumUniform + AdaptIdx;
 				int2  AdaptPC   = int2(LinearIdx % ProbeGridSize.x, LinearIdx / ProbeGridSize.x);
 				float4 PD       = ProbeWorldPosDepthTex.Load(int3(AdaptPC, 0));
-				float4 NS       = ProbeNormalStateTex.Load(int3(AdaptPC, 0));
+				bhalf4 NS       = bhalf4(ProbeNormalStateTex.Load(int3(AdaptPC, 0)));
 				if (PD.w > 0.0)
 				{
 					float PlaneDist = abs(dot(WorldPos - PD.xyz, WorldNorm));
-					float PlaneW    = exp2(-PlaneDist * InvPlaneScale);
-					float NormDot   = saturate(dot(WorldNorm, NS.xyz));
+					bhalf PlaneW    = exp2(bhalf(-PlaneDist * InvPlaneScale));
+					bhalf NormDot   = saturate(dot(WorldNormH, NS.xyz));
 					uint  PackedPx  = AdaptiveProbeScreenPosSRV[AdaptIdx];
 					float2 AdaptPx  = float2(PackedPx & 0xFFFFu, PackedPx >> 16u);
-					float2 dPx      = (float2(LocalFullPx) - AdaptPx) * (1.0 / float(SCREEN_PROBE_TILE_SIZE));
-					float W         = exp2(-0.85 * dot(dPx, dPx)) * PlaneW * NormDot * NormDot;
-					if (W > 1e-4)
+					bhalf2 dPx      = bhalf2((float2(LocalFullPx) - AdaptPx) * (1.0 / float(SCREEN_PROBE_TILE_SIZE)));
+					bhalf W         = exp2(bhalf(-0.85) * dot(dPx, dPx)) * PlaneW * NormDot * NormDot;
+					if (W > bhalf(1e-4))
 					{
-						SHAccum_R += ProbeSH_RTex.Load(int3(AdaptPC, 0)) * W;
-						SHAccum_G += ProbeSH_GTex.Load(int3(AdaptPC, 0)) * W;
-						SHAccum_B += ProbeSH_BTex.Load(int3(AdaptPC, 0)) * W;
+						SHAccum_R += bhalf4(ProbeSH_RTex.Load(int3(AdaptPC, 0))) * W;
+						SHAccum_G += bhalf4(ProbeSH_GTex.Load(int3(AdaptPC, 0))) * W;
+						SHAccum_B += bhalf4(ProbeSH_BTex.Load(int3(AdaptPC, 0))) * W;
 						WeightSum += W;
 					}
 				}
@@ -1945,11 +1956,11 @@ void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 #endif
 
-		float3 FinalIrr;
-		if (WeightSum >= 1e-3)
+		bhalf3 FinalIrr;
+		if (WeightSum >= bhalf(1e-3))
 		{
-			float InvW = 1.0 / WeightSum;
-			FinalIrr = EvalL1SH_Geomerics(SHAccum_R * InvW, SHAccum_G * InvW, SHAccum_B * InvW, WorldNorm);
+			bhalf InvW = rcp(WeightSum);
+			FinalIrr = EvalL1SH_Geomerics(SHAccum_R * InvW, SHAccum_G * InvW, SHAccum_B * InvW, WorldNormH);
 		}
 		else
 		{
@@ -1960,26 +1971,27 @@ void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			if (MipPD.w > 0.0 && MipNS.w > 0.5)
 			{
 				FinalIrr = EvalL1SH_Geomerics(
-					ProbeSHMip_RTex.Load(int3(MipCoord, 0)),
-					ProbeSHMip_GTex.Load(int3(MipCoord, 0)),
-					ProbeSHMip_BTex.Load(int3(MipCoord, 0)),
-					WorldNorm);
+					bhalf4(ProbeSHMip_RTex.Load(int3(MipCoord, 0))),
+					bhalf4(ProbeSHMip_GTex.Load(int3(MipCoord, 0))),
+					bhalf4(ProbeSHMip_BTex.Load(int3(MipCoord, 0))),
+					WorldNormH);
 			}
 			else
 			{
-				FinalIrr = SkyAmbientColor * SkyIntensity * 3.14159265;
+				FinalIrr = bhalf3(SkyAmbientColor) * bhalf(SkyIntensity * 3.14159265);
 			}
 		}
 
-		RWIndirectDiffuse[GIPx] = FinalIrr * IndirectIntensity;
+		RWIndirectDiffuse[GIPx] = float3(FinalIrr * bhalf(IndirectIntensity));
 		return;
 	}
 #endif
 
-	float3 IrrAccum  = float3(0.0, 0.0, 0.0);
-	float  WeightSum = 0.0;
+	bhalf3 IrrAccum  = bhalf3(0.0, 0.0, 0.0);
+	bhalf  WeightSum = bhalf(0.0);
 	uint2  HomeTile  = min(LocalFullPx >> SCREEN_PROBE_TILE_SHIFT, ProbeGridSize - 1u);
-	float  HomeGeoW  = 0.0;
+	bhalf  HomeGeoW  = bhalf(0.0);
+	bhalf3 WorldNormH = bhalf3(WorldNorm);
 
 	[unroll]
 	for (int dy = -1; dy <= 1; ++dy)
@@ -1989,34 +2001,36 @@ void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		{
 			int2 PC = clamp(CenterProbe + int2(dx, dy), int2(0, 0), int2(ProbeGridSize) - 1);
 			float4 PD = ProbeWorldPosDepthTex.Load(int3(PC, 0));
-			float4 NS = ProbeNormalStateTex.Load(int3(PC, 0));
+			bhalf4 NS = bhalf4(ProbeNormalStateTex.Load(int3(PC, 0)));
 			if (PD.w <= 0.0)
 			{
 				continue;
 			}
 
-			float2 dP = float2(PC) - ProbeCoordF;
-			float SpatialW  = exp2(-0.85 * dot(dP, dP));
+			bhalf2 dP = bhalf2(float2(PC) - ProbeCoordF);
+			bhalf SpatialW  = exp2(bhalf(-0.85) * dot(dP, dP));
 			float PlaneDist = abs(dot(WorldPos - PD.xyz, WorldNorm));
-			float PlaneW    = exp2(-PlaneDist * InvPlaneScale);
-			float NormW     = pow(saturate(dot(WorldNorm, NS.xyz)), 6.0);
-			float GeoW      = PlaneW * NormW;
+			bhalf PlaneW    = exp2(bhalf(-PlaneDist * InvPlaneScale));
+			bhalf nd        = saturate(dot(WorldNormH, NS.xyz));
+			bhalf nd2       = nd * nd;
+			bhalf NormW     = nd2 * nd2 * nd2;
+			bhalf GeoW      = PlaneW * NormW;
 			if (PC.x == int(HomeTile.x) && PC.y == int(HomeTile.y))
 			{
 				HomeGeoW = GeoW;
 			}
-			float W         = SpatialW * GeoW;
+			bhalf W         = SpatialW * GeoW;
 
-			if (W > 1e-4)
+			if (W > bhalf(1e-4))
 			{
-				IrrAccum  += ProbeIrradianceTex.Load(int3(PC, 0)) * W;
+				IrrAccum  += bhalf3(ProbeIrradianceTex.Load(int3(PC, 0))) * W;
 				WeightSum += W;
 			}
 		}
 	}
 
 #if BRICKGI_ADAPTIVE_PROBES
-	if (HomeGeoW < 0.05 || WeightSum < 0.05)
+	if (HomeGeoW < bhalf(0.05) || WeightSum < bhalf(0.05))
 	{
 		uint NumUniform = ProbeGridSize.x * ProbeGridSize.y;
 		uint TileIdx    = HomeTile.y * ProbeGridSize.x + HomeTile.x;
@@ -2028,19 +2042,21 @@ void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			uint  LinearIdx = NumUniform + AdaptIdx;
 			int2  AdaptPC   = int2(LinearIdx % ProbeGridSize.x, LinearIdx / ProbeGridSize.x);
 			float4 PD       = ProbeWorldPosDepthTex.Load(int3(AdaptPC, 0));
-			float4 NS       = ProbeNormalStateTex.Load(int3(AdaptPC, 0));
+			bhalf4 NS       = bhalf4(ProbeNormalStateTex.Load(int3(AdaptPC, 0)));
 			if (PD.w > 0.0)
 			{
 				float PlaneDist = abs(dot(WorldPos - PD.xyz, WorldNorm));
-				float PlaneW    = exp2(-PlaneDist * InvPlaneScale);
-				float NormW     = pow(saturate(dot(WorldNorm, NS.xyz)), 6.0);
+				bhalf PlaneW    = exp2(bhalf(-PlaneDist * InvPlaneScale));
+				bhalf nd        = saturate(dot(WorldNormH, NS.xyz));
+				bhalf nd2       = nd * nd;
+				bhalf NormW     = nd2 * nd2 * nd2;
 				uint  PackedPx  = AdaptiveProbeScreenPosSRV[AdaptIdx];
 				float2 AdaptPx  = float2(PackedPx & 0xFFFFu, PackedPx >> 16u);
-				float2 dPx      = (float2(LocalFullPx) - AdaptPx) * (1.0 / float(SCREEN_PROBE_TILE_SIZE));
-				float W         = exp2(-0.85 * dot(dPx, dPx)) * PlaneW * NormW;
-				if (W > 1e-4)
+				bhalf2 dPx      = bhalf2((float2(LocalFullPx) - AdaptPx) * (1.0 / float(SCREEN_PROBE_TILE_SIZE)));
+				bhalf W         = exp2(bhalf(-0.85) * dot(dPx, dPx)) * PlaneW * NormW;
+				if (W > bhalf(1e-4))
 				{
-					IrrAccum  += ProbeIrradianceTex.Load(int3(AdaptPC, 0)) * W;
+					IrrAccum  += bhalf3(ProbeIrradianceTex.Load(int3(AdaptPC, 0))) * W;
 					WeightSum += W;
 				}
 			}
@@ -2048,7 +2064,7 @@ void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 #endif
 
-	if (WeightSum < 1e-3)
+	if (WeightSum < bhalf(1e-3))
 	{
 		uint2 MipSize = max(ProbeGridSize >> 1u, uint2(1, 1));
 		uint2 MipCoord = min((LocalFullPx >> (SCREEN_PROBE_TILE_SHIFT + 1u)), MipSize - 1u);
@@ -2056,17 +2072,17 @@ void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		float4 MipNS = ProbeNormalMipTex.Load(int3(MipCoord, 0));
 		if (MipPD.w > 0.0 && MipNS.w > 0.5)
 		{
-			IrrAccum  = ProbeIrradianceMipTex.Load(int3(MipCoord, 0));
-			WeightSum = 1.0;
+			IrrAccum  = bhalf3(ProbeIrradianceMipTex.Load(int3(MipCoord, 0)));
+			WeightSum = bhalf(1.0);
 		}
 		else
 		{
-			IrrAccum  = SkyAmbientColor * SkyIntensity * 3.14159265;
-			WeightSum = 1.0;
+			IrrAccum  = bhalf3(SkyAmbientColor) * bhalf(SkyIntensity * 3.14159265);
+			WeightSum = bhalf(1.0);
 		}
 	}
 
-	RWIndirectDiffuse[GIPx] = (IrrAccum / WeightSum) * IndirectIntensity;
+	RWIndirectDiffuse[GIPx] = float3((IrrAccum * rcp(WeightSum)) * bhalf(IndirectIntensity));
 }
 
 // ============================================================================
@@ -2085,11 +2101,11 @@ void TemporalDenoiseCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	uint2 LocalFullPx = min(GIPx << HalfResShift, ViewSize - 1u);
 	uint2 PixelPos    = uint2(ViewRectMinSize.xy) + LocalFullPx;
 	float DeviceZ     = SceneDepthTex.Load(int3(PixelPos, 0)).r;
-	float3 CurGI      = IndirectDiffuseTex.Load(int3(GIPx, 0));
+	bhalf3 CurGI      = bhalf3(IndirectDiffuseTex.Load(int3(GIPx, 0)));
 
 	if (DeviceZ <= 1e-6 || DebugViewMode == 2u || DebugViewMode == 5u || DebugViewMode == 6u)
 	{
-		RWIndirectHistoryOut[GIPx] = float4(CurGI, 0.0);
+		RWIndirectHistoryOut[GIPx] = float4(float3(CurGI), 0.0);
 		return;
 	}
 
@@ -2097,7 +2113,7 @@ void TemporalDenoiseCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float3 WorldPos    = ReconstructWorldPosFromPixel(PixelPos, DeviceZ);
 
 	float4 PrevClip = mul(float4(WorldPos, 1.0), WorldToPrevClip);
-	float3 FinalGI  = CurGI;
+	bhalf3 FinalGI  = CurGI;
 
 	if (PrevClip.w > 1e-4)
 	{
@@ -2114,8 +2130,8 @@ void TemporalDenoiseCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			if (PrevHist.w > 0.0 && DepthRelDiff < 0.045)
 			{
 				int Stride = (HalfResShift != 0u) ? 1 : 2;
-				float3 M1 = float3(0.0, 0.0, 0.0);
-				float3 M2 = float3(0.0, 0.0, 0.0);
+				bhalf3 M1 = bhalf3(0.0, 0.0, 0.0);
+				bhalf3 M2 = bhalf3(0.0, 0.0, 0.0);
 				[unroll]
 				for (int dy = -1; dy <= 1; ++dy)
 				{
@@ -2123,21 +2139,21 @@ void TemporalDenoiseCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 					for (int dx = -1; dx <= 1; ++dx)
 					{
 						int2 NP = clamp(int2(GIPx) + int2(dx * Stride, dy * Stride), int2(0, 0), int2(GIMapSize) - 1);
-						float3 S = IndirectDiffuseTex.Load(int3(NP, 0));
+						bhalf3 S = bhalf3(IndirectDiffuseTex.Load(int3(NP, 0)));
 						M1 += S;
 						M2 += S * S;
 					}
 				}
-				float3 Mean   = M1 * (1.0 / 9.0);
-				float3 StdDev = sqrt(max(M2 * (1.0 / 9.0) - Mean * Mean, 0.0));
-				float3 Margin = max(StdDev * 3.0, Mean * 0.50 + 0.12);
-				float3 ClampedHist = clamp(PrevHist.rgb, max(Mean - Margin, 0.0), Mean + Margin);
-				FinalGI = lerp(ClampedHist, CurGI, saturate(TemporalAlpha));
+				bhalf3 Mean   = M1 * bhalf(1.0 / 9.0);
+				bhalf3 StdDev = sqrt(max(M2 * bhalf(1.0 / 9.0) - Mean * Mean, bhalf3(0.0, 0.0, 0.0)));
+				bhalf3 Margin = max(StdDev * bhalf(3.0), Mean * bhalf(0.50) + bhalf(0.12));
+				bhalf3 ClampedHist = clamp(bhalf3(PrevHist.rgb), max(Mean - Margin, bhalf3(0.0, 0.0, 0.0)), Mean + Margin);
+				FinalGI = lerp(ClampedHist, CurGI, saturate(bhalf(TemporalAlpha)));
 			}
 		}
 	}
 
-	RWIndirectHistoryOut[GIPx] = float4(FinalGI, LinearDepth);
+	RWIndirectHistoryOut[GIPx] = float4(float3(FinalGI), LinearDepth);
 }
 
 // ============================================================================
@@ -2203,22 +2219,22 @@ float4 BrickGICompositePS(
 		return float4(ProbeRadianceAtlasTex.Load(int3(ProbePx, 0)), 1.0);
 	}
 
-	float3 IndirectIrradiance;
+	bhalf3 IndirectIrradiance;
 #if BRICKGI_HALF_RES
 	if (DebugViewMode == 2u || DebugViewMode == 5u || DebugViewMode == 6u)
 	{
 		uint2 HalfPx = min(LocalPx >> 1u, GIMapSize - 1u);
-		IndirectIrradiance = PrevIndirectHistoryTex.Load(int3(HalfPx, 0)).rgb;
+		IndirectIrradiance = bhalf3(PrevIndirectHistoryTex.Load(int3(HalfPx, 0)).rgb);
 	}
 	else
 	{
-		// Branchless 4-tap depth-bilateral upsample (Apple AGX Metal Fragment LLVM safe, zero nested loops/pow)
+		// Branchless FP16 4-tap depth-bilateral upsample (Apple AGX Metal Fragment LLVM safe, zero nested loops/pow)
 		float FullDepth    = ConvertDeviceZToLinear(DeviceZ);
 		float InvFullDepth = rcp(max(FullDepth, 10.0));
 
 		float2 HalfCoordF = float2(LocalPx) * 0.5;
 		int2   BaseH      = int2(floor(HalfCoordF));
-		float2 Frac       = HalfCoordF - float2(BaseH);
+		bhalf2 Frac       = bhalf2(HalfCoordF - float2(BaseH));
 		int2   MaxH       = int2(GIMapSize) - 1;
 
 		int2 H00 = clamp(BaseH + int2(0, 0), int2(0, 0), MaxH);
@@ -2231,34 +2247,36 @@ float4 BrickGICompositePS(
 		float4 S01 = PrevIndirectHistoryTex.Load(int3(H01, 0));
 		float4 S11 = PrevIndirectHistoryTex.Load(int3(H11, 0));
 
-		// Fast rational depth-bilateral weight (replaces 4x exp2 with FMA+RCP, matching 0.5 cutoff at 2.5% depth diff)
-		float D00 = (FullDepth - S00.w) * InvFullDepth;
-		float D10 = (FullDepth - S10.w) * InvFullDepth;
-		float D01 = (FullDepth - S01.w) * InvFullDepth;
-		float D11 = (FullDepth - S11.w) * InvFullDepth;
+		// Fast FP16 rational depth-bilateral weight (matching 0.5 cutoff at 2.5% depth diff)
+		bhalf D00 = bhalf(clamp((FullDepth - S00.w) * InvFullDepth, -4.0, 4.0));
+		bhalf D10 = bhalf(clamp((FullDepth - S10.w) * InvFullDepth, -4.0, 4.0));
+		bhalf D01 = bhalf(clamp((FullDepth - S01.w) * InvFullDepth, -4.0, 4.0));
+		bhalf D11 = bhalf(clamp((FullDepth - S11.w) * InvFullDepth, -4.0, 4.0));
 
-		float W00 = (S00.w > 0.0 ? 1.0 : 0.0) * max((1.0 - Frac.x) * (1.0 - Frac.y), 0.05) * rcp(1.0 + D00 * D00 * 1600.0);
-		float W10 = (S10.w > 0.0 ? 1.0 : 0.0) * max(       Frac.x  * (1.0 - Frac.y), 0.05) * rcp(1.0 + D10 * D10 * 1600.0);
-		float W01 = (S01.w > 0.0 ? 1.0 : 0.0) * max((1.0 - Frac.x) *        Frac.y , 0.05) * rcp(1.0 + D01 * D01 * 1600.0);
-		float W11 = (S11.w > 0.0 ? 1.0 : 0.0) * max(       Frac.x  *        Frac.y , 0.05) * rcp(1.0 + D11 * D11 * 1600.0);
+		bhalf OneMinusX = bhalf(1.0) - Frac.x;
+		bhalf OneMinusY = bhalf(1.0) - Frac.y;
+		bhalf W00 = (S00.w > 0.0 ? bhalf(1.0) : bhalf(0.0)) * max(OneMinusX * OneMinusY, bhalf(0.05)) * rcp(bhalf(1.0) + D00 * D00 * bhalf(1600.0));
+		bhalf W10 = (S10.w > 0.0 ? bhalf(1.0) : bhalf(0.0)) * max(Frac.x    * OneMinusY, bhalf(0.05)) * rcp(bhalf(1.0) + D10 * D10 * bhalf(1600.0));
+		bhalf W01 = (S01.w > 0.0 ? bhalf(1.0) : bhalf(0.0)) * max(OneMinusX * Frac.y   , bhalf(0.05)) * rcp(bhalf(1.0) + D01 * D01 * bhalf(1600.0));
+		bhalf W11 = (S11.w > 0.0 ? bhalf(1.0) : bhalf(0.0)) * max(Frac.x    * Frac.y   , bhalf(0.05)) * rcp(bhalf(1.0) + D11 * D11 * bhalf(1600.0));
 
-		float WSum = W00 + W10 + W01 + W11;
-		IndirectIrradiance = (WSum > 1e-5)
-			? ((S00.rgb * W00 + S10.rgb * W10 + S01.rgb * W01 + S11.rgb * W11) * rcp(WSum))
-			: S00.rgb;
+		bhalf WSum = W00 + W10 + W01 + W11;
+		IndirectIrradiance = (WSum > bhalf(1e-4))
+			? ((bhalf3(S00.rgb) * W00 + bhalf3(S10.rgb) * W10 + bhalf3(S01.rgb) * W01 + bhalf3(S11.rgb) * W11) * rcp(WSum))
+			: bhalf3(S00.rgb);
 	}
 #else
-	IndirectIrradiance = PrevIndirectHistoryTex.Load(int3(LocalPx, 0)).rgb;
+	IndirectIrradiance = bhalf3(PrevIndirectHistoryTex.Load(int3(LocalPx, 0)).rgb);
 #endif
 
 	if (DebugViewMode == 1u || DebugViewMode == 2u || DebugViewMode == 5u || DebugViewMode == 6u)
 	{
-		return float4(IndirectIrradiance, 1.0);
+		return float4(float3(IndirectIrradiance), 1.0);
 	}
 
 	// Physical Lambertian Indirect Diffuse: L_o = (Albedo / PI) * E_indirect
 	// Added directly onto SceneColorTarget via hardware additive blend (zero SceneColorCopy!)
-	float3 Albedo = ReadSceneAlbedo(PixelPos);
-	float3 IndirectDiffuse = (Albedo * (1.0 / 3.14159265)) * IndirectIrradiance;
-	return float4(IndirectDiffuse, 0.0);
+	bhalf3 Albedo = bhalf3(ReadSceneAlbedo(PixelPos));
+	bhalf3 IndirectDiffuse = (Albedo * bhalf(1.0 / 3.14159265)) * IndirectIrradiance;
+	return float4(float3(IndirectDiffuse), 0.0);
 }

@@ -5,7 +5,19 @@
 #include "ShaderParameterStruct.h"
 #include "ShaderPermutation.h"
 #include "RenderGraphUtils.h"
+#include "ShaderCompilerCore.h"
+#include "DataDrivenShaderPlatformInfo.h"
 #include "BrickGITypes.h"
+
+inline void ConfigureBrickGIFP16Environment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+{
+	if (IsMetalPlatform(Parameters.Platform) ||
+		FDataDrivenShaderPlatformInfo::GetSupportsRealTypes(Parameters.Platform) == ERHIFeatureSupport::RuntimeGuaranteed)
+	{
+		OutEnvironment.CompilerFlags.Add(CFLAG_AllowRealTypes);
+	}
+	OutEnvironment.FullPrecisionInPS = false;
+}
 
 class FBrickVoxelizeTrianglesCS : public FGlobalShader
 {
@@ -226,6 +238,11 @@ public:
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		ConfigureBrickGIFP16Environment(Parameters, OutEnvironment);
+	}
 };
 
 class FBrickRadiosityCS : public FGlobalShader
@@ -263,6 +280,11 @@ public:
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		ConfigureBrickGIFP16Environment(Parameters, OutEnvironment);
+	}
 };
 
 class FBrickRadiosityScatterCS : public FGlobalShader
@@ -407,6 +429,11 @@ public:
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		ConfigureBrickGIFP16Environment(Parameters, OutEnvironment);
+	}
 };
 
 class FTraceScreenProbesHDDACS : public FGlobalShader
@@ -471,6 +498,11 @@ public:
 		if (bUniform && (bL1SH || bOcta)) return false;
 		if (bHalfRays && (bOcta || bUniform)) return false;
 		return true;
+	}
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		ConfigureBrickGIFP16Environment(Parameters, OutEnvironment);
 	}
 };
 
@@ -554,6 +586,11 @@ public:
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		ConfigureBrickGIFP16Environment(Parameters, OutEnvironment);
+	}
 };
 
 class FBuildScreenProbeMipmapCS : public FGlobalShader
@@ -582,6 +619,11 @@ public:
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		ConfigureBrickGIFP16Environment(Parameters, OutEnvironment);
+	}
 };
 
 class FIntegrateScreenProbesCS : public FGlobalShader
@@ -648,6 +690,11 @@ public:
 		if (bOctaStoch && !bOcta) return false;
 		return true;
 	}
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		ConfigureBrickGIFP16Environment(Parameters, OutEnvironment);
+	}
 };
 
 class FTemporalDenoiseCS : public FGlobalShader
@@ -673,6 +720,11 @@ public:
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		ConfigureBrickGIFP16Environment(Parameters, OutEnvironment);
+	}
 };
 
 class FBrickGICompositeVS : public FGlobalShader
@@ -728,5 +780,10 @@ public:
 	{
 		FPermutationDomain Perm(Parameters.PermutationId);
 		return !(Perm.Get<FUseL1SHDim>() && Perm.Get<FUseOctaDim>());
+	}
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		ConfigureBrickGIFP16Environment(Parameters, OutEnvironment);
 	}
 };

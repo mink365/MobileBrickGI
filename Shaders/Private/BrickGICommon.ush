@@ -4,6 +4,26 @@
 // Mobile BrickGI Common Definitions (SIGGRAPH 2024 SmartGI / BrickGI Spec)
 // ============================================================================
 
+// Native FP16 arithmetic types for Apple AGX & mobile GPUs (2x FP16 ALU throughput, 0.5x register footprint).
+// Uses native `half` when PLATFORM_SUPPORTS_REAL_TYPES is enabled (Metal Shader Converter / SM6),
+// or `min16float` on Metal SPIR-V ES3_1 (compiled with bEnable16bitTypes=true -> native MSL `half`).
+#if PLATFORM_SUPPORTS_REAL_TYPES
+	#define bhalf  half
+	#define bhalf2 half2
+	#define bhalf3 half3
+	#define bhalf4 half4
+#elif COMPILER_METAL || METAL_ES3_1_PROFILE || ES3_1_PROFILE || VULKAN_PROFILE_SM5
+	#define bhalf  min16float
+	#define bhalf2 min16float2
+	#define bhalf3 min16float3
+	#define bhalf4 min16float4
+#else
+	#define bhalf  float
+	#define bhalf2 float2
+	#define bhalf3 float3
+	#define bhalf4 float4
+#endif
+
 #define BRICK_VOXEL_DIM         8u
 #define BRICK_GROUP_DIM         4u
 #define WORLD_GROUPS_XY         32u
@@ -114,6 +134,23 @@ float3 UnpackNormalU32(uint p)
 	float3 n = UnpackRGBA8(p).xyz * 2.0 - 1.0;
 	float lenSq = dot(n, n);
 	return (lenSq > 1e-6) ? (n * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
+}
+
+bhalf4 UnpackRGBA8Half(uint p)
+{
+	return bhalf4(
+		bhalf( p        & 0xFFu),
+		bhalf((p >> 8u) & 0xFFu),
+		bhalf((p >> 16u)& 0xFFu),
+		bhalf((p >> 24u)& 0xFFu)
+	) * bhalf(1.0 / 255.0);
+}
+
+bhalf3 UnpackNormalU32Half(uint p)
+{
+	bhalf3 n = UnpackRGBA8Half(p).xyz * bhalf(2.0) - bhalf(1.0);
+	bhalf lenSq = dot(n, n);
+	return (lenSq > bhalf(1e-4)) ? (n * rsqrt(lenSq)) : bhalf3(0.0, 0.0, 1.0);
 }
 
 // SIGGRAPH 2024 p.11: 32-bit BrickMappingAtlas layout:
