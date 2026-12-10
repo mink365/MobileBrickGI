@@ -2,6 +2,7 @@
 #include "MobileBrickGI.h"
 #include "BrickGIViewExtension.h"
 #include "Engine/World.h"
+#include "Misc/Crc.h"
 #include "Engine/StaticMesh.h"
 #include "StaticMeshResources.h"
 #include "Components/StaticMeshComponent.h"
@@ -119,6 +120,22 @@ TAutoConsoleVariable<int32> CVarBrickGILightingUpdateInterval(
 TAutoConsoleVariable<int32> CVarBrickGITileComposite(
 	TEXT("r.BrickGI.TileComposite"), 0,
 	TEXT("Engine TBDR merge (opt-in, requires engine hook): 0=standalone BrickGIComposite pass, 1=merge BrickGIComposite into Mobile Deferred LightingAndFog tile RenderPass."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGICompositeSkyCull(
+	TEXT("r.BrickGI.CompositeSkyCull"), 1,
+	TEXT("TileComposite=1 only: 0=full-screen BrickGIComposite (no depth test), 1=hardware Early-Z cull of sky pixels (DeviceZ <= 1e-6) against the read-only LightingAndFog depth attachment."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIAdaptiveLightingInterval(
+	TEXT("r.BrickGI.AdaptiveLightingInterval"), 1,
+	TEXT("When the camera is static AND no brick was newly voxelized, multiply LightingUpdateInterval by this factor (radiosity converges slower but the 2.0 ms LightingInjection pass runs less often). 1=off."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIStaticCameraFrames(
+	TEXT("r.BrickGI.StaticCameraFrames"), 24,
+	TEXT("Frames without camera movement before the renderer is treated as static for r.BrickGI.AdaptiveLightingInterval."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIAdaptiveChangeHoldUpdates(
+	TEXT("r.BrickGI.AdaptiveChangeHoldUpdates"), 30,
+	TEXT("After a geometry (re-voxelize/clear) or light/sky change, keep the normal relight interval until every active brick got this many more round-robin updates (30 = matches baseline convergence in -BrickGIAdaptiveDynTest). 0 = camera-only gate (legacy)."), ECVF_RenderThreadSafe);
 
 void UBrickGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
@@ -827,6 +844,25 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 
 	const FVector3f CamPos = GetCameraWorldPos();
 	const FVector3f CamForward = GetCameraForward();
+
+	// Static-camera detection for r.BrickGI.AdaptiveLightingInterval: a static view keeps accumulating radiosity
+	// bounces that are already converged, so the 2.0 ms LightingInjection pass can run less often without any
+	// visible change once the bounce energy has settled.
+	{
+		const bool bCamMoved = (CamPos - LastStaticCamPos).SizeSquared() > FMath::Square(1.0f)
+			|| FVector3f::DotProduct(CamForward, LastStaticCamForward) < 0.9995f;
+		if (bCamMoved)
+		{
+			LastStaticCamPos = CamPos;
+			LastStaticCamForward = CamForward;
+			StaticCameraFrames = 0;
+		}
+		else
+		{
+			StaticCameraFrames = FMath::Min(StaticCameraFrames + 1, 1 << 20);
+		}
+	}
+
 	const FIntVector3 CamBrick = WorldToGlobalBrick(CamPos);
 	const FIntVector3 DesiredMinBrick(
 		CamBrick.X - BrickGIConstants::WorldBricksXY / 2,
@@ -1173,6 +1209,43 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 	Upload->TotalActiveBricks = BrickAllocator.GetAllocatedCount();
 	Upload->TotalAllocatedPages = VisFacesAllocator.GetAllocatedCount();
 	Upload->PendingCandidateBricks = CandidateBricks.Num();
+
+	// Scene-static gate for r.BrickGI.AdaptiveLightingInterval. Stretching the steady-state relight interval is only
+	// invisible once the bounce energy has converged, so any change that perturbs it (geometry re-voxelized/cleared,
+	// light added/removed/moved/recoloured, sky colour change) starts a hold period sized to let every active brick
+	// receive HoldUpdates more round-robin updates at the normal interval (multi-bounce + probe temporal filtering need ~30 updates to match the baseline curve on device-class scenes, measured with -BrickGIAdaptiveDynTest).
+	{
+		uint32 LightsHash = FCrc::MemCrc32(Upload->Lights.GetData(), Upload->Lights.Num() * sizeof(FBrickGILightGPU));
+		LightsHash = FCrc::MemCrc32(&Upload->SkyAmbientColor, sizeof(FLinearColor), LightsHash);
+		const bool bLightsChanged = !bHasLightsHash || (LightsHash != LastLightsHash);
+		LastLightsHash = LightsHash;
+		bHasLightsHash = true;
+		const bool bGeometryChanged = !Upload->BricksToVoxelize.IsEmpty() || !Upload->BricksToClear.IsEmpty() || Upload->bResetAll;
+
+		const int32 HoldUpdates = FMath::Max(0, CVarBrickGIAdaptiveChangeHoldUpdates.GetValueOnGameThread());
+		if (HoldUpdates > 0 && (bLightsChanged || bGeometryChanged))
+		{
+			const int32 BricksPerUpdate = FMath::Max(1, CVarBrickGILightingBricksPerFrame.GetValueOnGameThread());
+			const int32 RoundRobinUpdates = FMath::DivideAndRoundUp(FMath::Max(1, Upload->TotalActiveBricks), BricksPerUpdate);
+			const int32 BaseInterval = FMath::Max(1, CVarBrickGILightingUpdateInterval.GetValueOnGameThread());
+			ChangeHoldFrames = HoldUpdates * RoundRobinUpdates * BaseInterval;
+			LastChangeReason = bGeometryChanged ? TEXT("geometry") : TEXT("lights");
+		}
+		else if (ChangeHoldFrames > 0)
+		{
+			--ChangeHoldFrames;
+		}
+
+		const bool bCamStatic = (StaticCameraFrames >= FMath::Max(1, CVarBrickGIStaticCameraFrames.GetValueOnGameThread()));
+		Upload->bSceneStatic = bCamStatic && (ChangeHoldFrames == 0);
+		if (Upload->bSceneStatic != bLastSceneStatic && CVarBrickGIAdaptiveLightingInterval.GetValueOnGameThread() > 1)
+		{
+			UE_LOG(LogMobileBrickGI, Display, TEXT("AdaptiveLighting: static=%d frame=%llu (%s)"),
+				Upload->bSceneStatic ? 1 : 0, FrameCounter,
+				Upload->bSceneStatic ? TEXT("camera+scene settled") : (!bCamStatic ? TEXT("camera moved") : LastChangeReason));
+		}
+		bLastSceneStatic = Upload->bSceneStatic;
+	}
 
 	{
 		FScopeLock Lock(&UploadLock);

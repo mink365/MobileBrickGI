@@ -739,7 +739,32 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	// always runs immediately for newly voxelized bricks so zero pop-in!)
 	// ========================================================================
 	const int32 LightInterval = FMath::Max(1, CVarBrickGILightingUpdateInterval.GetValueOnRenderThread());
-	const bool bRunPeriodicLighting = bNewUploadThisFrame && ((Upload->FrameIndex % uint64(LightInterval)) == 0);
+	// Camera, geometry and lights all settled (see UBrickGISubsystem scene-static gate): bounce energy has converged,
+	// so stretch the steady-state interval instead of paying the ~2 ms LightingInjection every LightInterval frames.
+	const int32 AdaptiveMul = Upload->bSceneStatic
+		? FMath::Max(1, CVarBrickGIAdaptiveLightingInterval.GetValueOnRenderThread())
+		: 1;
+	const int32 EffectiveLightInterval = LightInterval * AdaptiveMul;
+	// Count uploads since the last injection instead of testing FrameIndex % interval: the interval changes when the
+	// camera goes static, and a modulo against a changing divisor can go arbitrarily long without ever hitting 0.
+	if (bNewUploadThisFrame)
+	{
+		++FramesSinceLightingInjection;
+	}
+	bool bRunPeriodicLighting = false;
+	if (bNewUploadThisFrame)
+	{
+		if (EffectiveLightInterval <= 1)
+		{
+			bRunPeriodicLighting = true;
+			FramesSinceLightingInjection = 0;
+		}
+		else if (FramesSinceLightingInjection >= EffectiveLightInterval)
+		{
+			bRunPeriodicLighting = true;
+			FramesSinceLightingInjection = 0;
+		}
+	}
 	if (bNewUploadThisFrame)
 	{
 		LastProcessedUploadFrame = Upload->FrameIndex;
@@ -1596,12 +1621,20 @@ void FBrickGIViewExtension::AddBrickGICompositePass(
 	CompPerm.Set<FBrickGICompositePS::FUseOctaDim>(Data.bUseOcta);
 	TShaderMapRef<FBrickGICompositePS> PS(ShaderMap, CompPerm);
 
+	// Sky cull: only in the merged LightingAndFog pass, whose depth attachment is SceneDepth (ELoad, DepthRead).
+	// VS emits Z=1e-6, so CF_DepthFarther passes exactly where the PS sky test (DeviceZ <= 1e-6) would not early-out.
+	const bool bSkyCull = bUseAdditiveBlend &&
+		OverrideRenderTargets &&
+		OverrideRenderTargets->DepthStencil.GetTexture() != nullptr &&
+		OverrideRenderTargets->DepthStencil.GetDepthStencilAccess().IsUsingDepth() &&
+		CVarBrickGICompositeSkyCull.GetValueOnRenderThread() != 0;
+
 	const FIntRect ViewRect = Data.ViewRect;
 	GraphBuilder.AddPass(
-		RDG_EVENT_NAME("BrickGIComposite"),
+		RDG_EVENT_NAME("BrickGIComposite%s", bSkyCull ? TEXT("_SkyCull") : TEXT("")),
 		Params,
 		ERDGPassFlags::Raster,
-		[VS, PS, Params, ViewRect, bUseAdditiveBlend](FRHICommandList& RHICmdList)
+		[VS, PS, Params, ViewRect, bUseAdditiveBlend, bSkyCull](FRHICommandList& RHICmdList)
 		{
 			FGraphicsPipelineStateInitializer GraphicsPSOInit;
 			RHICmdList.ApplyCachedRenderTargets(GraphicsPSOInit);
@@ -1609,7 +1642,9 @@ void FBrickGIViewExtension::AddBrickGICompositePass(
 				? TStaticBlendState<CW_RGB, BO_Add, BF_One, BF_One>::GetRHI()
 				: TStaticBlendState<>::GetRHI();
 			GraphicsPSOInit.RasterizerState = TStaticRasterizerState<>::GetRHI();
-			GraphicsPSOInit.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
+			GraphicsPSOInit.DepthStencilState = bSkyCull
+				? TStaticDepthStencilState<false, CF_DepthFarther>::GetRHI()
+				: TStaticDepthStencilState<false, CF_Always>::GetRHI();
 			GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI = GEmptyVertexDeclaration.VertexDeclarationRHI;
 			GraphicsPSOInit.BoundShaderState.VertexShaderRHI = VS.GetVertexShader();
 			GraphicsPSOInit.BoundShaderState.PixelShaderRHI = PS.GetPixelShader();

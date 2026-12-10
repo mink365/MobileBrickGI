@@ -213,6 +213,8 @@ private:
 	TSharedPtr<FBrickGIFrameUpload> ActiveUpload;
 	const UWorld* LastPoolWorld = nullptr;
 	uint64 LastProcessedUploadFrame = 0;
+	// Uploads elapsed since the last LightingInjection dispatch (drives r.BrickGI.AdaptiveLightingInterval).
+	int32 FramesSinceLightingInjection = 0;
 
 	FBrickGIGPUPool GPUPool;
 	FAutoConsoleCommand DumpStatsCmd;

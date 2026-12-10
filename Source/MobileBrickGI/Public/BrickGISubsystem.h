@@ -106,6 +106,18 @@ private:
 	mutable TMap<TWeakObjectPtr<UTexture2D>, FLinearColor> TextureAvgColorCache;
 	int32 LightingRoundRobinCursor = 0;
 
+	// Static-camera tracking (drives r.BrickGI.AdaptiveLightingInterval).
+	FVector3f LastStaticCamPos = FVector3f(FLT_MAX, FLT_MAX, FLT_MAX);
+	FVector3f LastStaticCamForward = FVector3f::ZeroVector;
+	int32 StaticCameraFrames = 0;
+
+	// Scene-change gate (lights hash + geometry changes) for r.BrickGI.AdaptiveChangeHoldUpdates.
+	uint32 LastLightsHash = 0;
+	bool bHasLightsHash = false;
+	int32 ChangeHoldFrames = 0;
+	bool bLastSceneStatic = false;
+	const TCHAR* LastChangeReason = TEXT("startup");
+
 	mutable FCriticalSection UploadLock;
 	TSharedPtr<FBrickGIFrameUpload> LatestUpload;
 };

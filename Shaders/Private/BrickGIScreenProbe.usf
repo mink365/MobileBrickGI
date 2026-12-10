@@ -2167,7 +2167,8 @@ void BrickGICompositeVS(
 	out float2 OutUV : TEXCOORD0)
 {
 	OutUV = float2((VertexId << 1u) & 2u, VertexId & 2u);
-	OutPosition = float4(OutUV * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+	// Reverse-Z: Z=1e-6 + CF_DepthFarther passes only where SceneDepth > 1e-6 (matches PS sky test); ignored when depth test is off.
+	OutPosition = float4(OutUV * float2(2.0, -2.0) + float2(-1.0, 1.0), 1e-6, 1.0);
 }
 
 // Lightweight GBuffer-only normal decode for Pixel Shader bilateral upsample (avoids heavy depth-derivative

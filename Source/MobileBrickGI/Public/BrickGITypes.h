@@ -126,6 +126,9 @@ struct FBrickGIFrameUpload
 	int32 TotalActiveBricks = 0;
 	int32 TotalAllocatedPages = 0;
 	int32 PendingCandidateBricks = 0;
+
+	// True once camera, geometry and lights have all been stable long enough that steady-state radiosity has converged.
+	bool bSceneStatic = false;
 };
 
 // Console variables exposed to runtime & benchmark commands
@@ -154,3 +157,7 @@ extern TAutoConsoleVariable<int32> CVarBrickGIUniformSampling;
 extern TAutoConsoleVariable<int32> CVarBrickGIHalfProbeRays;
 extern TAutoConsoleVariable<int32> CVarBrickGILightingUpdateInterval;
 extern TAutoConsoleVariable<int32> CVarBrickGITileComposite;
+extern TAutoConsoleVariable<int32> CVarBrickGICompositeSkyCull;
+extern TAutoConsoleVariable<int32> CVarBrickGIAdaptiveLightingInterval;
+extern TAutoConsoleVariable<int32> CVarBrickGIStaticCameraFrames;
+extern TAutoConsoleVariable<int32> CVarBrickGIAdaptiveChangeHoldUpdates;
