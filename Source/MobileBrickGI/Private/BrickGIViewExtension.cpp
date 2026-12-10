@@ -1089,7 +1089,6 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 		Params->GBufferATex = SafeGBufferA;
 		Params->RWProbeWorldPosDepth = GraphBuilder.CreateUAV(ProbeWorldPosDepth);
 		Params->RWProbeNormalState = GraphBuilder.CreateUAV(ProbeNormalState);
-		Params->RWProbeIrradiance = GraphBuilder.CreateUAV(ProbeIrradianceInit);
 		Params->ClipToWorld = ClipToWorld;
 		Params->ViewRectMinSize = ViewRectMinSize;
 		Params->InvDeviceZToWorldZTransform = InvZTransform;
@@ -1284,6 +1283,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 		Params->BrickMappingAtlas = BrickMappingAtlas;
 		Params->BrickVisFacesLighting = VisFacesLighting;
 		Params->RWProbeRadianceAtlas = GraphBuilder.CreateUAV(ProbeRadianceAtlas);
+		Params->RWProbeIrradiance = GraphBuilder.CreateUAV(ProbeIrradiance);
 		Params->RWOctaTemporal = bUseOcta ? GraphBuilder.CreateUAV(OctaTemporal) : nullptr;
 		Params->RWProbeSH_R = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSH_R) : nullptr;
 		Params->RWProbeSH_G = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSH_G) : nullptr;
