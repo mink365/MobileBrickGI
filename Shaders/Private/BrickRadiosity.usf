@@ -73,6 +73,12 @@ void BrickRadiosityCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	// Push start point cleanly outside the voxel along its face direction
 	float3 RayOrigin = VoxelCenterCm + FaceDir * (VoxelSizeCm * 0.65);
 
+	bhalf3 PrevTotal  = bhalf3(BrickVisFacesLightingPrev.Load(int3(Texel, 0)));
+	bhalf  PrevEnergy = max(PrevTotal.r, max(PrevTotal.g, PrevTotal.b));
+	bhalf3 PrevBounce = max(PrevTotal - bhalf3(Direct), bhalf3(0.0, 0.0, 0.0));
+	float  PrevBounceLum = dot(float3(PrevBounce), float3(0.2126, 0.7152, 0.0722));
+	float  RaySoftKnee   = (PrevEnergy < bhalf(1e-4)) ? 8.0 : max(PrevBounceLum * 4.0 + 2.0, 3.5);
+
 	bhalf3 RadianceSum = bhalf3(0.0, 0.0, 0.0);
 	bhalf3 SkyRadiance = bhalf3(SkyAmbientColor) * bhalf(SkyIntensity);
 	uint BaseHash = BrickGIHash((Texel.x * 1973u) ^ (Texel.y * 9277u));
@@ -106,7 +112,16 @@ void BrickRadiosityCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		{
 			if (Hit.VisFaceTexel.x < VISFACES_ATLAS_SIZE)
 			{
-				RadianceSum += bhalf3(BrickVisFacesLightingPrev.Load(int3(Hit.VisFaceTexel, 0)));
+				float3 HitRad = BrickVisFacesLightingPrev.Load(int3(Hit.VisFaceTexel, 0));
+				// Hue-preserving per-ray firefly soft-clamp prevents 16-ray boiling from small high-HDR emissives
+				float HitLum = dot(HitRad, float3(0.2126, 0.7152, 0.0722));
+				if (HitLum > RaySoftKnee)
+				{
+					float Excess = (HitLum - RaySoftKnee) / RaySoftKnee;
+					float ClampedLum = RaySoftKnee * (1.0 + Excess / (1.0 + Excess));
+					HitRad *= (ClampedLum / HitLum);
+				}
+				RadianceSum += bhalf3(HitRad);
 			}
 		}
 		else
@@ -119,13 +134,20 @@ void BrickRadiosityCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	// Cosine-weighted PDF cancels PI/NdotL -> Radiance integral = (Albedo) * Avg(L_i)
 	// Clamp bounce reflectance slightly below 0.92 for energy stability
 	bhalf3 BounceRadiance = min(Albedo, bhalf3(0.92, 0.92, 0.92)) * (RadianceSum * rcp(bhalf(NumRadiosityRays)));
+	if (PrevEnergy >= bhalf(1e-4))
+	{
+		float BounceLum = dot(float3(BounceRadiance), float3(0.2126, 0.7152, 0.0722));
+		float MaxBounceLum = max(PrevBounceLum * 1.8 + 0.25, 0.85);
+		if (BounceLum > MaxBounceLum)
+		{
+			BounceRadiance *= bhalf(MaxBounceLum / BounceLum);
+		}
+	}
 	bhalf3 NewTotal = bhalf3(Direct) + BounceRadiance;
 
-	bhalf3 PrevTotal = bhalf3(BrickVisFacesLightingPrev.Load(int3(Texel, 0)));
-	// Instant init on first lighting pass; balanced alpha (0.22) tracks dynamic lights/doors smoothly
-	// while 4x4 stratified R2 rays + downstream Probe/Pixel temporal filters guarantee zero flicker.
-	bhalf PrevEnergy = max(PrevTotal.r, max(PrevTotal.g, PrevTotal.b));
-	bhalf BlendAlpha = (PrevEnergy < bhalf(1e-4)) ? bhalf(1.0) : bhalf(0.22);
+	// Instant init on first lighting pass; calm alpha (0.08) prevents two-stage radiosity boiling
+	// under sparse round-robin updates against high-HDR emissive / area-light sources.
+	bhalf BlendAlpha = (PrevEnergy < bhalf(1e-4)) ? bhalf(1.0) : bhalf(0.08);
 	RWLightingStagingOut[Idx] = float4(float3(lerp(PrevTotal, NewTotal, BlendAlpha)), 0.0);
 }
 

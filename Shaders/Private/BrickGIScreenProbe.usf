@@ -1071,6 +1071,25 @@ void TraceScreenProbesHDDACS(
 		RWProbeRadianceAtlas[AtlasPx] = RayRadiance;
 	}
 
+	// Per-ray hue-preserving firefly soft-clamp before SH/Octa/Scalar reduction:
+	// tames high-HDR small-solid-angle emissive spikes without dulling normal sunlit bounce.
+	{
+		float RaySoftKnee = 8.0;
+		if (NormStat.w >= 2.5)
+		{
+			float3 PrevProbeIrr = ProbeIrradianceReprojTex.Load(int3(ProbeCoord, 0));
+			float  PrevAvgRad   = dot(PrevProbeIrr, float3(0.2126, 0.7152, 0.0722)) * (1.0 / 3.14159265);
+			RaySoftKnee = max(PrevAvgRad * 4.5 + 2.0, 3.5);
+		}
+		float RayLum = dot(RayRadiance, float3(0.2126, 0.7152, 0.0722));
+		if (RayLum > RaySoftKnee)
+		{
+			float Excess     = (RayLum - RaySoftKnee) / RaySoftKnee;
+			float ClampedLum = RaySoftKnee * (1.0 + Excess / (1.0 + Excess));
+			RayRadiance *= (ClampedLum / RayLum);
+		}
+	}
+
 #if BRICKGI_L1_SH
 	bhalf3 RayRadH   = bhalf3(RayRadiance);
 	bhalf3 RayDirH   = bhalf3(RayDir);
@@ -1153,12 +1172,14 @@ void TraceScreenProbesHDDACS(
 			// Uniform scalar firefly clamp preserves exact L1/L0 direction and non-negativity!
 			bhalf NewL0Sum  = NewSH_R.x + NewSH_G.x + NewSH_B.x;
 			bhalf PrevL0Sum = PrevSH_R.x + PrevSH_G.x + PrevSH_B.x;
-			bhalf MaxAllowed = max(PrevL0Sum * bhalf(2.5) + bhalf(0.75), bhalf(2.25));
+			bhalf MaxAllowed = max(PrevL0Sum * bhalf(1.8) + bhalf(0.25), bhalf(0.85));
 			bhalf ClampScale = (NewL0Sum > bhalf(1e-4)) ? min(bhalf(1.0), MaxAllowed * rcp(NewL0Sum)) : bhalf(1.0);
 
-			OutSH_R = lerp(PrevSH_R, NewSH_R * ClampScale, bhalf(0.14));
-			OutSH_G = lerp(PrevSH_G, NewSH_G * ClampScale, bhalf(0.14));
-			OutSH_B = lerp(PrevSH_B, NewSH_B * ClampScale, bhalf(0.14));
+			// Separate L0 vs L1 temporal damping stabilizes Geomerics directional lobe against emissive jitter
+			const bhalf4 SHAlpha = bhalf4(bhalf(0.09), bhalf(0.06), bhalf(0.06), bhalf(0.06));
+			OutSH_R = lerp(PrevSH_R, NewSH_R * ClampScale, SHAlpha);
+			OutSH_G = lerp(PrevSH_G, NewSH_G * ClampScale, SHAlpha);
+			OutSH_B = lerp(PrevSH_B, NewSH_B * ClampScale, SHAlpha);
 		}
 
 		RWProbeSH_R[ProbeCoord] = float4(OutSH_R);
@@ -1220,8 +1241,11 @@ void TraceScreenProbesHDDACS(
 	if (NormStat.w >= 2.5)
 	{
 		float3 PrevCellIrr = OctaReprojTex.Load(int3(AtlasPx, 0));
-		float3 SafeNew = min(NewCellIrr, max(PrevCellIrr * 2.5 + 0.5, float3(1.5, 1.5, 1.5)));
-		OutCellIrr = lerp(PrevCellIrr, SafeNew, saturate(OctaTemporalAlpha));
+		float  NewLum  = dot(NewCellIrr,  float3(0.2126, 0.7152, 0.0722));
+		float  PrevLum = dot(PrevCellIrr, float3(0.2126, 0.7152, 0.0722));
+		float  MaxLum  = max(PrevLum * 1.8 + 0.20, 0.75);
+		float  Scale   = (NewLum > 1e-4) ? min(1.0, MaxLum / NewLum) : 1.0;
+		OutCellIrr = lerp(PrevCellIrr, NewCellIrr * Scale, saturate(OctaTemporalAlpha));
 	}
 	RWOctaTemporal[AtlasPx] = OutCellIrr;
 
@@ -1252,8 +1276,11 @@ void TraceScreenProbesHDDACS(
 		if (NormStat.w >= 2.5)
 		{
 			float3 PrevIrr = ProbeIrradianceReprojTex.Load(int3(ProbeCoord, 0));
-			float3 SafeNewS = min(NewIrr, max(PrevIrr * 2.5 + 0.5, float3(1.5, 1.5, 1.5)));
-			RWProbeIrradiance[ProbeCoord] = lerp(PrevIrr, SafeNewS, saturate(OctaTemporalAlpha));
+			float  NewLumS  = dot(NewIrr,  float3(0.2126, 0.7152, 0.0722));
+			float  PrevLumS = dot(PrevIrr, float3(0.2126, 0.7152, 0.0722));
+			float  MaxLumS  = max(PrevLumS * 1.8 + 0.20, 0.75);
+			float  ScaleS   = (NewLumS > 1e-4) ? min(1.0, MaxLumS / NewLumS) : 1.0;
+			RWProbeIrradiance[ProbeCoord] = lerp(PrevIrr, NewIrr * ScaleS, saturate(OctaTemporalAlpha));
 		}
 		else
 		{
@@ -1285,8 +1312,11 @@ void TraceScreenProbesHDDACS(
 	if (NormStat.w >= 2.5)
 	{
 		float3 PrevCellIrr = OctaReprojTex.Load(int3(AtlasPx, 0));
-		float3 SafeNew = min(NewCellIrr, max(PrevCellIrr * 2.5 + 0.5, float3(1.5, 1.5, 1.5)));
-		OutCellIrr = lerp(PrevCellIrr, SafeNew, saturate(OctaTemporalAlpha));
+		float  NewLum  = dot(NewCellIrr,  float3(0.2126, 0.7152, 0.0722));
+		float  PrevLum = dot(PrevCellIrr, float3(0.2126, 0.7152, 0.0722));
+		float  MaxLum  = max(PrevLum * 1.8 + 0.20, 0.75);
+		float  Scale   = (NewLum > 1e-4) ? min(1.0, MaxLum / NewLum) : 1.0;
+		OutCellIrr = lerp(PrevCellIrr, NewCellIrr * Scale, saturate(OctaTemporalAlpha));
 	}
 	RWOctaTemporal[AtlasPx] = OutCellIrr;
 
@@ -1323,8 +1353,11 @@ void TraceScreenProbesHDDACS(
 		if (NormStat.w >= 2.5)
 		{
 			float3 PrevIrr = ProbeIrradianceReprojTex.Load(int3(ProbeCoord, 0));
-			float3 SafeNewS = min(NewIrr, max(PrevIrr * 2.5 + 0.5, float3(1.5, 1.5, 1.5)));
-			RWProbeIrradiance[ProbeCoord] = lerp(PrevIrr, SafeNewS, saturate(OctaTemporalAlpha));
+			float  NewLumS  = dot(NewIrr,  float3(0.2126, 0.7152, 0.0722));
+			float  PrevLumS = dot(PrevIrr, float3(0.2126, 0.7152, 0.0722));
+			float  MaxLumS  = max(PrevLumS * 1.8 + 0.20, 0.75);
+			float  ScaleS   = (NewLumS > 1e-4) ? min(1.0, MaxLumS / NewLumS) : 1.0;
+			RWProbeIrradiance[ProbeCoord] = lerp(PrevIrr, NewIrr * ScaleS, saturate(OctaTemporalAlpha));
 		}
 		else
 		{
@@ -1386,8 +1419,11 @@ void TraceScreenProbesHDDACS(
 		if (NormStat.w >= 2.5)
 		{
 			bhalf3 PrevIrr = bhalf3(ProbeIrradianceReprojTex.Load(int3(ProbeCoord, 0)));
-			bhalf3 SafeNew = min(NewIrr, max(PrevIrr * bhalf(2.5) + bhalf(0.5), bhalf3(1.5, 1.5, 1.5)));
-			RWProbeIrradiance[ProbeCoord] = float3(lerp(PrevIrr, SafeNew, bhalf(0.14)));
+			float  NewLumS  = dot(float3(NewIrr),  float3(0.2126, 0.7152, 0.0722));
+			float  PrevLumS = dot(float3(PrevIrr), float3(0.2126, 0.7152, 0.0722));
+			float  MaxLumS  = max(PrevLumS * 1.8 + 0.20, 0.75);
+			bhalf  ScaleS   = (NewLumS > 1e-4) ? bhalf(min(1.0, MaxLumS / NewLumS)) : bhalf(1.0);
+			RWProbeIrradiance[ProbeCoord] = float3(lerp(PrevIrr, NewIrr * ScaleS, bhalf(0.09)));
 		}
 		else
 		{
@@ -2171,21 +2207,27 @@ void IntegrateScreenProbesCS(
 				int2 LocalMax = min(int2(7, 7), int2(GIMapSize) - 1 - int2(DispatchThreadId.xy - GroupThreadId.xy));
 				bhalf3 M1 = bhalf3(0.0, 0.0, 0.0);
 				bhalf3 M2 = bhalf3(0.0, 0.0, 0.0);
+				bhalf  SampleCount = bhalf(0.0);
 				[unroll]
 				for (int dy = -1; dy <= 1; ++dy)
 				{
 					[unroll]
 					for (int dx = -1; dx <= 1; ++dx)
 					{
-						int2 LP = clamp(int2(GroupThreadId.xy) + int2(dx, dy), int2(0, 0), LocalMax);
-						bhalf3 S = GsCurGI[LP.x][LP.y];
-						M1 += S;
-						M2 += S * S;
+						int2 LP = int2(GroupThreadId.xy) + int2(dx, dy);
+						if (all(LP >= int2(0, 0)) && all(LP <= LocalMax))
+						{
+							bhalf3 S = GsCurGI[LP.x][LP.y];
+							M1 += S;
+							M2 += S * S;
+							SampleCount += bhalf(1.0);
+						}
 					}
 				}
-				bhalf3 Mean        = M1 * bhalf(1.0 / 9.0);
-				bhalf3 StdDev      = sqrt(max(M2 * bhalf(1.0 / 9.0) - Mean * Mean, bhalf3(0.0, 0.0, 0.0)));
-				bhalf3 Margin      = max(StdDev * bhalf(3.0), Mean * bhalf(0.50) + bhalf(0.12));
+				bhalf  InvCount    = rcp(max(SampleCount, bhalf(1.0)));
+				bhalf3 Mean        = M1 * InvCount;
+				bhalf3 StdDev      = sqrt(max(M2 * InvCount - Mean * Mean, bhalf3(0.0, 0.0, 0.0)));
+				bhalf3 Margin      = max(StdDev * bhalf(2.0), Mean * bhalf(0.35) + bhalf(0.03));
 				bhalf3 ClampedHist = clamp(PrevColor, max(Mean - Margin, bhalf3(0.0, 0.0, 0.0)), Mean + Margin);
 				FinalGI = lerp(ClampedHist, CurGI, saturate(bhalf(TemporalAlpha)));
 			}
