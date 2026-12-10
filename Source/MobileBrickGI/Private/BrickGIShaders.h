@@ -316,7 +316,6 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, GBufferATex)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeWorldPosDepth)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeNormalState)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWProbeIrradiance)
 		SHADER_PARAMETER(FMatrix44f, ClipToWorld)
 		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
 		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
@@ -503,6 +502,11 @@ public:
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
 		ConfigureBrickGIFP16Environment(Parameters, OutEnvironment);
+		if (FDataDrivenShaderPlatformInfo::GetSupportsWaveOperations(Parameters.Platform) == ERHIFeatureSupport::RuntimeGuaranteed)
+		{
+			OutEnvironment.CompilerFlags.Add(CFLAG_WaveOperations);
+			OutEnvironment.SetDefine(TEXT("BRICKGI_USE_WAVE_REDUCE"), 1);
+		}
 	}
 };
 
@@ -661,8 +665,12 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickMappingAtlas)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesLighting)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVisFacesNormal)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWIndirectDiffuse)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, PrevIndirectHistoryTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, PrevIndirectHistoryDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWIndirectHistoryOut)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, RWIndirectHistoryDepthOut)
 		SHADER_PARAMETER(FMatrix44f, ClipToWorld)
+		SHADER_PARAMETER(FMatrix44f, WorldToPrevClip)
 		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
 		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
@@ -677,6 +685,7 @@ public:
 		SHADER_PARAMETER(uint32, DebugViewMode)
 		SHADER_PARAMETER(uint32, FrameIndex)
 		SHADER_PARAMETER(float, IndirectIntensity)
+		SHADER_PARAMETER(float, TemporalAlpha)
 		SHADER_PARAMETER_SAMPLER(SamplerState, LinearClampSampler)
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -690,36 +699,6 @@ public:
 		if (bOctaStoch && !bOcta) return false;
 		return true;
 	}
-	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-	{
-		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
-		ConfigureBrickGIFP16Environment(Parameters, OutEnvironment);
-	}
-};
-
-class FTemporalDenoiseCS : public FGlobalShader
-{
-public:
-	DECLARE_GLOBAL_SHADER(FTemporalDenoiseCS);
-	SHADER_USE_PARAMETER_STRUCT(FTemporalDenoiseCS, FGlobalShader);
-
-	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, IndirectDiffuseTex)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, PrevIndirectHistoryTex)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWIndirectHistoryOut)
-		SHADER_PARAMETER_SAMPLER(SamplerState, LinearClampSampler)
-		SHADER_PARAMETER(FMatrix44f, ClipToWorld)
-		SHADER_PARAMETER(FMatrix44f, WorldToPrevClip)
-		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
-		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
-		SHADER_PARAMETER(FIntPoint, GIMapSize)
-		SHADER_PARAMETER(uint32, HalfResShift)
-		SHADER_PARAMETER(uint32, DebugViewMode)
-		SHADER_PARAMETER(float, TemporalAlpha)
-	END_SHADER_PARAMETER_STRUCT()
-
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
@@ -748,7 +727,8 @@ public:
 	class FUseHalfResDim : SHADER_PERMUTATION_BOOL("BRICKGI_HALF_RES");
 	class FUseL1SHDim : SHADER_PERMUTATION_BOOL("BRICKGI_L1_SH");
 	class FUseOctaDim : SHADER_PERMUTATION_BOOL("BRICKGI_OCTA");
-	using FPermutationDomain = TShaderPermutationDomain<FUseHalfResDim, FUseL1SHDim, FUseOctaDim>;
+	class FUseFastPathDim : SHADER_PERMUTATION_BOOL("BRICKGI_COMPOSITE_FAST_PATH");
+	using FPermutationDomain = TShaderPermutationDomain<FUseHalfResDim, FUseL1SHDim, FUseOctaDim, FUseFastPathDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, SceneColorTex)
@@ -756,7 +736,8 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, GBufferATex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, GBufferCTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, ProbeRadianceAtlasTex)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, PrevIndirectHistoryTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, PrevIndirectHistoryTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, PrevIndirectHistoryDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeWorldPosDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNormalStateTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, OctaFilteredTex)
@@ -779,7 +760,9 @@ public:
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
 		FPermutationDomain Perm(Parameters.PermutationId);
-		return !(Perm.Get<FUseL1SHDim>() && Perm.Get<FUseOctaDim>());
+		if (Perm.Get<FUseL1SHDim>() && Perm.Get<FUseOctaDim>()) return false;
+		if (Perm.Get<FUseFastPathDim>() && !Perm.Get<FUseHalfResDim>()) return false;
+		return true;
 	}
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{

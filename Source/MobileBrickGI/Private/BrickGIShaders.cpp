@@ -25,6 +25,5 @@ IMPLEMENT_GLOBAL_SHADER(FOctaFilterCS,                "/Plugin/MobileBrickGI/Pri
 IMPLEMENT_GLOBAL_SHADER(FFilterScreenProbesCS,        "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "FilterScreenProbesCS",        SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBuildScreenProbeMipmapCS,    "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "BuildScreenProbeMipmapCS",    SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FIntegrateScreenProbesCS,     "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "IntegrateScreenProbesCS",     SF_Compute);
-IMPLEMENT_GLOBAL_SHADER(FTemporalDenoiseCS,           "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "TemporalDenoiseCS",           SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBrickGICompositeVS,          "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "BrickGICompositeVS",          SF_Vertex);
 IMPLEMENT_GLOBAL_SHADER(FBrickGICompositePS,          "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "BrickGICompositePS",          SF_Pixel);

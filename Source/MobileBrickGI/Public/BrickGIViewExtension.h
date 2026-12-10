@@ -31,6 +31,7 @@ struct FBrickGIViewHistory
 	TRefCountPtr<IPooledRenderTarget> PrevProbeSH_B;
 	TRefCountPtr<IPooledRenderTarget> PrevOcta;
 	TRefCountPtr<IPooledRenderTarget> PrevIndirectHistory;
+	TRefCountPtr<IPooledRenderTarget> PrevIndirectHistoryDepth;
 
 	void Release()
 	{
@@ -42,6 +43,7 @@ struct FBrickGIViewHistory
 		PrevProbeSH_B.SafeRelease();
 		PrevOcta.SafeRelease();
 		PrevIndirectHistory.SafeRelease();
+		PrevIndirectHistoryDepth.SafeRelease();
 		bHasValidHistory = false;
 	}
 };
@@ -139,6 +141,7 @@ private:
 		FRDGTextureRef SafeGBufferC = nullptr;
 		FRDGTextureRef ProbeRadianceAtlas = nullptr;
 		FRDGTextureRef IndirectHistoryOut = nullptr;
+		FRDGTextureRef IndirectHistoryDepthOut = nullptr;
 		FRDGTextureRef ProbeWorldPosDepth = nullptr;
 		FRDGTextureRef ProbeNormalState = nullptr;
 		FRDGTextureRef OctaFiltered = nullptr;

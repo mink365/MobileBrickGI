@@ -35,6 +35,14 @@
 #define BRICKGI_HALF_RAYS 0
 #endif
 
+#ifndef BRICKGI_USE_WAVE_REDUCE
+#define BRICKGI_USE_WAVE_REDUCE 0
+#endif
+
+#ifndef BRICKGI_COMPOSITE_FAST_PATH
+#define BRICKGI_COMPOSITE_FAST_PATH 1
+#endif
+
 #if BRICKGI_HALF_RAYS && !BRICKGI_OCTA
 #define BRICKGI_PROBE_THREADS_Y 4
 #define BRICKGI_PROBE_RAY_COUNT 32
@@ -117,6 +125,8 @@ RWBuffer<uint> RWTileAdaptiveHeader;
 RWBuffer<uint> RWTileAdaptiveIndices;
 RWBuffer<uint> RWProbeIndirectArgs;
 
+// Active-Probe Compaction + DispatchIndirect (Fast Mobile Scalar Path)
+
 Texture2D<float4> ProbeWorldPosDepthTex;    // xyz = world pos (cm), w = linear depth (0 = sky/invalid)
 Texture2D<float4> ProbeNormalStateTex;      // xyz = world normal,   w = state (0=hole, 1=reprojected, 2=traced, 3=traced+hist)
 Texture2D<float3> ProbeRadianceAtlasTex;    // (ProbeGridSize * 8)   R11G11B10F
@@ -158,6 +168,7 @@ RWTexture2D<float4> RWProbeWorldPosDepth;
 RWTexture2D<float4> RWProbeNormalState;
 RWTexture2D<float3> RWProbeRadianceAtlas;
 RWTexture2D<float3> RWProbeIrradiance;
+RWTexture2D<float3> RWProbeIrradianceReproj;
 RWTexture2D<float3> RWProbeIrradianceFiltered;
 RWTexture2D<float3> RWProbeIrradianceMip;
 RWTexture2D<float4> RWProbeWorldPosMip;
@@ -171,11 +182,11 @@ RWTexture2D<float4> RWProbeSHFiltered_B;
 RWTexture2D<float4> RWProbeSHMip_R;
 RWTexture2D<float4> RWProbeSHMip_G;
 RWTexture2D<float4> RWProbeSHMip_B;
-RWTexture2D<float3> RWIndirectDiffuse;
 
-Texture2D<float3> IndirectDiffuseTex;
-Texture2D<float4> PrevIndirectHistoryTex;
-RWTexture2D<float4> RWIndirectHistoryOut;
+Texture2D<float3> PrevIndirectHistoryTex;
+Texture2D<float>  PrevIndirectHistoryDepthTex;
+RWTexture2D<float3> RWIndirectHistoryOut;
+RWTexture2D<float>  RWIndirectHistoryDepthOut;
 
 float ConvertDeviceZToLinear(float DeviceZ)
 {
@@ -383,7 +394,6 @@ void GenerateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		// Sky pixel -> invalid probe
 		RWProbeWorldPosDepth[ProbeCoord] = float4(0.0, 0.0, 0.0, 0.0);
 		RWProbeNormalState[ProbeCoord]   = float4(0.0, 0.0, 1.0, 0.0);
-		RWProbeIrradiance[ProbeCoord]    = float3(0.0, 0.0, 0.0);
 		return;
 	}
 
@@ -398,7 +408,6 @@ void GenerateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	RWProbeWorldPosDepth[ProbeCoord] = float4(WorldPos, LinearDepth);
 	RWProbeNormalState[ProbeCoord]   = float4(WorldNorm, bTraceNow ? 2.0 : 0.0);
-	RWProbeIrradiance[ProbeCoord]    = float3(0.0, 0.0, 0.0);
 }
 
 // ============================================================================
@@ -1063,32 +1072,54 @@ void TraceScreenProbesHDDACS(
 	}
 
 #if BRICKGI_L1_SH
-	bhalf3 RayRadH = bhalf3(RayRadiance);
-	bhalf3 RayDirH = bhalf3(RayDir);
-	SharedSH_R[GroupIndex]  = bhalf4(RayRadH.r, RayRadH.r * RayDirH);
-	SharedSH_G[GroupIndex]  = bhalf4(RayRadH.g, RayRadH.g * RayDirH);
-	SharedSH_B[GroupIndex]  = bhalf4(RayRadH.b, RayRadH.b * RayDirH);
-	SharedSteps[GroupIndex] = bhalf(Hit.StepCount);
-	GroupMemoryBarrierWithGroupSync();
-
-	[unroll]
-	for (uint stride = BRICKGI_PROBE_REDUCE_START; stride > 0u; stride >>= 1u)
+	bhalf3 RayRadH   = bhalf3(RayRadiance);
+	bhalf3 RayDirH   = bhalf3(RayDir);
+	bhalf4 LaneSH_R  = bhalf4(RayRadH.r, RayRadH.r * RayDirH);
+	bhalf4 LaneSH_G  = bhalf4(RayRadH.g, RayRadH.g * RayDirH);
+	bhalf4 LaneSH_B  = bhalf4(RayRadH.b, RayRadH.b * RayDirH);
+	bhalf  LaneSteps = bhalf(Hit.StepCount);
+	bhalf4 SumSH_R, SumSH_G, SumSH_B;
+	bhalf  SumSteps;
+#if BRICKGI_USE_WAVE_REDUCE && BRICKGI_HALF_RAYS
+	if (WaveGetLaneCount() >= 32u)
 	{
-		if (GroupIndex < stride)
-		{
-			SharedSH_R[GroupIndex]  += SharedSH_R[GroupIndex + stride];
-			SharedSH_G[GroupIndex]  += SharedSH_G[GroupIndex + stride];
-			SharedSH_B[GroupIndex]  += SharedSH_B[GroupIndex + stride];
-			SharedSteps[GroupIndex] += SharedSteps[GroupIndex + stride];
-		}
+		SumSH_R  = bhalf4(WaveActiveSum(float4(LaneSH_R)));
+		SumSH_G  = bhalf4(WaveActiveSum(float4(LaneSH_G)));
+		SumSH_B  = bhalf4(WaveActiveSum(float4(LaneSH_B)));
+		SumSteps = bhalf(WaveActiveSum(float(LaneSteps)));
+	}
+	else
+#endif
+	{
+		SharedSH_R[GroupIndex]  = LaneSH_R;
+		SharedSH_G[GroupIndex]  = LaneSH_G;
+		SharedSH_B[GroupIndex]  = LaneSH_B;
+		SharedSteps[GroupIndex] = LaneSteps;
 		GroupMemoryBarrierWithGroupSync();
+
+		[unroll]
+		for (uint stride = BRICKGI_PROBE_REDUCE_START; stride > 0u; stride >>= 1u)
+		{
+			if (GroupIndex < stride)
+			{
+				SharedSH_R[GroupIndex]  += SharedSH_R[GroupIndex + stride];
+				SharedSH_G[GroupIndex]  += SharedSH_G[GroupIndex + stride];
+				SharedSH_B[GroupIndex]  += SharedSH_B[GroupIndex + stride];
+				SharedSteps[GroupIndex] += SharedSteps[GroupIndex + stride];
+			}
+			GroupMemoryBarrierWithGroupSync();
+		}
+		SumSH_R  = SharedSH_R[0];
+		SumSH_G  = SharedSH_G[0];
+		SumSH_B  = SharedSH_B[0];
+		SumSteps = SharedSteps[0];
 	}
 
 	if (GroupIndex == 0u)
 	{
 		if (DebugViewMode == 6u)
 		{
-			bhalf AvgSteps = SharedSteps[0] * bhalf(1.0 / float(BRICKGI_PROBE_RAY_COUNT));
+			bhalf AvgSteps = SumSteps * bhalf(1.0 / float(BRICKGI_PROBE_RAY_COUNT));
 			bhalf t = saturate(AvgSteps * bhalf(1.0 / 32.0));
 			bhalf3 Heat = bhalf3(
 				saturate(t * bhalf(2.0) - bhalf(0.5)),
@@ -1105,9 +1136,9 @@ void TraceScreenProbesHDDACS(
 		// L0 = (PI/2) * avg(L_i), L1 = PI * avg(L_i * w_i)
 		const bhalf InvRayCount = bhalf(1.0 / float(BRICKGI_PROBE_RAY_COUNT));
 		const bhalf4 SHScale = bhalf4(bhalf(3.14159265 * 0.5) * InvRayCount, bhalf(3.14159265) * InvRayCount, bhalf(3.14159265) * InvRayCount, bhalf(3.14159265) * InvRayCount);
-		bhalf4 NewSH_R = SharedSH_R[0] * SHScale;
-		bhalf4 NewSH_G = SharedSH_G[0] * SHScale;
-		bhalf4 NewSH_B = SharedSH_B[0] * SHScale;
+		bhalf4 NewSH_R = SumSH_R * SHScale;
+		bhalf4 NewSH_G = SumSH_G * SHScale;
+		bhalf4 NewSH_B = SumSH_B * SHScale;
 
 		bhalf4 OutSH_R = NewSH_R;
 		bhalf4 OutSH_G = NewSH_G;
@@ -1303,27 +1334,39 @@ void TraceScreenProbesHDDACS(
 #endif
 #else
 #if BRICKGI_UNIFORM
-	SharedIrradiance[GroupIndex] = bhalf4(bhalf3(RayRadiance) * bhalf(dot(RayDir, WorldNorm)), bhalf(Hit.StepCount));
+	bhalf4 LaneIrr = bhalf4(bhalf3(RayRadiance) * bhalf(dot(RayDir, WorldNorm)), bhalf(Hit.StepCount));
 #else
-	SharedIrradiance[GroupIndex] = bhalf4(bhalf3(RayRadiance), bhalf(Hit.StepCount));
+	bhalf4 LaneIrr = bhalf4(bhalf3(RayRadiance), bhalf(Hit.StepCount));
 #endif
-	GroupMemoryBarrierWithGroupSync();
-
-	[unroll]
-	for (uint stride = BRICKGI_PROBE_REDUCE_START; stride > 0u; stride >>= 1u)
+	bhalf4 SumIrr;
+#if BRICKGI_USE_WAVE_REDUCE && BRICKGI_HALF_RAYS
+	if (WaveGetLaneCount() >= 32u)
 	{
-		if (GroupIndex < stride)
-		{
-			SharedIrradiance[GroupIndex] += SharedIrradiance[GroupIndex + stride];
-		}
+		SumIrr = bhalf4(WaveActiveSum(float4(LaneIrr)));
+	}
+	else
+#endif
+	{
+		SharedIrradiance[GroupIndex] = LaneIrr;
 		GroupMemoryBarrierWithGroupSync();
+
+		[unroll]
+		for (uint stride = BRICKGI_PROBE_REDUCE_START; stride > 0u; stride >>= 1u)
+		{
+			if (GroupIndex < stride)
+			{
+				SharedIrradiance[GroupIndex] += SharedIrradiance[GroupIndex + stride];
+			}
+			GroupMemoryBarrierWithGroupSync();
+		}
+		SumIrr = SharedIrradiance[0];
 	}
 
 	if (GroupIndex == 0u)
 	{
 		if (DebugViewMode == 6u)
 		{
-			bhalf AvgSteps = SharedIrradiance[0].w * bhalf(1.0 / float(BRICKGI_PROBE_RAY_COUNT));
+			bhalf AvgSteps = SumIrr.w * bhalf(1.0 / float(BRICKGI_PROBE_RAY_COUNT));
 			bhalf t = saturate(AvgSteps * bhalf(1.0 / 32.0));
 			bhalf3 Heat = bhalf3(
 				saturate(t * bhalf(2.0) - bhalf(0.5)),
@@ -1333,7 +1376,7 @@ void TraceScreenProbesHDDACS(
 			return;
 		}
 
-		bhalf3 AvgRadiance = SharedIrradiance[0].rgb * bhalf(1.0 / float(BRICKGI_PROBE_RAY_COUNT));
+		bhalf3 AvgRadiance = SumIrr.rgb * bhalf(1.0 / float(BRICKGI_PROBE_RAY_COUNT));
 #if BRICKGI_UNIFORM
 		bhalf3 NewIrr = AvgRadiance * bhalf(6.2831853);
 #else
@@ -1535,31 +1578,12 @@ void BuildScreenProbeMipmapCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 }
 
 // ============================================================================
-// Pass 5: IntegrateScreenProbesCS (Full-Res or Half-Res -75% px + L1 SH Eval)
+// Pass 5+6 Fused: IntegrateScreenProbesCS + TemporalDenoise (2 UAVs: R11G11B10F + R16F)
+// Eliminates IndirectDiffuse intermediate texture + DRAM round-trip; 3x3 variance clamp
+// reads directly from groupshared GsCurGI[8][8] with strict uniform barrier control flow.
 // ============================================================================
-[numthreads(8, 8, 1)]
-void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, float LinearDepth, float3 WorldPos, float3 WorldNorm)
 {
-	uint2 GIPx = DispatchThreadId.xy;
-	if (any(GIPx >= GIMapSize))
-	{
-		return;
-	}
-
-	uint2 ViewSize    = uint2(ViewRectMinSize.zw);
-	uint2 LocalFullPx = min(GIPx << HalfResShift, ViewSize - 1u);
-	uint2 PixelPos    = uint2(ViewRectMinSize.xy) + LocalFullPx;
-	float DeviceZ     = SceneDepthTex.Load(int3(PixelPos, 0)).r;
-	if (DeviceZ <= 1e-6)
-	{
-		RWIndirectDiffuse[GIPx] = float3(0.0, 0.0, 0.0);
-		return;
-	}
-
-	float  LinearDepth = ConvertDeviceZToLinear(DeviceZ);
-	float3 WorldPos    = ReconstructWorldPosFromPixel(PixelPos, DeviceZ);
-	float3 WorldNorm   = DecodeSceneWorldNormal(PixelPos, DeviceZ, WorldPos);
-
 	// Debug view 2 / 5: Direct Voxel 6-Face Lighting / Normal visualization
 	if (DebugViewMode == 2u || DebugViewMode == 5u)
 	{
@@ -1598,8 +1622,7 @@ void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 				}
 			}
 		}
-		RWIndirectDiffuse[GIPx] = DebugCol;
-		return;
+		return bhalf3(DebugCol);
 	}
 
 	float2 ProbeCoordF = (float2(LocalFullPx) + 0.5) * (1.0 / float(SCREEN_PROBE_TILE_SIZE)) - 0.5;
@@ -1867,8 +1890,7 @@ void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 #endif
 
-		RWIndirectDiffuse[GIPx] = FinalIrr * IndirectIntensity;
-		return;
+		return bhalf3(FinalIrr * IndirectIntensity);
 	}
 #endif
 
@@ -1982,8 +2004,7 @@ void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			}
 		}
 
-		RWIndirectDiffuse[GIPx] = float3(FinalIrr * bhalf(IndirectIntensity));
-		return;
+		return FinalIrr * bhalf(IndirectIntensity);
 	}
 #endif
 
@@ -2082,36 +2103,53 @@ void IntegrateScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 	}
 
-	RWIndirectDiffuse[GIPx] = float3((IrrAccum * rcp(WeightSum)) * bhalf(IndirectIntensity));
+	return (IrrAccum * rcp(WeightSum)) * bhalf(IndirectIntensity);
 }
 
-// ============================================================================
-// Pass 6: TemporalDenoiseCS (Full-Res or Half-Res with exact half-texel align)
-// ============================================================================
+
+groupshared bhalf3 GsCurGI[8][8];
+
 [numthreads(8, 8, 1)]
-void TemporalDenoiseCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+void IntegrateScreenProbesCS(
+	uint3 DispatchThreadId : SV_DispatchThreadID,
+	uint3 GroupThreadId : SV_GroupThreadID)
 {
-	uint2 GIPx = DispatchThreadId.xy;
-	if (any(GIPx >= GIMapSize))
+	uint2 GIPx          = DispatchThreadId.xy;
+	bool  bInBounds     = all(GIPx < GIMapSize);
+	uint2 ViewSize      = uint2(ViewRectMinSize.zw);
+	uint2 LocalFullPx   = min(GIPx << HalfResShift, ViewSize - 1u);
+	uint2 PixelPos      = uint2(ViewRectMinSize.xy) + LocalFullPx;
+	float DeviceZ       = bInBounds ? SceneDepthTex.Load(int3(PixelPos, 0)).r : 0.0;
+	bool  bValidSurface = bInBounds && (DeviceZ > 1e-6);
+
+	bhalf3 CurGI       = bhalf3(0.0, 0.0, 0.0);
+	float  LinearDepth = 0.0;
+	float3 WorldPos    = float3(0.0, 0.0, 0.0);
+
+	if (bValidSurface)
+	{
+		LinearDepth      = ConvertDeviceZToLinear(DeviceZ);
+		WorldPos         = ReconstructWorldPosFromPixel(PixelPos, DeviceZ);
+		float3 WorldNorm = DecodeSceneWorldNormal(PixelPos, DeviceZ, WorldPos);
+		CurGI            = EvaluateScreenProbeGI(GIPx, LocalFullPx, PixelPos, LinearDepth, WorldPos, WorldNorm);
+	}
+
+	GsCurGI[GroupThreadId.x][GroupThreadId.y] = CurGI;
+	GroupMemoryBarrierWithGroupSync();
+
+	if (!bInBounds)
 	{
 		return;
 	}
 
-	uint2 ViewSize    = uint2(ViewRectMinSize.zw);
-	uint2 LocalFullPx = min(GIPx << HalfResShift, ViewSize - 1u);
-	uint2 PixelPos    = uint2(ViewRectMinSize.xy) + LocalFullPx;
-	float DeviceZ     = SceneDepthTex.Load(int3(PixelPos, 0)).r;
-	bhalf3 CurGI      = bhalf3(IndirectDiffuseTex.Load(int3(GIPx, 0)));
-
-	if (DeviceZ <= 1e-6 || DebugViewMode == 2u || DebugViewMode == 5u || DebugViewMode == 6u)
+	if (!bValidSurface || DebugViewMode == 2u || DebugViewMode == 5u || DebugViewMode == 6u)
 	{
-		RWIndirectHistoryOut[GIPx] = float4(float3(CurGI), 0.0);
+		RWIndirectHistoryOut[GIPx]      = float3(CurGI);
+		RWIndirectHistoryDepthOut[GIPx] = 0.0;
 		return;
 	}
 
-	float  LinearDepth = ConvertDeviceZToLinear(DeviceZ);
-	float3 WorldPos    = ReconstructWorldPosFromPixel(PixelPos, DeviceZ);
-
+	float ClampedDepth = min(LinearDepth, 65000.0);
 	float4 PrevClip = mul(float4(WorldPos, 1.0), WorldToPrevClip);
 	bhalf3 FinalGI  = CurGI;
 
@@ -2125,11 +2163,12 @@ void TemporalDenoiseCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			float2 PrevSampleUV = (HalfResShift != 0u)
 				? (((PrevUV * float2(ViewSize) - 0.5) * 0.5 + 0.5) / float2(GIMapSize))
 				: PrevUV;
-			float4 PrevHist = PrevIndirectHistoryTex.SampleLevel(LinearClampSampler, PrevSampleUV, 0);
-			float DepthRelDiff = abs(LinearDepth - PrevHist.w) / max(LinearDepth, 10.0);
-			if (PrevHist.w > 0.0 && DepthRelDiff < 0.045)
+			float PrevDepth    = PrevIndirectHistoryDepthTex.SampleLevel(LinearClampSampler, PrevSampleUV, 0);
+			float DepthRelDiff = abs(ClampedDepth - PrevDepth) / max(ClampedDepth, 10.0);
+			if (PrevDepth > 0.0 && DepthRelDiff < 0.045)
 			{
-				int Stride = (HalfResShift != 0u) ? 1 : 2;
+				bhalf3 PrevColor = bhalf3(PrevIndirectHistoryTex.SampleLevel(LinearClampSampler, PrevSampleUV, 0));
+				int2 LocalMax = min(int2(7, 7), int2(GIMapSize) - 1 - int2(DispatchThreadId.xy - GroupThreadId.xy));
 				bhalf3 M1 = bhalf3(0.0, 0.0, 0.0);
 				bhalf3 M2 = bhalf3(0.0, 0.0, 0.0);
 				[unroll]
@@ -2138,28 +2177,29 @@ void TemporalDenoiseCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 					[unroll]
 					for (int dx = -1; dx <= 1; ++dx)
 					{
-						int2 NP = clamp(int2(GIPx) + int2(dx * Stride, dy * Stride), int2(0, 0), int2(GIMapSize) - 1);
-						bhalf3 S = bhalf3(IndirectDiffuseTex.Load(int3(NP, 0)));
+						int2 LP = clamp(int2(GroupThreadId.xy) + int2(dx, dy), int2(0, 0), LocalMax);
+						bhalf3 S = GsCurGI[LP.x][LP.y];
 						M1 += S;
 						M2 += S * S;
 					}
 				}
-				bhalf3 Mean   = M1 * bhalf(1.0 / 9.0);
-				bhalf3 StdDev = sqrt(max(M2 * bhalf(1.0 / 9.0) - Mean * Mean, bhalf3(0.0, 0.0, 0.0)));
-				bhalf3 Margin = max(StdDev * bhalf(3.0), Mean * bhalf(0.50) + bhalf(0.12));
-				bhalf3 ClampedHist = clamp(bhalf3(PrevHist.rgb), max(Mean - Margin, bhalf3(0.0, 0.0, 0.0)), Mean + Margin);
+				bhalf3 Mean        = M1 * bhalf(1.0 / 9.0);
+				bhalf3 StdDev      = sqrt(max(M2 * bhalf(1.0 / 9.0) - Mean * Mean, bhalf3(0.0, 0.0, 0.0)));
+				bhalf3 Margin      = max(StdDev * bhalf(3.0), Mean * bhalf(0.50) + bhalf(0.12));
+				bhalf3 ClampedHist = clamp(PrevColor, max(Mean - Margin, bhalf3(0.0, 0.0, 0.0)), Mean + Margin);
 				FinalGI = lerp(ClampedHist, CurGI, saturate(bhalf(TemporalAlpha)));
 			}
 		}
 	}
 
-	RWIndirectHistoryOut[GIPx] = float4(float3(FinalGI), LinearDepth);
+	RWIndirectHistoryOut[GIPx]      = float3(FinalGI);
+	RWIndirectHistoryDepthOut[GIPx] = ClampedDepth;
 }
 
 // ============================================================================
 // Pass 7: BrickGICompositeVS / PS
-// Full-Res 2x2 Joint Depth+Normal Bilateral Upsample when BRICKGI_HALF_RES == 1
-// + optional 1-tap L1 SH full-res normal-map detail ratio when BRICKGI_L1_SH == 1
+// Half-Res 1-tap flat-region fast path (GatherRed depth check + hardware bilinear)
+// with branchless FP16 4-tap depth-bilateral fallback on geometric edges.
 // ============================================================================
 void BrickGICompositeVS(
 	uint VertexId : SV_VertexID,
@@ -2190,6 +2230,69 @@ float3 DecodeGBufferNormalSimple(uint2 PixelPos)
 	float lenSq = dot(N, N);
 	return (lenSq > 1e-4) ? (N * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
 }
+
+#if BRICKGI_HALF_RES
+bhalf3 SampleHalfResIndirectGI(uint2 LocalPx, float DeviceZ)
+{
+	if (DebugViewMode == 2u || DebugViewMode == 5u || DebugViewMode == 6u)
+	{
+		uint2 HalfPx = min(LocalPx >> 1u, GIMapSize - 1u);
+		return bhalf3(PrevIndirectHistoryTex.Load(int3(HalfPx, 0)));
+	}
+
+	float  FullDepth    = min(ConvertDeviceZToLinear(DeviceZ), 65000.0);
+	float2 HalfCoordF   = float2(LocalPx) * 0.5;
+	int2   BaseH        = int2(floor(HalfCoordF));
+	float2 InvGIMapSize = rcp(float2(GIMapSize));
+
+	// Single GatherRed fetches 2x2 half-res depths: w=(0,0), z=(1,0), x=(0,1), y=(1,1)
+	float4 D4 = PrevIndirectHistoryDepthTex.GatherRed(LinearClampSampler, (float2(BaseH) + 1.0) * InvGIMapSize);
+#if BRICKGI_COMPOSITE_FAST_PATH
+	float MinD    = min(min(D4.x, D4.y), min(D4.z, D4.w));
+	float MaxD    = max(max(D4.x, D4.y), max(D4.z, D4.w));
+	float FlatTol = FullDepth * 0.025;
+
+	// Flat-region 1-tap hardware bilinear fast path (~80-90% of pixels; Apple AGX Fragment LLVM safe)
+	if (MinD > 0.0 && (FullDepth - MinD) < FlatTol && (MaxD - FullDepth) < FlatTol)
+	{
+		return bhalf3(PrevIndirectHistoryTex.SampleLevel(
+			LinearClampSampler, (HalfCoordF + 0.5) * InvGIMapSize, 0));
+	}
+#endif
+
+	// Branchless FP16 4-tap depth-bilateral upsample on geometric discontinuities
+	float  InvFullDepth = rcp(max(FullDepth, 10.0));
+	bhalf2 Frac         = bhalf2(HalfCoordF - float2(BaseH));
+	int2   MaxH         = int2(GIMapSize) - 1;
+
+	int2 H00 = clamp(BaseH + int2(0, 0), int2(0, 0), MaxH);
+	int2 H10 = clamp(BaseH + int2(1, 0), int2(0, 0), MaxH);
+	int2 H01 = clamp(BaseH + int2(0, 1), int2(0, 0), MaxH);
+	int2 H11 = clamp(BaseH + int2(1, 1), int2(0, 0), MaxH);
+
+	bhalf3 C00 = bhalf3(PrevIndirectHistoryTex.Load(int3(H00, 0)));
+	bhalf3 C10 = bhalf3(PrevIndirectHistoryTex.Load(int3(H10, 0)));
+	bhalf3 C01 = bhalf3(PrevIndirectHistoryTex.Load(int3(H01, 0)));
+	bhalf3 C11 = bhalf3(PrevIndirectHistoryTex.Load(int3(H11, 0)));
+
+	bhalf D00 = bhalf(clamp((FullDepth - D4.w) * InvFullDepth, -4.0, 4.0));
+	bhalf D10 = bhalf(clamp((FullDepth - D4.z) * InvFullDepth, -4.0, 4.0));
+	bhalf D01 = bhalf(clamp((FullDepth - D4.x) * InvFullDepth, -4.0, 4.0));
+	bhalf D11 = bhalf(clamp((FullDepth - D4.y) * InvFullDepth, -4.0, 4.0));
+
+	bhalf OneMinusX = bhalf(1.0) - Frac.x;
+	bhalf OneMinusY = bhalf(1.0) - Frac.y;
+	bhalf W00 = (D4.w > 0.0 ? bhalf(1.0) : bhalf(0.0)) * max(OneMinusX * OneMinusY, bhalf(0.05)) * rcp(bhalf(1.0) + D00 * D00 * bhalf(1600.0));
+	bhalf W10 = (D4.z > 0.0 ? bhalf(1.0) : bhalf(0.0)) * max(Frac.x    * OneMinusY, bhalf(0.05)) * rcp(bhalf(1.0) + D10 * D10 * bhalf(1600.0));
+	bhalf W01 = (D4.x > 0.0 ? bhalf(1.0) : bhalf(0.0)) * max(OneMinusX * Frac.y   , bhalf(0.05)) * rcp(bhalf(1.0) + D01 * D01 * bhalf(1600.0));
+	bhalf W11 = (D4.y > 0.0 ? bhalf(1.0) : bhalf(0.0)) * max(Frac.x    * Frac.y   , bhalf(0.05)) * rcp(bhalf(1.0) + D11 * D11 * bhalf(1600.0));
+
+	bhalf WSum = W00 + W10 + W01 + W11;
+	return (WSum > bhalf(1e-4))
+		? ((C00 * W00 + C10 * W10 + C01 * W01 + C11 * W11) * rcp(WSum))
+		: C00;
+}
+#endif
 
 float4 BrickGICompositePS(
 	float4 SvPosition : SV_POSITION,
@@ -2222,52 +2325,9 @@ float4 BrickGICompositePS(
 
 	bhalf3 IndirectIrradiance;
 #if BRICKGI_HALF_RES
-	if (DebugViewMode == 2u || DebugViewMode == 5u || DebugViewMode == 6u)
-	{
-		uint2 HalfPx = min(LocalPx >> 1u, GIMapSize - 1u);
-		IndirectIrradiance = bhalf3(PrevIndirectHistoryTex.Load(int3(HalfPx, 0)).rgb);
-	}
-	else
-	{
-		// Branchless FP16 4-tap depth-bilateral upsample (Apple AGX Metal Fragment LLVM safe, zero nested loops/pow)
-		float FullDepth    = ConvertDeviceZToLinear(DeviceZ);
-		float InvFullDepth = rcp(max(FullDepth, 10.0));
-
-		float2 HalfCoordF = float2(LocalPx) * 0.5;
-		int2   BaseH      = int2(floor(HalfCoordF));
-		bhalf2 Frac       = bhalf2(HalfCoordF - float2(BaseH));
-		int2   MaxH       = int2(GIMapSize) - 1;
-
-		int2 H00 = clamp(BaseH + int2(0, 0), int2(0, 0), MaxH);
-		int2 H10 = clamp(BaseH + int2(1, 0), int2(0, 0), MaxH);
-		int2 H01 = clamp(BaseH + int2(0, 1), int2(0, 0), MaxH);
-		int2 H11 = clamp(BaseH + int2(1, 1), int2(0, 0), MaxH);
-
-		float4 S00 = PrevIndirectHistoryTex.Load(int3(H00, 0));
-		float4 S10 = PrevIndirectHistoryTex.Load(int3(H10, 0));
-		float4 S01 = PrevIndirectHistoryTex.Load(int3(H01, 0));
-		float4 S11 = PrevIndirectHistoryTex.Load(int3(H11, 0));
-
-		// Fast FP16 rational depth-bilateral weight (matching 0.5 cutoff at 2.5% depth diff)
-		bhalf D00 = bhalf(clamp((FullDepth - S00.w) * InvFullDepth, -4.0, 4.0));
-		bhalf D10 = bhalf(clamp((FullDepth - S10.w) * InvFullDepth, -4.0, 4.0));
-		bhalf D01 = bhalf(clamp((FullDepth - S01.w) * InvFullDepth, -4.0, 4.0));
-		bhalf D11 = bhalf(clamp((FullDepth - S11.w) * InvFullDepth, -4.0, 4.0));
-
-		bhalf OneMinusX = bhalf(1.0) - Frac.x;
-		bhalf OneMinusY = bhalf(1.0) - Frac.y;
-		bhalf W00 = (S00.w > 0.0 ? bhalf(1.0) : bhalf(0.0)) * max(OneMinusX * OneMinusY, bhalf(0.05)) * rcp(bhalf(1.0) + D00 * D00 * bhalf(1600.0));
-		bhalf W10 = (S10.w > 0.0 ? bhalf(1.0) : bhalf(0.0)) * max(Frac.x    * OneMinusY, bhalf(0.05)) * rcp(bhalf(1.0) + D10 * D10 * bhalf(1600.0));
-		bhalf W01 = (S01.w > 0.0 ? bhalf(1.0) : bhalf(0.0)) * max(OneMinusX * Frac.y   , bhalf(0.05)) * rcp(bhalf(1.0) + D01 * D01 * bhalf(1600.0));
-		bhalf W11 = (S11.w > 0.0 ? bhalf(1.0) : bhalf(0.0)) * max(Frac.x    * Frac.y   , bhalf(0.05)) * rcp(bhalf(1.0) + D11 * D11 * bhalf(1600.0));
-
-		bhalf WSum = W00 + W10 + W01 + W11;
-		IndirectIrradiance = (WSum > bhalf(1e-4))
-			? ((bhalf3(S00.rgb) * W00 + bhalf3(S10.rgb) * W10 + bhalf3(S01.rgb) * W01 + bhalf3(S11.rgb) * W11) * rcp(WSum))
-			: bhalf3(S00.rgb);
-	}
+	IndirectIrradiance = SampleHalfResIndirectGI(LocalPx, DeviceZ);
 #else
-	IndirectIrradiance = bhalf3(PrevIndirectHistoryTex.Load(int3(LocalPx, 0)).rgb);
+	IndirectIrradiance = bhalf3(PrevIndirectHistoryTex.Load(int3(LocalPx, 0)));
 #endif
 
 	if (DebugViewMode == 1u || DebugViewMode == 2u || DebugViewMode == 5u || DebugViewMode == 6u)

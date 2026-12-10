@@ -123,7 +123,12 @@ TAutoConsoleVariable<int32> CVarBrickGITileComposite(
 
 TAutoConsoleVariable<int32> CVarBrickGICompositeSkyCull(
 	TEXT("r.BrickGI.CompositeSkyCull"), 1,
-	TEXT("TileComposite=1 only: 0=full-screen BrickGIComposite (no depth test), 1=hardware Early-Z cull of sky pixels (DeviceZ <= 1e-6) against the read-only LightingAndFog depth attachment."), ECVF_RenderThreadSafe);
+	TEXT("TileComposite=1 or standalone Composite: 0=full-screen BrickGIComposite (no depth test), 1=hardware Early-Z cull of sky pixels (DeviceZ <= 1e-6)."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGICompositeFastPath(
+	TEXT("r.BrickGI.CompositeFastPath"), 1,
+	TEXT("Half-Res BrickGIComposite upsample: 0=4-tap depth-bilateral on all pixels, 1=GatherRed 1-tap bilinear fast path on flat regions + 4-tap fallback on edges."), ECVF_RenderThreadSafe);
+
 
 TAutoConsoleVariable<int32> CVarBrickGIAdaptiveLightingInterval(
 	TEXT("r.BrickGI.AdaptiveLightingInterval"), 1,

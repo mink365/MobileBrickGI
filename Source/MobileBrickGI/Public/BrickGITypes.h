@@ -158,6 +158,7 @@ extern TAutoConsoleVariable<int32> CVarBrickGIHalfProbeRays;
 extern TAutoConsoleVariable<int32> CVarBrickGILightingUpdateInterval;
 extern TAutoConsoleVariable<int32> CVarBrickGITileComposite;
 extern TAutoConsoleVariable<int32> CVarBrickGICompositeSkyCull;
+extern TAutoConsoleVariable<int32> CVarBrickGICompositeFastPath;
 extern TAutoConsoleVariable<int32> CVarBrickGIAdaptiveLightingInterval;
 extern TAutoConsoleVariable<int32> CVarBrickGIStaticCameraFrames;
 extern TAutoConsoleVariable<int32> CVarBrickGIAdaptiveChangeHoldUpdates;
