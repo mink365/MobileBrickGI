@@ -86,6 +86,7 @@ SamplerState PointClampSampler;
 
 // View transform parameters (world-space cm, UE Reverse-Z)
 float4x4 ClipToWorld;
+float4x4 WorldToClip;
 float4x4 WorldToPrevClip;
 float4   ViewRectMinSize;       // xy = ViewRect.Min, zw = ViewRect.Size
 float4   BufferSizeAndInvSize;  // xy = Texture extent, zw = 1 / extent
@@ -93,6 +94,8 @@ float4   InvDeviceZToWorldZTransform;
 float3   CameraWorldPosCm;
 uint     NormalDecodeMode;      // 0=DepthDeriv, 1=DesktopGBufferA, 2=MobileOctGBufferA
 uint     HasGBufferC;
+uint     HasScreenTrace;        // Spec 007: 1=enable 6-step short-range screen-space first-hit trace before HDDA
+uint     UseCompactTraceList;   // Spec 007: 1=compact DispatchIndirect over active (~25%) probes only
 uint     FrameIndex;
 uint     QuarterRate;
 uint     DebugViewMode;
@@ -136,7 +139,22 @@ RWBuffer<uint> RWTileAdaptiveHeader;
 RWBuffer<uint> RWTileAdaptiveIndices;
 RWBuffer<uint> RWProbeIndirectArgs;
 
-// Active-Probe Compaction + DispatchIndirect (Fast Mobile Scalar Path)
+// Active-Probe Compaction + DispatchIndirect (Spec 007: eliminates ~75% idle QuarterRate probe ThreadGroups!)
+struct FActiveTraceProbeItem
+{
+	uint4  CoordAndMeta; // xy = ProbeCoord, z = HasValidPrevHistory (0 or 1), w = unused
+	float4 PrevIrr;      // rgb = PrevIrradiance
+	float4 PrevSH_R;
+	float4 PrevSH_G;
+	float4 PrevSH_B;
+};
+
+StructuredBuffer<FActiveTraceProbeItem> ActiveTraceItemsSRV;
+Buffer<uint>                            ActiveTraceCounterSRV;
+RWStructuredBuffer<FActiveTraceProbeItem> RWActiveTraceItems;
+RWBuffer<uint>                            RWActiveTraceCounter;
+RWBuffer<uint>                            RWTraceIndirectArgs;
+uint                                      MaxActiveTraceProbes;
 
 Texture2D<float4> ProbeWorldPosDepthTex;    // xyz = world pos (cm), w = linear depth (0 = sky/invalid)
 Texture2D<float4> ProbeNormalStateTex;      // xyz = world normal,   w = state (0=hole, 1=reprojected, 2=traced, 3=traced+hist)
@@ -716,17 +734,64 @@ void ReprojectScreenProbesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 	}
 
+	bhalf3 OutIrr = bhalf3(0.0, 0.0, 0.0);
+#if BRICKGI_L1_SH
+	bhalf4 OutSH_R = bhalf4(0.0, 0.0, 0.0, 0.0);
+	bhalf4 OutSH_G = bhalf4(0.0, 0.0, 0.0, 0.0);
+	bhalf4 OutSH_B = bhalf4(0.0, 0.0, 0.0, 0.0);
+#endif
+	float OutState = CurNormStat.w;
+	bool bHasValidHist = false;
+
 	if (WeightSum > bhalf(1e-4))
 	{
 		bhalf InvW = rcp(WeightSum);
-		RWProbeIrradiance[ProbeCoord]  = float3(WeightedIrr * InvW);
+		OutIrr = WeightedIrr * InvW;
+		RWProbeIrradiance[ProbeCoord]  = float3(OutIrr);
 #if BRICKGI_L1_SH
-		RWProbeSH_R[ProbeCoord] = float4(WeightedSH_R * InvW);
-		RWProbeSH_G[ProbeCoord] = float4(WeightedSH_G * InvW);
-		RWProbeSH_B[ProbeCoord] = float4(WeightedSH_B * InvW);
+		OutSH_R = WeightedSH_R * InvW;
+		OutSH_G = WeightedSH_G * InvW;
+		OutSH_B = WeightedSH_B * InvW;
+		RWProbeSH_R[ProbeCoord] = float4(OutSH_R);
+		RWProbeSH_G[ProbeCoord] = float4(OutSH_G);
+		RWProbeSH_B[ProbeCoord] = float4(OutSH_B);
 #endif
-		RWProbeNormalState[ProbeCoord] = float4(CurNormStat.xyz, bScheduledTrace ? 3.0 : 1.0);
+		OutState = bScheduledTrace ? 3.0 : 1.0;
+		bHasValidHist = true;
+		RWProbeNormalState[ProbeCoord] = float4(CurNormStat.xyz, OutState);
 	}
+
+	// Spec 007: Compact active / disoccluded probes (~25%) so TraceScreenProbesHDDACS skips ~75% idle ThreadGroups!
+	if (UseCompactTraceList != 0u && (OutState >= 1.5 || OutState < 0.5))
+	{
+		uint Slot = 0u;
+		InterlockedAdd(RWActiveTraceCounter[0], 1u, Slot);
+		if (Slot < MaxActiveTraceProbes)
+		{
+			FActiveTraceProbeItem Item;
+			Item.CoordAndMeta = uint4(ProbeCoord.x, ProbeCoord.y, bHasValidHist ? 1u : 0u, 0u);
+			Item.PrevIrr      = float4(float3(OutIrr), 0.0);
+#if BRICKGI_L1_SH
+			Item.PrevSH_R     = float4(OutSH_R);
+			Item.PrevSH_G     = float4(OutSH_G);
+			Item.PrevSH_B     = float4(OutSH_B);
+#else
+			Item.PrevSH_R     = float4(0.0, 0.0, 0.0, 0.0);
+			Item.PrevSH_G     = float4(0.0, 0.0, 0.0, 0.0);
+			Item.PrevSH_B     = float4(0.0, 0.0, 0.0, 0.0);
+#endif
+			RWActiveTraceItems[Slot] = Item;
+		}
+	}
+}
+
+[numthreads(1, 1, 1)]
+void SetupTraceProbeIndirectArgsCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint ActiveCount = min(ActiveTraceCounterSRV[0], MaxActiveTraceProbes);
+	RWTraceIndirectArgs[0] = ActiveCount;
+	RWTraceIndirectArgs[1] = 1u;
+	RWTraceIndirectArgs[2] = 1u;
 }
 
 // ============================================================================
@@ -977,30 +1042,54 @@ void TraceScreenProbesHDDACS(
 	uint  GroupIndex : SV_GroupIndex)
 {
 	uint2 ProbeCoord = GroupId.xy;
-	if (ProbeCoord.x >= ProbeGridSize.x || ProbeCoord.y >= ProbeAtlasGridSize.y)
+	bool  bCompact   = (UseCompactTraceList != 0u);
+	FActiveTraceProbeItem CompactItem;
+	CompactItem.CoordAndMeta = uint4(0u, 0u, 0u, 0u);
+	CompactItem.PrevIrr      = float4(0.0, 0.0, 0.0, 0.0);
+	CompactItem.PrevSH_R     = float4(0.0, 0.0, 0.0, 0.0);
+	CompactItem.PrevSH_G     = float4(0.0, 0.0, 0.0, 0.0);
+	CompactItem.PrevSH_B     = float4(0.0, 0.0, 0.0, 0.0);
+
+	if (bCompact)
 	{
-		return;
+		uint ActiveCount = min(ActiveTraceCounterSRV[0], MaxActiveTraceProbes);
+		if (GroupId.x >= ActiveCount)
+		{
+			return;
+		}
+		CompactItem = ActiveTraceItemsSRV[GroupId.x];
+		ProbeCoord  = CompactItem.CoordAndMeta.xy;
+	}
+	else
+	{
+		if (ProbeCoord.x >= ProbeGridSize.x || ProbeCoord.y >= ProbeAtlasGridSize.y)
+		{
+			return;
+		}
 	}
 
 	uint2 AtlasPx    = ProbeCoord * SCREEN_PROBE_OCT_DIM + GroupThreadId.xy;
-	uint  NumUniform = ProbeGridSize.x * ProbeGridSize.y;
-	uint  TotalActive = NumUniform + min(AdaptiveProbeCountSRV[0], MaxAdaptiveProbes);
-	uint  LinearIdx  = ProbeCoord.y * ProbeGridSize.x + ProbeCoord.x;
-	if (LinearIdx >= TotalActive)
+	if (!bCompact)
 	{
-#if BRICKGI_OCTA
-		RWOctaTemporal[AtlasPx] = float3(0.0, 0.0, 0.0);
-#endif
-		if (GroupIndex == 0u)
+		uint  NumUniform = ProbeGridSize.x * ProbeGridSize.y;
+		uint  TotalActive = NumUniform + min(AdaptiveProbeCountSRV[0], MaxAdaptiveProbes);
+		uint  LinearIdx  = ProbeCoord.y * ProbeGridSize.x + ProbeCoord.x;
+		if (LinearIdx >= TotalActive)
 		{
-			RWProbeIrradiance[ProbeCoord] = float3(0.0, 0.0, 0.0);
-#if BRICKGI_L1_SH
-			RWProbeSH_R[ProbeCoord] = float4(0.0, 0.0, 0.0, 0.0);
-			RWProbeSH_G[ProbeCoord] = float4(0.0, 0.0, 0.0, 0.0);
-			RWProbeSH_B[ProbeCoord] = float4(0.0, 0.0, 0.0, 0.0);
+#if BRICKGI_OCTA
+			RWOctaTemporal[AtlasPx] = float3(0.0, 0.0, 0.0);
 #endif
+			if (GroupIndex == 0u)
+			{
+				RWProbeIrradiance[ProbeCoord] = float3(0.0, 0.0, 0.0);
+#if BRICKGI_L1_SH
+				RWProbeSH_R[ProbeCoord] = float4(0.0, 0.0, 0.0, 0.0);
+				RWProbeSH_G[ProbeCoord] = float4(0.0, 0.0, 0.0, 0.0);
+				RWProbeSH_B[ProbeCoord] = float4(0.0, 0.0, 0.0, 0.0);
+#endif
+			}
+			return;
 		}
-		return;
 	}
 
 	float4 PosDepth = ProbeWorldPosDepthTex.Load(int3(ProbeCoord, 0));
@@ -1008,23 +1097,26 @@ void TraceScreenProbesHDDACS(
 
 	if (PosDepth.w <= 0.0)
 	{
-#if BRICKGI_OCTA
-		RWOctaTemporal[AtlasPx] = float3(0.0, 0.0, 0.0);
-#endif
-		if (GroupIndex == 0u)
+		if (!bCompact)
 		{
-			RWProbeIrradiance[ProbeCoord] = float3(0.0, 0.0, 0.0);
-#if BRICKGI_L1_SH
-			RWProbeSH_R[ProbeCoord] = float4(0.0, 0.0, 0.0, 0.0);
-			RWProbeSH_G[ProbeCoord] = float4(0.0, 0.0, 0.0, 0.0);
-			RWProbeSH_B[ProbeCoord] = float4(0.0, 0.0, 0.0, 0.0);
+#if BRICKGI_OCTA
+			RWOctaTemporal[AtlasPx] = float3(0.0, 0.0, 0.0);
 #endif
+			if (GroupIndex == 0u)
+			{
+				RWProbeIrradiance[ProbeCoord] = float3(0.0, 0.0, 0.0);
+#if BRICKGI_L1_SH
+				RWProbeSH_R[ProbeCoord] = float4(0.0, 0.0, 0.0, 0.0);
+				RWProbeSH_G[ProbeCoord] = float4(0.0, 0.0, 0.0, 0.0);
+				RWProbeSH_B[ProbeCoord] = float4(0.0, 0.0, 0.0, 0.0);
+#endif
+			}
 		}
 		return;
 	}
 
 	// Trace active probes (State 2 or 3) AND disoccluded hole probes (State == 0)
-	bool bNeedsTrace = (NormStat.w >= 1.5) || (NormStat.w < 0.5);
+	bool bNeedsTrace = bCompact || (NormStat.w >= 1.5) || (NormStat.w < 0.5);
 	if (!bNeedsTrace)
 	{
 #if BRICKGI_OCTA
@@ -1058,28 +1150,95 @@ void TraceScreenProbesHDDACS(
 	float3 RayDir = SampleCosineHemisphere(Xi, WorldNorm);
 #endif
 
-	// Push ray origin cleanly past 1 voxel width along the surface normal (matches Lumen Voxel/GlobalSDF probe bias):
-	// prevents floor & curved vault ceiling rays from self-intersecting their own 25cm voxel layer at Step 0/1!
-	float3 RayOrigin = WorldPos + WorldNorm * (VoxelSizeCm * 1.05) + RayDir * (VoxelSizeCm * 0.15);
-
-	FBrickGIHit Hit = TraceBrickHDDA(
-		RayOrigin, RayDir, 8000.0,
-		WorldOriginCm, VoxelSizeCm, 64u,
-		BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas,
-		true);
-
+	// Spec 007: 6-step quadratic Screen-Space Short-Range First-Hit Trace (Lumen Screen Traces style):
+	// Captures micro-geometry contact occlusion & crisp thin-banner/prop color bleed in 0.1m..2.0m AND
+	// early-terminates before HDDA on hit! Strictly capped thickness <= 30cm (< 50cm thin wall -> 0 leak).
 	float3 RayRadiance = float3(0.0, 0.0, 0.0);
-	if (Hit.bHit)
+	FBrickGIHit Hit;
+	Hit.bHit         = false;
+	Hit.HitDistCm    = 8000.0;
+	Hit.VisFaceTexel = uint2(0xFFFFu, 0xFFFFu);
+	Hit.HitFaceIdx   = 0u;
+	Hit.VoxelCoord   = uint3(0u, 0u, 0u);
+	Hit.StepCount    = 0u;
+
+	bool bScreenHit = false;
+	if (HasScreenTrace != 0u)
 	{
-		if (Hit.VisFaceTexel.x < VISFACES_ATLAS_SIZE)
+		float  InvPreExp     = 1.0 / max(PreExposure, 1e-4);
+		float  ScreenMaxDist = clamp(VoxelSizeCm * 6.5, 160.0, 260.0);
+		float  RayJitter     = frac(SpatialShift.x + TemporalShift.y + float(GroupIndex) * 0.61803399);
+		float3 ToCamVec      = CameraWorldPosCm - WorldPos;
+		float3 ToCamDir      = ToCamVec * rsqrt(max(dot(ToCamVec, ToCamVec), 1e-4));
+		float3 ScreenStart   = WorldPos + WorldNorm * 5.0 + ToCamDir * 3.0;
+
+		[unroll]
+		for (uint st = 0u; st < 6u; ++st)
 		{
-			RayRadiance = BrickVisFacesLighting.Load(int3(Hit.VisFaceTexel, 0));
+			float  u          = (float(st) + 0.35 + 0.65 * RayJitter) * (1.0 / 6.0);
+			float  Dist       = 10.0 + ScreenMaxDist * (u * u);
+			float3 SamplePos  = ScreenStart + RayDir * Dist;
+			float4 ClipP      = mul(float4(SamplePos, 1.0), WorldToClip);
+			if (ClipP.w <= 10.0)
+			{
+				break;
+			}
+			float2 NDC = ClipP.xy / ClipP.w;
+			float2 UV  = float2(NDC.x * 0.5 + 0.5, 0.5 - NDC.y * 0.5);
+			if (any(UV <= 0.005) || any(UV >= 0.995))
+			{
+				break;
+			}
+			uint2 LocalPx = min(uint2(UV * ViewRectMinSize.zw), uint2(ViewRectMinSize.zw) - 1u);
+			uint2 Px      = uint2(ViewRectMinSize.xy) + LocalPx;
+			float DevZ    = SceneDepthTex.Load(int3(Px, 0)).r;
+			if (DevZ <= 1e-6)
+			{
+				continue;
+			}
+			float ScreenLinZ  = ConvertDeviceZToLinear(DevZ);
+			float DepthDiff   = ClipP.w - ScreenLinZ;
+			float MinDiff     = max(3.5, ScreenLinZ * 0.005);
+			float ThicknessCm = clamp(ScreenLinZ * 0.035, 12.0, 30.0);
+			if (DepthDiff > MinDiff && DepthDiff < ThicknessCm)
+			{
+				float3 DirectCol = max(SceneColorTex.Load(int3(Px, 0)).rgb * InvPreExp, float3(0.0, 0.0, 0.0));
+				uint2  HalfPx    = min(LocalPx >> HalfResShift, GIMapSize - 1u);
+				float3 PrevIrr   = max(PrevIndirectHistoryTex.Load(int3(HalfPx, 0)), float3(0.0, 0.0, 0.0));
+				float3 HitAlbedo = ReadSceneAlbedo(Px);
+				RayRadiance   = DirectCol + (HitAlbedo * (1.0 / 3.14159265)) * PrevIrr;
+				Hit.bHit      = true;
+				Hit.StepCount = st + 1u;
+				bScreenHit    = true;
+				break;
+			}
 		}
 	}
-	else
+
+	if (!bScreenHit)
 	{
-		// Sky: SkyLight cubemap sampled along the ray direction (Lumen-style) times the user multiplier
-		RayRadiance = BrickGISkyRadiance(RayDir, SkyAmbientColor) * SkyIntensity;
+		// Push ray origin cleanly past 1 voxel width along the surface normal (matches Lumen Voxel/GlobalSDF probe bias):
+		// prevents floor & curved vault ceiling rays from self-intersecting their own 25cm voxel layer at Step 0/1!
+		float3 RayOrigin = WorldPos + WorldNorm * (VoxelSizeCm * 1.05) + RayDir * (VoxelSizeCm * 0.15);
+
+		Hit = TraceBrickHDDA(
+			RayOrigin, RayDir, 8000.0,
+			WorldOriginCm, VoxelSizeCm, 64u,
+			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas,
+			true);
+
+		if (Hit.bHit)
+		{
+			if (Hit.VisFaceTexel.x < VISFACES_ATLAS_SIZE)
+			{
+				RayRadiance = BrickVisFacesLighting.Load(int3(Hit.VisFaceTexel, 0));
+			}
+		}
+		else
+		{
+			// Sky: SkyLight cubemap sampled along the ray direction (Lumen-style) times the user multiplier
+			RayRadiance = BrickGISkyRadiance(RayDir, SkyAmbientColor) * SkyIntensity;
+		}
 	}
 
 	if (DebugViewMode == 3u)
@@ -1094,7 +1253,7 @@ void TraceScreenProbesHDDACS(
 		float RaySoftKnee   = 40.0 * OneOverPreExp;
 		if (NormStat.w >= 2.5)
 		{
-			float3 PrevProbeIrr = ProbeIrradianceReprojTex.Load(int3(ProbeCoord, 0));
+			float3 PrevProbeIrr = bCompact ? CompactItem.PrevIrr.rgb : ProbeIrradianceReprojTex.Load(int3(ProbeCoord, 0));
 			float  PrevAvgRad   = dot(PrevProbeIrr, float3(0.2126, 0.7152, 0.0722)) * (1.0 / 3.14159265);
 			RaySoftKnee = max(PrevAvgRad * 8.0 + 6.0, 40.0 * OneOverPreExp);
 		}
@@ -1180,9 +1339,9 @@ void TraceScreenProbesHDDACS(
 
 		if (NormStat.w >= 2.5)
 		{
-			float4 PrevSH_R = ProbeSHReproj_RTex.Load(int3(ProbeCoord, 0));
-			float4 PrevSH_G = ProbeSHReproj_GTex.Load(int3(ProbeCoord, 0));
-			float4 PrevSH_B = ProbeSHReproj_BTex.Load(int3(ProbeCoord, 0));
+			float4 PrevSH_R = bCompact ? CompactItem.PrevSH_R : ProbeSHReproj_RTex.Load(int3(ProbeCoord, 0));
+			float4 PrevSH_G = bCompact ? CompactItem.PrevSH_G : ProbeSHReproj_GTex.Load(int3(ProbeCoord, 0));
+			float4 PrevSH_B = bCompact ? CompactItem.PrevSH_B : ProbeSHReproj_BTex.Load(int3(ProbeCoord, 0));
 
 			// Unbiased temporal accumulation (matches OctaTemporalAlpha = 0.14; slightly calmer L1 damping)
 			const float4 SHAlpha = float4(0.14, 0.12, 0.12, 0.12);
@@ -1411,7 +1570,7 @@ void TraceScreenProbesHDDACS(
 
 		if (NormStat.w >= 2.5)
 		{
-			float3 PrevIrr = ProbeIrradianceReprojTex.Load(int3(ProbeCoord, 0));
+			float3 PrevIrr = bCompact ? CompactItem.PrevIrr.rgb : ProbeIrradianceReprojTex.Load(int3(ProbeCoord, 0));
 			RWProbeIrradiance[ProbeCoord] = lerp(PrevIrr, NewIrr, 0.14);
 		}
 		else

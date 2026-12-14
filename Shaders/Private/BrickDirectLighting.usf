@@ -27,7 +27,7 @@ StructuredBuffer<FBrickGILightGPU> SceneLights;
 RWStructuredBuffer<FLightingFaceItem> RWLightingFaces;
 RWBuffer<uint>    RWLightingFaceCounter;
 RWBuffer<uint>    RWIndirectDispatchArgs;
-RWTexture2D<float3> RWBrickVisFacesDirect;
+RWStructuredBuffer<float4> RWLightingDirectOut;
 
 float4x4 WorldToClip;
 float4   ViewRectMinSize;
@@ -292,5 +292,5 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 	}
 
-	RWBrickVisFacesDirect[Texel] = OutDirect;
+	RWLightingDirectOut[Idx] = float4(OutDirect, 0.0);
 }

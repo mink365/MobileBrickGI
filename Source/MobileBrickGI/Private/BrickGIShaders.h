@@ -82,6 +82,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickVoxelBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickGroupBitMask)
 		SHADER_PARAMETER(uint32, NumDispatchBricks)
+		SHADER_PARAMETER(uint32, WriteLegacyMasks)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -105,6 +106,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWBrickVisFacesEmissive)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWBrickVisFacesLighting)
 		SHADER_PARAMETER(uint32, NumDispatchBricks)
+		SHADER_PARAMETER(uint32, WriteLegacyMasks)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -122,6 +124,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickVoxelBitMask)
 		SHADER_PARAMETER(uint32, NumDispatchBricks)
+		SHADER_PARAMETER(uint32, WriteLegacyMasks)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -140,6 +143,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickVoxelBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickGroupBitMask)
 		SHADER_PARAMETER(uint32, NumClearBricks)
+		SHADER_PARAMETER(uint32, WriteLegacyMasks)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -233,7 +237,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesEmissive)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, SceneColorTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWBrickVisFacesDirect)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FVector4f>, RWLightingDirectOut)
 		SHADER_PARAMETER(FMatrix44f, WorldToClip)
 		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
 		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
@@ -275,7 +279,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickMappingAtlas)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVisFacesAlbedo)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVisFacesNormal)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesDirect)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FVector4f>, LightingDirectSRV)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesLightingPrev)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FVector4f>, RWLightingStagingOut)
 		SHADER_PARAMETER(FVector3f, WorldOriginCm)
@@ -411,6 +415,16 @@ public:
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
 };
 
+// Spec 007: Compact active-probe trace item (80 bytes, eliminates ~75% idle QuarterRate probe ThreadGroups)
+struct FActiveTraceProbeItemGPU
+{
+	FUintVector4 CoordAndMeta;
+	FVector4f    PrevIrr;
+	FVector4f    PrevSH_R;
+	FVector4f    PrevSH_G;
+	FVector4f    PrevSH_B;
+};
+
 class FReprojectScreenProbesCS : public FGlobalShader
 {
 public:
@@ -436,11 +450,15 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeSH_R)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeSH_G)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeSH_B)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FActiveTraceProbeItemGPU>, RWActiveTraceItems)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint32>, RWActiveTraceCounter)
 		SHADER_PARAMETER(FMatrix44f, WorldToPrevClip)
 		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
 		SHADER_PARAMETER(FIntPoint, ProbeAtlasGridSize)
 		SHADER_PARAMETER(uint32, MaxAdaptiveProbes)
+		SHADER_PARAMETER(uint32, UseCompactTraceList)
+		SHADER_PARAMETER(uint32, MaxActiveTraceProbes)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -449,6 +467,21 @@ public:
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
 		ConfigureBrickGIFP16Environment(Parameters, OutEnvironment);
 	}
+};
+
+class FBrickGISetupTraceIndirectArgsCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickGISetupTraceIndirectArgsCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickGISetupTraceIndirectArgsCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint32>, ActiveTraceCounterSRV)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint32>, RWTraceIndirectArgs)
+		SHADER_PARAMETER(uint32, MaxActiveTraceProbes)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
 };
 
 class FTraceScreenProbesHDDACS : public FGlobalShader
@@ -475,6 +508,12 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSHReproj_GTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSHReproj_BTex)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, AdaptiveProbeCountSRV)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FActiveTraceProbeItemGPU>, ActiveTraceItemsSRV)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint32>, ActiveTraceCounterSRV)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, SceneColorTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, GBufferCTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, PrevIndirectHistoryTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickGroupBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint2>, BrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
@@ -491,6 +530,17 @@ public:
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
 		SHADER_PARAMETER(FIntPoint, ProbeAtlasGridSize)
 		SHADER_PARAMETER(uint32, MaxAdaptiveProbes)
+		SHADER_PARAMETER(FMatrix44f, WorldToClip)
+		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
+		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
+		SHADER_PARAMETER(FVector3f, CameraWorldPosCm)
+		SHADER_PARAMETER(FIntPoint, GIMapSize)
+		SHADER_PARAMETER(uint32, HalfResShift)
+		SHADER_PARAMETER(uint32, HasGBufferC)
+		SHADER_PARAMETER(uint32, HasScreenTrace)
+		SHADER_PARAMETER(uint32, UseCompactTraceList)
+		SHADER_PARAMETER(uint32, MaxActiveTraceProbes)
+		SHADER_PARAMETER(float, PreExposure)
 		SHADER_PARAMETER(FVector3f, WorldOriginCm)
 		SHADER_PARAMETER(float, VoxelSizeCm)
 		SHADER_PARAMETER(FVector3f, SkyAmbientColor)

@@ -183,6 +183,15 @@ void BrickHwVoxelizePS(
 	float NLenSq = dot(WorldNormal, WorldNormal);
 	WorldNormal = (NLenSq > 1e-6) ? (WorldNormal * rsqrt(NLenSq)) : float3(0.0, 0.0, 1.0);
 
+	// Skip strictly edge-on axis projections (|GeoNorm[Axis]| < 0.15) using exact vertex-interpolated normal
+	// (avoids 16x16 RT ddx/ddy quad-helper pinholes while eliminating useless edge-on atomic writes!)
+	float3 ExactAbsGN = abs(MaterialParameters.TangentToWorld[2]);
+	float AxisAlign = (AxisIndex == 0u) ? ExactAbsGN.x : ((AxisIndex == 1u) ? ExactAbsGN.y : ExactAbsGN.z);
+	if (AxisAlign < 0.15)
+	{
+		discard;
+	}
+
 	// Tight 2% inward bias along geometric normal locks axis-aligned 0.5m thin walls deterministically
 	// inside their solid voxel (matches BrickVoxelize.usf, guarantees Zone 2 thin-wall anti-leak!).
 #if MATERIAL_TWOSIDED

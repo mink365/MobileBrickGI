@@ -164,3 +164,4 @@ extern TAutoConsoleVariable<int32> CVarBrickGICompositeFastPath;
 extern TAutoConsoleVariable<int32> CVarBrickGIAdaptiveLightingInterval;
 extern TAutoConsoleVariable<int32> CVarBrickGIStaticCameraFrames;
 extern TAutoConsoleVariable<int32> CVarBrickGIAdaptiveChangeHoldUpdates;
+extern TAutoConsoleVariable<int32> CVarBrickGIScreenTrace;

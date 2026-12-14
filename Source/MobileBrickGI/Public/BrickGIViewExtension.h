@@ -63,9 +63,9 @@ struct FBrickGIGPUPool
 	TRefCountPtr<IPooledRenderTarget> BrickMappingAtlas;        // 512x512x8 R32_UINT        (8 MB)
 	TRefCountPtr<IPooledRenderTarget> BrickVisFacesAlbedo;      // 1024x1024 R32_UINT        (4 MB)
 	TRefCountPtr<IPooledRenderTarget> BrickVisFacesNormal;      // 1024x1024 R32_UINT        (4 MB)
-	TRefCountPtr<IPooledRenderTarget> BrickVisFacesDirect;      // 1024x1024 FloatR11G11B10  (4 MB - transient/cache)
 	TRefCountPtr<IPooledRenderTarget> BrickVisFacesLighting;    // 1024x1024 FloatR11G11B10  (4 MB)
 	TRefCountPtr<IPooledRenderTarget> BrickVisFacesEmissive;    // 1024x1024 FloatR11G11B10  (4 MB)
+	TRefCountPtr<FRDGPooledBuffer>    ZeroUintBuffer;           // 4-byte persistent zero SRV (avoids per-frame clear pass)
 
 	// Per-view isolated temporal history (prevents Editor thumbnails / secondary views from wiping main viewport history!)
 	TMap<const void*, FBrickGIViewHistory> ViewHistories;
@@ -74,6 +74,7 @@ struct FBrickGIGPUPool
 
 	FBrickGIMemoryStats MemoryStats;
 	bool bInitialized = false;
+	bool bHasLegacyHDDA = false;
 
 	void ReleaseAllHistories()
 	{
@@ -94,11 +95,12 @@ struct FBrickGIGPUPool
 		BrickMappingAtlas.SafeRelease();
 		BrickVisFacesAlbedo.SafeRelease();
 		BrickVisFacesNormal.SafeRelease();
-		BrickVisFacesDirect.SafeRelease();
 		BrickVisFacesLighting.SafeRelease();
 		BrickVisFacesEmissive.SafeRelease();
+		ZeroUintBuffer.SafeRelease();
 		ReleaseAllHistories();
 		bInitialized = false;
+		bHasLegacyHDDA = false;
 	}
 };
 
@@ -204,12 +206,12 @@ private:
 		FRDGTextureRef BrickMappingAtlas = nullptr;
 		FRDGTextureRef VisFacesAlbedo = nullptr;
 		FRDGTextureRef VisFacesNormal = nullptr;
-		FRDGTextureRef VisFacesDirect = nullptr;
 		FRDGTextureRef VisFacesLighting = nullptr;
 		FRDGTextureRef VisFacesEmissive = nullptr;
+		FRDGBufferRef  ZeroUintBuffer = nullptr;
 	};
 
-	FPoolRDGTextures AcquirePoolTextures(FRDGBuilder& GraphBuilder, bool bForceClear);
+	FPoolRDGTextures AcquirePoolTextures(FRDGBuilder& GraphBuilder, bool bForceClear, bool bNeedLegacyHDDA);
 
 	mutable FCriticalSection DataLock;
 	TMap<const UWorld*, TSharedPtr<FBrickGIFrameUpload>> WorldUploads;

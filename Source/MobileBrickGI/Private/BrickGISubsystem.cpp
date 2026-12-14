@@ -47,8 +47,8 @@ TAutoConsoleVariable<int32> CVarBrickGILightingBricksPerFrame(
 	TEXT("Max bricks updated for DirectLighting + Radiosity per frame."), ECVF_Default);
 
 TAutoConsoleVariable<int32> CVarBrickGIRadiosityRays(
-	TEXT("r.BrickGI.RadiosityRays"), 16,
-	TEXT("Cosine-weighted hemisphere HDDA rays per visible voxel face for multi-bounce radiosity."), ECVF_RenderThreadSafe);
+	TEXT("r.BrickGI.RadiosityRays"), 8,
+	TEXT("Cosine-weighted hemisphere HDDA rays per visible voxel face for multi-bounce radiosity (default 8 = exact 4x2 stratified)."), ECVF_RenderThreadSafe);
 
 TAutoConsoleVariable<float> CVarBrickGIIndirectIntensity(
 	TEXT("r.BrickGI.IndirectIntensity"), 1.0f,
@@ -143,6 +143,10 @@ TAutoConsoleVariable<int32> CVarBrickGIAdaptiveChangeHoldUpdates(
 	TEXT("r.BrickGI.AdaptiveChangeHoldUpdates"), 30,
 	TEXT("After a geometry (re-voxelize/clear) or light/sky change, keep the normal relight interval until every active brick got this many more round-robin updates (30 = matches baseline convergence in -BrickGIAdaptiveDynTest). 0 = camera-only gate (legacy)."), ECVF_RenderThreadSafe);
 
+TAutoConsoleVariable<int32> CVarBrickGIScreenTrace(
+	TEXT("r.BrickGI.ScreenTrace"), 1,
+	TEXT("Spec 007: 1=enable 6-step short-range screen-space first-hit trace before HDDA (crisp contact AO & thin-prop color bleed, auto-disabled on TBDR pre-lighting)."), ECVF_RenderThreadSafe);
+
 void UBrickGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
@@ -157,6 +161,7 @@ void UBrickGISubsystem::Deinitialize()
 		FMobileBrickGIModule::Get().GetViewExtension()->UnregisterWorldUpload(GetWorld());
 	}
 	BricksTable.Empty();
+	ActiveBrickKeys.Empty();
 	CandidateBricks.Empty();
 	WaitForInjectBricks.Empty();
 	TrackedPrimitives.Empty();
@@ -180,6 +185,7 @@ void UBrickGISubsystem::ResetBrickScene()
 	BrickAllocator.Reset();
 	VisFacesAllocator.Reset();
 	BricksTable.Empty();
+	ActiveBrickKeys.Empty();
 	CandidateBricks.Empty();
 	WaitForInjectBricks.Empty();
 	TrackedPrimitives.Empty();
@@ -874,6 +880,7 @@ void UBrickGISubsystem::RecycleOutOfRangeBricks(TArray<FBrickGIClearBrickGPU>& O
 			}
 		}
 		BricksTable.Remove(Key);
+		ActiveBrickKeys.RemoveSingleSwap(Key);
 	}
 }
 
@@ -1081,6 +1088,7 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 			Rec.WorldBrickCoord = DirtyCoord;
 			Rec.bDirty = true;
 			BricksTable.Add(DirtyCoord, MoveTemp(Rec));
+			ActiveBrickKeys.Add(DirtyCoord);
 			CandidateBricks.AddUnique(DirtyCoord);
 		}
 		else if (!Existing->bDirty)
@@ -1209,6 +1217,7 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 				VisFacesAllocator.FreePagesList(Rec->PageList);
 			}
 			BricksTable.Remove(GlobalCoord);
+			ActiveBrickKeys.RemoveSingleSwap(GlobalCoord);
 			continue;
 		}
 
@@ -1291,15 +1300,18 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		++ProcessedCount;
 	}
 
-	// 3. Schedule active voxelized bricks for DirectLighting + Multi-Bounce Radiosity (round-robin + newly voxelized priority)
+	// 3. Schedule active voxelized bricks for DirectLighting + Multi-Bounce Radiosity
+	//    Priority: (a) newly voxelized bricks, (b) 50% in-frustum near-camera bricks for fast camera-turn
+	//    Screen Direct Rescue convergence, (c) 50% global round-robin using persistent ActiveBrickKeys (0 heap allocs!).
 	const int32 MaxLightingBricks = FMath::Max(1, CVarBrickGILightingBricksPerFrame.GetValueOnGameThread());
 	TSet<FIntVector3> ScheduledLighting;
+	ScheduledLighting.Reserve(MaxLightingBricks);
 
-	// Prioritize newly voxelized bricks first
-	while (!WaitForInjectBricks.IsEmpty() && Upload->BricksToLight.Num() < MaxLightingBricks)
+	// (a) Prioritize newly voxelized bricks first (O(N) single bulk erase instead of per-element shift)
+	int32 DrainedInject = 0;
+	while (DrainedInject < WaitForInjectBricks.Num() && Upload->BricksToLight.Num() < MaxLightingBricks)
 	{
-		const FIntVector3 GlobalCoord = WaitForInjectBricks[0];
-		WaitForInjectBricks.RemoveAt(0);
+		const FIntVector3 GlobalCoord = WaitForInjectBricks[DrainedInject++];
 		if (const FBrickRecord* Rec = BricksTable.Find(GlobalCoord))
 		{
 			if (Rec->bAllocated && Rec->bVoxelized && IsGlobalBrickInMapBox(GlobalCoord))
@@ -1316,36 +1328,95 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 			}
 		}
 	}
-
-	// Fill remaining lighting budget with round-robin active bricks for continuous multi-bounce convergence
-	if (Upload->BricksToLight.Num() < MaxLightingBricks && !BricksTable.IsEmpty())
+	if (DrainedInject > 0)
 	{
-		TArray<FIntVector3> AllKeys;
-		BricksTable.GetKeys(AllKeys);
-		const int32 NumKeys = AllKeys.Num();
+		WaitForInjectBricks.RemoveAt(0, DrainedInject, EAllowShrinking::No);
+	}
+
+	// (b) 50% In-Frustum Near-Camera Priority + (c) 50% Global Round-Robin using persistent ActiveBrickKeys
+	const int32 NumKeys = ActiveBrickKeys.Num();
+	if (Upload->BricksToLight.Num() < MaxLightingBricks && NumKeys > 0)
+	{
+		const int32 RemainingBudget = MaxLightingBricks - Upload->BricksToLight.Num();
+		const int32 FrustumTarget = Upload->BricksToLight.Num() + (RemainingBudget / 2);
+		const float BrickCellCm = GetBrickCellSizeCm();
+		const float MaxNearDistSq = 4000.0f * 4000.0f;
+
+		if (FrustumTarget > Upload->BricksToLight.Num() && CamForward.SizeSquared() > 0.25f)
+		{
+			int32 LastIdx = FrustumLightingCursor;
+			for (int32 Step = 0; Step < NumKeys && Upload->BricksToLight.Num() < FrustumTarget; ++Step)
+			{
+				const int32 Idx = (FrustumLightingCursor + Step) % NumKeys;
+				LastIdx = (Idx + 1) % NumKeys;
+				const FIntVector3& Key = ActiveBrickKeys[Idx];
+				if (ScheduledLighting.Contains(Key) || !IsGlobalBrickInMapBox(Key))
+				{
+					continue;
+				}
+				const FVector3f BrickCenter(
+					(float(Key.X) + 0.5f) * BrickCellCm,
+					(float(Key.Y) + 0.5f) * BrickCellCm,
+					(float(Key.Z) + 0.5f) * BrickCellCm);
+				const FVector3f ToBrick = BrickCenter - CamPos;
+				const float DistSq = ToBrick.SizeSquared();
+				if (DistSq > MaxNearDistSq)
+				{
+					continue;
+				}
+				// Near sphere (< 4m) or inside ~75-deg forward cone
+				if (DistSq > (400.0f * 400.0f))
+				{
+					const float InvDist = FMath::InvSqrt(DistSq);
+					if (FVector3f::DotProduct(ToBrick * InvDist, CamForward) < 0.25f)
+					{
+						continue;
+					}
+				}
+				if (const FBrickRecord* Rec = BricksTable.Find(Key))
+				{
+					if (Rec->bAllocated && Rec->bVoxelized)
+					{
+						FBrickGIDispatchBrickGPU LitCmd;
+						LitCmd.BrickCoord = GlobalToLocalBrick(Key);
+						LitCmd.AtlasBiasPacked = uint32(Rec->AtlasBias.X) | (uint32(Rec->AtlasBias.Y) << 16);
+						LitCmd.TriStart = 0;
+						LitCmd.TriCount = 0;
+						LitCmd.PageTableStart = 0;
+						LitCmd.PageCount = uint32(Rec->PageList.Num());
+						Upload->BricksToLight.Add(LitCmd);
+						ScheduledLighting.Add(Key);
+					}
+				}
+			}
+			FrustumLightingCursor = LastIdx;
+		}
+
 		for (int32 Step = 0; Step < NumKeys && Upload->BricksToLight.Num() < MaxLightingBricks; ++Step)
 		{
 			const int32 Idx = (LightingRoundRobinCursor + Step) % NumKeys;
-			const FIntVector3& Key = AllKeys[Idx];
+			const FIntVector3& Key = ActiveBrickKeys[Idx];
 			if (ScheduledLighting.Contains(Key) || !IsGlobalBrickInMapBox(Key))
 			{
 				continue;
 			}
-			const FBrickRecord& Rec = BricksTable[Key];
-			if (Rec.bAllocated && Rec.bVoxelized)
+			if (const FBrickRecord* Rec = BricksTable.Find(Key))
 			{
-				FBrickGIDispatchBrickGPU LitCmd;
-				LitCmd.BrickCoord = GlobalToLocalBrick(Key);
-				LitCmd.AtlasBiasPacked = uint32(Rec.AtlasBias.X) | (uint32(Rec.AtlasBias.Y) << 16);
-				LitCmd.TriStart = 0;
-				LitCmd.TriCount = 0;
-				LitCmd.PageTableStart = 0;
-				LitCmd.PageCount = uint32(Rec.PageList.Num());
-				Upload->BricksToLight.Add(LitCmd);
-				ScheduledLighting.Add(Key);
+				if (Rec->bAllocated && Rec->bVoxelized)
+				{
+					FBrickGIDispatchBrickGPU LitCmd;
+					LitCmd.BrickCoord = GlobalToLocalBrick(Key);
+					LitCmd.AtlasBiasPacked = uint32(Rec->AtlasBias.X) | (uint32(Rec->AtlasBias.Y) << 16);
+					LitCmd.TriStart = 0;
+					LitCmd.TriCount = 0;
+					LitCmd.PageTableStart = 0;
+					LitCmd.PageCount = uint32(Rec->PageList.Num());
+					Upload->BricksToLight.Add(LitCmd);
+					ScheduledLighting.Add(Key);
+				}
 			}
 		}
-		LightingRoundRobinCursor = (LightingRoundRobinCursor + MaxLightingBricks) % FMath::Max(1, NumKeys);
+		LightingRoundRobinCursor = (LightingRoundRobinCursor + FMath::Max(1, RemainingBudget)) % NumKeys;
 	}
 
 	// 4. Gather lights & sky

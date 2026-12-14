@@ -202,8 +202,9 @@ void FBrickGIViewExtension::DumpStatsToLog() const
 		CVarBrickGIHalfRes.GetValueOnAnyThread(), CVarBrickGIL1SH.GetValueOnAnyThread(), CVarBrickGIOcta.GetValueOnAnyThread(), CVarBrickGIAdaptiveProbes.GetValueOnAnyThread());
 	UE_LOG(LogMobileBrickGI, Display, TEXT("Active Bricks: %d / %d | VisFace Pages: %d / %d | Pending Queue: %d"),
 		ActiveBricks, BrickGIConstants::MaxActiveBricks, AllocPages, BrickGIConstants::MaxVisFacePages, Pending);
-	UE_LOG(LogMobileBrickGI, Display, TEXT("CVars: Enable=%d Radiosity=%d QuarterRate=%d DebugView=%d HDDAOpt=%d L1SH=%d HalfRes=%d Octa=%d Adaptive=%d HwVox=%d VoxelSize=%.1fcm"),
+	UE_LOG(LogMobileBrickGI, Display, TEXT("CVars: Enable=%d Radiosity=%d RadRays=%d ScreenTrace=%d QuarterRate=%d DebugView=%d HDDAOpt=%d L1SH=%d HalfRes=%d Octa=%d Adaptive=%d HwVox=%d VoxelSize=%.1fcm"),
 		CVarBrickGIEnable.GetValueOnAnyThread(), CVarBrickGIRadiosity.GetValueOnAnyThread(),
+		CVarBrickGIRadiosityRays.GetValueOnAnyThread(), CVarBrickGIScreenTrace.GetValueOnAnyThread(),
 		CVarBrickGIQuarterRate.GetValueOnAnyThread(), CVarBrickGIDebugView.GetValueOnAnyThread(),
 		CVarBrickGIHDDAOpt.GetValueOnAnyThread(), CVarBrickGIL1SH.GetValueOnAnyThread(),
 		CVarBrickGIHalfRes.GetValueOnAnyThread(), CVarBrickGIOcta.GetValueOnAnyThread(),
@@ -368,10 +369,11 @@ void FBrickGIViewExtension::HandleMobileInLightingComposite(
 	CompositedInLightingViews.Add(&View, &GraphBuilder);
 }
 
-FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextures(FRDGBuilder& GraphBuilder, bool bForceClear)
+FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextures(FRDGBuilder& GraphBuilder, bool bForceClear, bool bNeedLegacyHDDA)
 {
 	FPoolRDGTextures Out;
 	const bool bHasValidPool = GPUPool.bInitialized &&
+		(!bNeedLegacyHDDA || GPUPool.bHasLegacyHDDA) &&
 		GPUPool.BrickGroupBitMask.IsValid() &&
 		GPUPool.BrickTexture.IsValid() &&
 		GPUPool.BrickBitMask.IsValid() &&
@@ -380,9 +382,9 @@ FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextur
 		GPUPool.BrickMappingAtlas.IsValid() &&
 		GPUPool.BrickVisFacesAlbedo.IsValid() &&
 		GPUPool.BrickVisFacesNormal.IsValid() &&
-		GPUPool.BrickVisFacesDirect.IsValid() &&
 		GPUPool.BrickVisFacesLighting.IsValid() &&
-		GPUPool.BrickVisFacesEmissive.IsValid();
+		GPUPool.BrickVisFacesEmissive.IsValid() &&
+		GPUPool.ZeroUintBuffer.IsValid();
 
 	if (bHasValidPool && !bForceClear)
 	{
@@ -394,9 +396,9 @@ FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextur
 		Out.BrickMappingAtlas = GraphBuilder.RegisterExternalTexture(GPUPool.BrickMappingAtlas, TEXT("BrickGI.BrickMappingAtlas"));
 		Out.VisFacesAlbedo    = GraphBuilder.RegisterExternalTexture(GPUPool.BrickVisFacesAlbedo,   TEXT("BrickGI.VisFacesAlbedoAtlas"));
 		Out.VisFacesNormal    = GraphBuilder.RegisterExternalTexture(GPUPool.BrickVisFacesNormal,   TEXT("BrickGI.VisFacesNormalAtlas"));
-		Out.VisFacesDirect    = GraphBuilder.RegisterExternalTexture(GPUPool.BrickVisFacesDirect,   TEXT("BrickGI.VisFacesDirectAtlas"));
 		Out.VisFacesLighting  = GraphBuilder.RegisterExternalTexture(GPUPool.BrickVisFacesLighting, TEXT("BrickGI.VisFacesLightingAtlas"));
 		Out.VisFacesEmissive  = GraphBuilder.RegisterExternalTexture(GPUPool.BrickVisFacesEmissive, TEXT("BrickGI.VisFacesEmissiveAtlas"));
+		Out.ZeroUintBuffer    = GraphBuilder.RegisterExternalBuffer(GPUPool.ZeroUintBuffer,         TEXT("BrickGI.ZeroUintBuffer"));
 		return Out;
 	}
 
@@ -411,19 +413,22 @@ FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextur
 		FIntVector(BrickGIConstants::WorldBricksXY, BrickGIConstants::WorldBricksXY, BrickGIConstants::WorldBricksZ),
 		PF_R16G16_UINT, FClearValueBinding::None, TexFlags);
 
-	const FRDGTextureDesc BrickMaskDesc = FRDGTextureDesc::Create2D(
-		FIntPoint(BrickGIConstants::MappingAtlasBricksX, BrickGIConstants::MappingAtlasBricksY * 2),
-		PF_R32_UINT, FClearValueBinding::None, AtomicTexFlags);
+	// Spec 007: Retire 2.031 MB legacy BrickOpacityAtlas + BrickBitMask when HDDAOpt=1 (lazy-alloc only if HDDAOpt=0)!
+	const FRDGTextureDesc BrickMaskDesc = bNeedLegacyHDDA
+		? FRDGTextureDesc::Create2D(FIntPoint(BrickGIConstants::MappingAtlasBricksX, BrickGIConstants::MappingAtlasBricksY * 2), PF_R32_UINT, FClearValueBinding::None, AtomicTexFlags)
+		: FRDGTextureDesc::Create2D(FIntPoint(1, 1), PF_R32_UINT, FClearValueBinding::None, AtomicTexFlags);
 
 	const FRDGTextureDesc VoxelBitMaskDesc = FRDGTextureDesc::Create2D(
 		FIntPoint(BrickGIConstants::MappingAtlasBricksX * 8, BrickGIConstants::MappingAtlasBricksY * 2),
 		PF_R32_UINT, FClearValueBinding::None, AtomicTexFlags);
 
-	const FRDGTextureDesc OpacityDesc = FRDGTextureDesc::Create3D(
-		FIntVector(BrickGIConstants::MappingAtlasBricksX * BrickGIConstants::BrickVoxelDim,
-		           BrickGIConstants::MappingAtlasBricksY * BrickGIConstants::BrickVoxelDim,
-		           BrickGIConstants::BrickVoxelDim),
-		PF_G8, FClearValueBinding::None, TexFlags);
+	const FRDGTextureDesc OpacityDesc = bNeedLegacyHDDA
+		? FRDGTextureDesc::Create3D(
+			FIntVector(BrickGIConstants::MappingAtlasBricksX * BrickGIConstants::BrickVoxelDim,
+			           BrickGIConstants::MappingAtlasBricksY * BrickGIConstants::BrickVoxelDim,
+			           BrickGIConstants::BrickVoxelDim),
+			PF_G8, FClearValueBinding::None, TexFlags)
+		: FRDGTextureDesc::Create3D(FIntVector(1, 1, 1), PF_G8, FClearValueBinding::None, TexFlags);
 
 	const FRDGTextureDesc MappingDesc = FRDGTextureDesc::Create3D(
 		FIntVector(BrickGIConstants::MappingAtlasBricksX * BrickGIConstants::BrickVoxelDim,
@@ -447,9 +452,9 @@ FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextur
 	Out.BrickMappingAtlas = GraphBuilder.CreateTexture(MappingDesc,   TEXT("BrickGI.BrickMappingAtlas"));
 	Out.VisFacesAlbedo    = GraphBuilder.CreateTexture(VisU32Desc,    TEXT("BrickGI.VisFacesAlbedoAtlas"));
 	Out.VisFacesNormal    = GraphBuilder.CreateTexture(VisU32Desc,    TEXT("BrickGI.VisFacesNormalAtlas"));
-	Out.VisFacesDirect    = GraphBuilder.CreateTexture(VisHDRDesc,    TEXT("BrickGI.VisFacesDirectAtlas"));
 	Out.VisFacesLighting  = GraphBuilder.CreateTexture(VisHDRDesc,    TEXT("BrickGI.VisFacesLightingAtlas"));
 	Out.VisFacesEmissive  = GraphBuilder.CreateTexture(VisHDRDesc,    TEXT("BrickGI.VisFacesEmissiveAtlas"));
+	Out.ZeroUintBuffer    = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1), TEXT("BrickGI.ZeroUintBuffer"));
 
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.BrickGroupBitMask), 0u);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.BrickTexture),      FUintVector4(BrickGIConstants::InvalidAtlasBias, BrickGIConstants::InvalidAtlasBias, 0u, 0u));
@@ -459,9 +464,9 @@ FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextur
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.BrickMappingAtlas), 0u);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.VisFacesAlbedo),    0u);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.VisFacesNormal),    0u);
-	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.VisFacesDirect),    FLinearColor::Black);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.VisFacesLighting),  FLinearColor::Black);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.VisFacesEmissive),  FLinearColor::Black);
+	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.ZeroUintBuffer, PF_R32_UINT), 0u);
 
 	GraphBuilder.QueueTextureExtraction(Out.BrickGroupBitMask, &GPUPool.BrickGroupBitMask);
 	GraphBuilder.QueueTextureExtraction(Out.BrickTexture,      &GPUPool.BrickTexture);
@@ -471,15 +476,15 @@ FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextur
 	GraphBuilder.QueueTextureExtraction(Out.BrickMappingAtlas, &GPUPool.BrickMappingAtlas);
 	GraphBuilder.QueueTextureExtraction(Out.VisFacesAlbedo,    &GPUPool.BrickVisFacesAlbedo);
 	GraphBuilder.QueueTextureExtraction(Out.VisFacesNormal,    &GPUPool.BrickVisFacesNormal);
-	GraphBuilder.QueueTextureExtraction(Out.VisFacesDirect,    &GPUPool.BrickVisFacesDirect);
 	GraphBuilder.QueueTextureExtraction(Out.VisFacesLighting,  &GPUPool.BrickVisFacesLighting);
 	GraphBuilder.QueueTextureExtraction(Out.VisFacesEmissive,  &GPUPool.BrickVisFacesEmissive);
+	GraphBuilder.QueueBufferExtraction(Out.ZeroUintBuffer,     &GPUPool.ZeroUintBuffer);
 
 	GPUPool.MemoryStats.BrickGroupBitMaskBytes = CalcTexBytes(GroupMaskDesc);
 	GPUPool.MemoryStats.BrickTextureBytes      = CalcTexBytes(BrickTexDesc);
-	GPUPool.MemoryStats.BrickBitMaskBytes      = CalcTexBytes(BrickMaskDesc);
+	GPUPool.MemoryStats.BrickBitMaskBytes      = bNeedLegacyHDDA ? CalcTexBytes(BrickMaskDesc) : 0;
 	GPUPool.MemoryStats.BrickVoxelBitMaskBytes = CalcTexBytes(VoxelBitMaskDesc);
-	GPUPool.MemoryStats.BrickOpacityAtlasBytes = CalcTexBytes(OpacityDesc);
+	GPUPool.MemoryStats.BrickOpacityAtlasBytes = bNeedLegacyHDDA ? CalcTexBytes(OpacityDesc) : 0;
 	GPUPool.MemoryStats.BrickMappingAtlasBytes = CalcTexBytes(MappingDesc);
 	GPUPool.MemoryStats.VisFacesAlbedoBytes    = CalcTexBytes(VisU32Desc);
 	GPUPool.MemoryStats.VisFacesNormalBytes    = CalcTexBytes(VisU32Desc);
@@ -487,6 +492,7 @@ FBrickGIViewExtension::FPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextur
 	GPUPool.MemoryStats.VisFacesEmissiveBytes  = CalcTexBytes(VisHDRDesc);
 
 	GPUPool.bInitialized = true;
+	GPUPool.bHasLegacyHDDA = bNeedLegacyHDDA;
 	GPUPool.ReleaseAllHistories();
 	return Out;
 }
@@ -599,8 +605,10 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 		LastPoolWorld = ViewWorld;
 	}
 
-	// Acquire persistent 9-texture pool (creates & clears on Frame 0 or reset, registers external thereafter)
-	const FPoolRDGTextures PoolTex = AcquirePoolTextures(GraphBuilder, bForceReset);
+	const bool bNeedLegacyHDDA = (CVarBrickGIHDDAOpt.GetValueOnRenderThread() == 0);
+	const uint32 WriteLegacyMasks = bNeedLegacyHDDA ? 1u : 0u;
+	// Acquire persistent texture pool (Spec 007: ~22.06 MB net when HDDAOpt=1; VisFacesDirect is transient 1D buffer!)
+	const FPoolRDGTextures PoolTex = AcquirePoolTextures(GraphBuilder, bForceReset, bNeedLegacyHDDA);
 	FRDGTextureRef BrickGroupBitMask = PoolTex.BrickGroupBitMask;
 	FRDGTextureRef BrickTexture      = PoolTex.BrickTexture;
 	FRDGTextureRef BrickBitMask      = PoolTex.BrickBitMask;
@@ -609,9 +617,9 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	FRDGTextureRef BrickMappingAtlas = PoolTex.BrickMappingAtlas;
 	FRDGTextureRef VisFacesAlbedo    = PoolTex.VisFacesAlbedo;
 	FRDGTextureRef VisFacesNormal    = PoolTex.VisFacesNormal;
-	FRDGTextureRef VisFacesDirect    = PoolTex.VisFacesDirect;
 	FRDGTextureRef VisFacesLighting  = PoolTex.VisFacesLighting;
 	FRDGTextureRef VisFacesEmissive  = PoolTex.VisFacesEmissive;
+	FRDGBufferRef  ZeroUintBuffer    = PoolTex.ZeroUintBuffer;
 
 	const FVector3f SkyCol(Upload->SkyAmbientColor.R, Upload->SkyAmbientColor.G, Upload->SkyAmbientColor.B);
 	const float SkyIntensity = CVarBrickGISkyIntensity.GetValueOnRenderThread();
@@ -674,6 +682,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			Params->RWBrickVoxelBitMask = GraphBuilder.CreateUAV(BrickVoxelBitMask);
 			Params->RWBrickGroupBitMask = GraphBuilder.CreateUAV(BrickGroupBitMask);
 			Params->NumClearBricks = uint32(Mut->BricksToClear.Num());
+			Params->WriteLegacyMasks = WriteLegacyMasks;
 
 			TShaderMapRef<FBrickClearCS> CS(ShaderMap);
 			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("ClearBricks"), CS, Params,
@@ -769,6 +778,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				Params->RWBrickVoxelBitMask = GraphBuilder.CreateUAV(BrickVoxelBitMask);
 				Params->RWBrickGroupBitMask = GraphBuilder.CreateUAV(BrickGroupBitMask);
 				Params->NumDispatchBricks = NumBricks;
+				Params->WriteLegacyMasks = WriteLegacyMasks;
 				TShaderMapRef<FBrickPrepareCompactCS> CS(ShaderMap);
 				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("PrepareCompact"), CS, Params,
 					FIntVector(FMath::DivideAndRoundUp(int32(NumBricks), 64), 1, 1));
@@ -788,6 +798,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				Params->RWBrickVisFacesEmissive = GraphBuilder.CreateUAV(VisFacesEmissive);
 				Params->RWBrickVisFacesLighting = GraphBuilder.CreateUAV(VisFacesLighting);
 				Params->NumDispatchBricks = NumBricks;
+				Params->WriteLegacyMasks = WriteLegacyMasks;
 				TShaderMapRef<FBrickVisFaceCompactCS> CS(ShaderMap);
 				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("VisFaceCompact"), CS, Params,
 					FIntVector(2, 2, int32(NumBricks * 2u)));
@@ -801,6 +812,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				Params->RWBrickBitMask = GraphBuilder.CreateUAV(BrickBitMask);
 				Params->RWBrickVoxelBitMask = GraphBuilder.CreateUAV(BrickVoxelBitMask);
 				Params->NumDispatchBricks = NumBricks;
+				Params->WriteLegacyMasks = WriteLegacyMasks;
 				TShaderMapRef<FBrickBuildBitMasksCS> CS(ShaderMap);
 				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("BuildBitMasks"), CS, Params,
 					FIntVector(2, 2, int32(NumBricks * 2u)));
@@ -932,6 +944,11 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 
 			const bool bUseVoxelRTHDDA = (CVarBrickGIHDDAOpt.GetValueOnRenderThread() != 0);
 
+			// Spec 007: Transient 1D direct-lighting buffer (~144 KB) replaces 4.000 MB persistent 1024x1024 VisFacesDirect Atlas!
+			FRDGBufferRef LightingDirectBuf = GraphBuilder.CreateBuffer(
+				FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector4f), MaxLightingFaces),
+				TEXT("BrickGI.LightingDirect"));
+
 			// First Bounce Direct Lighting (HDDA ShadowRay + depth-validated on-screen SceneColor direct rescue)
 			{
 				const bool bCanSampleSceneDirect = bAllowScreenDirectRescue &&
@@ -956,7 +973,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				Params->BrickVisFacesEmissive = VisFacesEmissive;
 				Params->SceneColorTex = bCanSampleSceneDirect ? SceneColorTarget : GSystemTextures.GetBlackDummy(GraphBuilder);
 				Params->SceneDepthTex = bCanSampleSceneDirect ? SceneDepthTex : GSystemTextures.GetBlackDummy(GraphBuilder);
-				Params->RWBrickVisFacesDirect = GraphBuilder.CreateUAV(VisFacesDirect);
+				Params->RWLightingDirectOut = GraphBuilder.CreateUAV(LightingDirectBuf);
 				Params->WorldToClip = FMatrix44f(ViewInfo.ViewMatrices.GetWorldToClip());
 				Params->ViewRectMinSize = FVector4f(float(ViewRect.Min.X), float(ViewRect.Min.Y), float(DirectViewSize.X), float(DirectViewSize.Y));
 				Params->InvDeviceZToWorldZTransform = FVector4f(ViewInfo.InvDeviceZToWorldZTransform);
@@ -994,7 +1011,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 					Params->BrickMappingAtlas = BrickMappingAtlas;
 					Params->BrickVisFacesAlbedo = VisFacesAlbedo;
 					Params->BrickVisFacesNormal = VisFacesNormal;
-					Params->BrickVisFacesDirect = VisFacesDirect;
+					Params->LightingDirectSRV = GraphBuilder.CreateSRV(LightingDirectBuf);
 					Params->BrickVisFacesLightingPrev = VisFacesLighting;
 					Params->RWLightingStagingOut = GraphBuilder.CreateUAV(LightingStagingBuf);
 					Params->WorldOriginCm = Upload->WorldOriginCm;
@@ -1076,15 +1093,16 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	const FRDGTextureDesc HistoryColorDesc = FRDGTextureDesc::Create2D(GIMapSize, PF_FloatR11G11B10, FClearValueBinding::None, TexFlags);
 	const FRDGTextureDesc HistoryDepthDesc = FRDGTextureDesc::Create2D(GIMapSize, PF_R16F,           FClearValueBinding::None, TexFlags);
 
+	const bool bUseCompactTraceList = !bUseOcta;
 	FRDGTextureRef ProbeWorldPosDepth      = GraphBuilder.CreateTexture(ProbePosDesc,  TEXT("BrickGI.ProbeWorldPosDepth"));
 	FRDGTextureRef ProbeNormalState        = GraphBuilder.CreateTexture(ProbeNormDesc, TEXT("BrickGI.ProbeNormalState"));
-	FRDGTextureRef ProbeIrradianceReproj   = GraphBuilder.CreateTexture(ProbeIrrDesc,  TEXT("BrickGI.ProbeIrradianceReproj"));
+	FRDGTextureRef ProbeIrradianceReproj   = bUseCompactTraceList ? nullptr : GraphBuilder.CreateTexture(ProbeIrrDesc, TEXT("BrickGI.ProbeIrradianceReproj"));
 	FRDGTextureRef ProbeIrradiance         = GraphBuilder.CreateTexture(ProbeIrrDesc,  TEXT("BrickGI.ProbeIrradiance"));
 	FRDGTextureRef ProbeIrradianceFiltered = GraphBuilder.CreateTexture(ProbeIrrDesc,  TEXT("BrickGI.ProbeIrradianceFiltered"));
 
-	FRDGTextureRef ProbeSHReproj_R   = bUseL1SH ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHReproj_R"))   : nullptr;
-	FRDGTextureRef ProbeSHReproj_G   = bUseL1SH ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHReproj_G"))   : nullptr;
-	FRDGTextureRef ProbeSHReproj_B   = bUseL1SH ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHReproj_B"))   : nullptr;
+	FRDGTextureRef ProbeSHReproj_R   = (bUseL1SH && !bUseCompactTraceList) ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHReproj_R"))   : nullptr;
+	FRDGTextureRef ProbeSHReproj_G   = (bUseL1SH && !bUseCompactTraceList) ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHReproj_G"))   : nullptr;
+	FRDGTextureRef ProbeSHReproj_B   = (bUseL1SH && !bUseCompactTraceList) ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSHReproj_B"))   : nullptr;
 	FRDGTextureRef ProbeSH_R         = bUseL1SH ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSH_R"))         : nullptr;
 	FRDGTextureRef ProbeSH_G         = bUseL1SH ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSH_G"))         : nullptr;
 	FRDGTextureRef ProbeSH_B         = bUseL1SH ? GraphBuilder.CreateTexture(ProbeSHDesc, TEXT("BrickGI.ProbeSH_B"))         : nullptr;
@@ -1287,12 +1305,23 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	}
 	else
 	{
-		// Tiny 4-byte zero dummy SRV satisfies RDG validation on shared uniform/adaptive shaders without extra permutations
-		FRDGBufferRef DummyZeroBuf = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1), TEXT("BrickGI.DummyAdaptiveZero"));
-		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(DummyZeroBuf, PF_R32_UINT), 0u);
-		AdaptiveProbeCountSRV     = GraphBuilder.CreateSRV(DummyZeroBuf, PF_R32_UINT);
+		// Persistent 4-byte pooled zero SRV eliminates per-frame DummyZeroBuf allocation + AddClearUAVPass!
+		AdaptiveProbeCountSRV     = GraphBuilder.CreateSRV(ZeroUintBuffer, PF_R32_UINT);
 		AdaptiveProbeScreenPosSRV = AdaptiveProbeCountSRV;
 	}
+
+	// Spec 007: Compact Active-Probe DispatchIndirect buffers (~25% active QuarterRate probes -> skips 75% idle ThreadGroups!)
+	const uint32 MaxActiveTraceProbes = FMath::Max<uint32>(NumUniformProbes + MaxAdaptiveProbes, 1u);
+	FRDGBufferRef ActiveTraceItemsBuf = GraphBuilder.CreateBuffer(
+		FRDGBufferDesc::CreateStructuredDesc(sizeof(FActiveTraceProbeItemGPU), bUseCompactTraceList ? MaxActiveTraceProbes : 1u),
+		TEXT("BrickGI.ActiveTraceItems"));
+	FRDGBufferRef ActiveTraceCounterBuf = GraphBuilder.CreateBuffer(
+		FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1),
+		TEXT("BrickGI.ActiveTraceCounter"));
+	FRDGBufferRef TraceIndirectArgsBuf = bUseCompactTraceList
+		? GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateIndirectDesc<FRHIDispatchIndirectParameters>(1), TEXT("BrickGI.TraceIndirectArgs"))
+		: nullptr;
+	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(ActiveTraceCounterBuf, PF_R32_UINT), 0u);
 
 	// 3B. Reproject History Screen Probes -> Current Frame (ALWAYS runs so active probes also accumulate history!)
 	{
@@ -1309,15 +1338,19 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 		Params->PrevProbeSH_BTex = PrevProbeSH_B;
 		Params->AdaptiveProbeCountSRV = AdaptiveProbeCountSRV;
 		Params->RWProbeNormalState = GraphBuilder.CreateUAV(ProbeNormalStateReproj);
-		Params->RWProbeIrradiance = GraphBuilder.CreateUAV(ProbeIrradianceReproj);
-		Params->RWProbeSH_R = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSHReproj_R) : nullptr;
-		Params->RWProbeSH_G = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSHReproj_G) : nullptr;
-		Params->RWProbeSH_B = bUseL1SH ? GraphBuilder.CreateUAV(ProbeSHReproj_B) : nullptr;
+		Params->RWProbeIrradiance = GraphBuilder.CreateUAV(bUseCompactTraceList ? ProbeIrradiance : ProbeIrradianceReproj);
+		Params->RWProbeSH_R = bUseL1SH ? GraphBuilder.CreateUAV(bUseCompactTraceList ? ProbeSH_R : ProbeSHReproj_R) : nullptr;
+		Params->RWProbeSH_G = bUseL1SH ? GraphBuilder.CreateUAV(bUseCompactTraceList ? ProbeSH_G : ProbeSHReproj_G) : nullptr;
+		Params->RWProbeSH_B = bUseL1SH ? GraphBuilder.CreateUAV(bUseCompactTraceList ? ProbeSH_B : ProbeSHReproj_B) : nullptr;
+		Params->RWActiveTraceItems = GraphBuilder.CreateUAV(ActiveTraceItemsBuf);
+		Params->RWActiveTraceCounter = GraphBuilder.CreateUAV(ActiveTraceCounterBuf, PF_R32_UINT);
 		Params->WorldToPrevClip = WorldToPrevClip;
 		Params->ViewRectMinSize = ViewRectMinSize;
 		Params->ProbeGridSize = ProbeGridSize;
 		Params->ProbeAtlasGridSize = ProbeAtlasGridSize;
 		Params->MaxAdaptiveProbes = MaxAdaptiveProbes;
+		Params->UseCompactTraceList = bUseCompactTraceList ? 1u : 0u;
+		Params->MaxActiveTraceProbes = MaxActiveTraceProbes;
 		FReprojectScreenProbesCS::FPermutationDomain Perm;
 		Perm.Set<FReprojectScreenProbesCS::FUseL1SHDim>(bUseL1SH);
 		TShaderMapRef<FReprojectScreenProbesCS> CS(ShaderMap, Perm);
@@ -1332,6 +1365,16 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				FIntVector(FMath::DivideAndRoundUp(ProbeGridSize.X, 8), FMath::DivideAndRoundUp(ProbeGridSize.Y, 8), 1));
 		}
 		ProbeNormalState = ProbeNormalStateReproj;
+	}
+
+	if (bUseCompactTraceList)
+	{
+		auto* Params = GraphBuilder.AllocParameters<FBrickGISetupTraceIndirectArgsCS::FParameters>();
+		Params->ActiveTraceCounterSRV = GraphBuilder.CreateSRV(ActiveTraceCounterBuf, PF_R32_UINT);
+		Params->RWTraceIndirectArgs = GraphBuilder.CreateUAV(TraceIndirectArgsBuf, PF_R32_UINT);
+		Params->MaxActiveTraceProbes = MaxActiveTraceProbes;
+		TShaderMapRef<FBrickGISetupTraceIndirectArgsCS> CS(ShaderMap);
+		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("SetupTraceProbeIndirectArgs"), CS, Params, FIntVector(1, 1, 1));
 	}
 
 	// 3B.5 (Spec 004). Direction-level history reprojection: previous frame atlas -> current probes (1 UAV)
@@ -1362,18 +1405,32 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 		}
 	}
 
-	// 3C. Trace Active & Disoccluded Screen Probes via 5-Level 64-bit HDDA (64 stratified R2 rays + L1 SH / World-Space Pre-Convolved Octa Irradiance)
+	// 3C. Trace Active & Disoccluded Screen Probes via 6-step ScreenTrace + 5-Level 64-bit HDDA
 	{
+		const bool bCanScreenTrace = (CVarBrickGIScreenTrace.GetValueOnRenderThread() != 0) &&
+			bAllowScreenDirectRescue &&
+			(DebugView != 6u) &&
+			SceneColorTarget && SceneColorTarget->HasBeenProduced() &&
+			!EnumHasAnyFlags(SceneColorTarget->Desc.Flags, TexCreate_Memoryless) &&
+			SceneDepthTex && SceneDepthTex->HasBeenProduced() &&
+			!EnumHasAnyFlags(SceneDepthTex->Desc.Flags, TexCreate_Memoryless);
+
 		auto* Params = GraphBuilder.AllocParameters<FTraceScreenProbesHDDACS::FParameters>();
-		Params->IndirectArgs = bUseAdaptiveProbes ? ProbeIndirectArgsBuf : nullptr;
+		Params->IndirectArgs = bUseCompactTraceList ? TraceIndirectArgsBuf : (bUseAdaptiveProbes ? ProbeIndirectArgsBuf : nullptr);
 		Params->ProbeWorldPosDepthTex = ProbeWorldPosDepth;
 		Params->ProbeNormalStateTex = ProbeNormalState;
-		Params->ProbeIrradianceReprojTex = ProbeIrradianceReproj;
+		Params->ProbeIrradianceReprojTex = bUseCompactTraceList ? GSystemTextures.GetBlackDummy(GraphBuilder) : ProbeIrradianceReproj;
 		Params->OctaReprojTex = bUseOcta ? OctaReproj : nullptr;
-		Params->ProbeSHReproj_RTex = bUseL1SH ? ProbeSHReproj_R : nullptr;
-		Params->ProbeSHReproj_GTex = bUseL1SH ? ProbeSHReproj_G : nullptr;
-		Params->ProbeSHReproj_BTex = bUseL1SH ? ProbeSHReproj_B : nullptr;
+		Params->ProbeSHReproj_RTex = (bUseL1SH && !bUseCompactTraceList) ? ProbeSHReproj_R : (bUseL1SH ? GSystemTextures.GetBlackDummy(GraphBuilder) : nullptr);
+		Params->ProbeSHReproj_GTex = (bUseL1SH && !bUseCompactTraceList) ? ProbeSHReproj_G : (bUseL1SH ? GSystemTextures.GetBlackDummy(GraphBuilder) : nullptr);
+		Params->ProbeSHReproj_BTex = (bUseL1SH && !bUseCompactTraceList) ? ProbeSHReproj_B : (bUseL1SH ? GSystemTextures.GetBlackDummy(GraphBuilder) : nullptr);
 		Params->AdaptiveProbeCountSRV = AdaptiveProbeCountSRV;
+		Params->ActiveTraceItemsSRV = GraphBuilder.CreateSRV(ActiveTraceItemsBuf);
+		Params->ActiveTraceCounterSRV = GraphBuilder.CreateSRV(ActiveTraceCounterBuf, PF_R32_UINT);
+		Params->SceneColorTex = bCanScreenTrace ? SceneColorTarget : GSystemTextures.GetBlackDummy(GraphBuilder);
+		Params->SceneDepthTex = bCanScreenTrace ? SceneDepthTex : GSystemTextures.GetBlackDummy(GraphBuilder);
+		Params->GBufferCTex = SafeGBufferC;
+		Params->PrevIndirectHistoryTex = PrevIndirect;
 		Params->BrickGroupBitMask = BrickGroupBitMask;
 		Params->BrickTexture = BrickTexture;
 		Params->BrickBitMask = BrickBitMask;
@@ -1390,6 +1447,17 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 		Params->ProbeGridSize = ProbeGridSize;
 		Params->ProbeAtlasGridSize = ProbeAtlasGridSize;
 		Params->MaxAdaptiveProbes = MaxAdaptiveProbes;
+		Params->WorldToClip = WorldToClip;
+		Params->ViewRectMinSize = ViewRectMinSize;
+		Params->InvDeviceZToWorldZTransform = InvZTransform;
+		Params->CameraWorldPosCm = FVector3f(ViewInfo.ViewMatrices.GetViewOrigin());
+		Params->GIMapSize = GIMapSize;
+		Params->HalfResShift = HalfResShift;
+		Params->HasGBufferC = GBufferCTex ? 1u : 0u;
+		Params->HasScreenTrace = bCanScreenTrace ? 1u : 0u;
+		Params->UseCompactTraceList = bUseCompactTraceList ? 1u : 0u;
+		Params->MaxActiveTraceProbes = MaxActiveTraceProbes;
+		Params->PreExposure = ViewInfo.PreExposure;
 		Params->WorldOriginCm = Upload->WorldOriginCm;
 		Params->VoxelSizeCm = Upload->VoxelSizeCm;
 		Params->SkyAmbientColor = SkyCol;
@@ -1409,7 +1477,11 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 		Perm.Set<FTraceScreenProbesHDDACS::FUseL1SHDim>(bUseL1SH);
 		Perm.Set<FTraceScreenProbesHDDACS::FUseHalfRaysDim>(bUseHalfRays);
 		TShaderMapRef<FTraceScreenProbesHDDACS> CS(ShaderMap, Perm);
-		if (bUseAdaptiveProbes)
+		if (bUseCompactTraceList)
+		{
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("TraceScreenProbesHDDA"), CS, Params, TraceIndirectArgsBuf, 0);
+		}
+		else if (bUseAdaptiveProbes)
 		{
 			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("TraceScreenProbesHDDA"), CS, Params, ProbeIndirectArgsBuf, 0);
 		}
@@ -1597,11 +1669,11 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	GPUPool.LastViewSize = ViewSize;
 	GPUPool.LastProbeGridSize = ProbeAtlasGridSize;
 	uint64 ScreenProbeBytes =
-		CalcTexBytes(ProbePosDesc) + CalcTexBytes(ProbeNormDesc) + CalcTexBytes(ProbeIrrDesc) * 2 +
+		CalcTexBytes(ProbePosDesc) + CalcTexBytes(ProbeNormDesc) + CalcTexBytes(ProbeIrrDesc) * (bUseCompactTraceList ? 1 : 2) +
 		CalcTexBytes(ProbeDebugRadDesc) + CalcTexBytes(HistoryColorDesc) + CalcTexBytes(HistoryDepthDesc) + AdaptiveBufferBytes;
 	if (bUseL1SH)
 	{
-		ScreenProbeBytes += CalcTexBytes(ProbeSHDesc) * 3 * 3 + CalcTexBytes(MipSHDesc) * 3;
+		ScreenProbeBytes += CalcTexBytes(ProbeSHDesc) * 3 * (bUseCompactTraceList ? 2 : 3) + CalcTexBytes(MipSHDesc) * 3;
 	}
 	if (bUseOcta)
 	{

@@ -97,6 +97,7 @@ private:
 
 	// SIGGRAPH 2024 p.10 CPU tables
 	TMap<FIntVector3, FBrickRecord> BricksTable;
+	TArray<FIntVector3> ActiveBrickKeys; // Persistent key list avoids per-frame BricksTable.GetKeys() heap allocs
 	TArray<FIntVector3> CandidateBricks;
 	TArray<FIntVector3> WaitForInjectBricks;
 
@@ -105,6 +106,7 @@ private:
 	TMap<TWeakObjectPtr<UStaticMesh>, FBrickGICachedMeshTriangles> MeshTriangleCache;
 	mutable TMap<TWeakObjectPtr<UTexture2D>, FLinearColor> TextureAvgColorCache;
 	int32 LightingRoundRobinCursor = 0;
+	int32 FrustumLightingCursor = 0;
 
 	// Static-camera tracking (drives r.BrickGI.AdaptiveLightingInterval).
 	FVector3f LastStaticCamPos = FVector3f(FLT_MAX, FLT_MAX, FLT_MAX);
