@@ -22,28 +22,31 @@ struct FBrickGIViewHistory
 	bool bLastL1SH = false;
 	bool bLastOcta = false;
 	bool bLastAdaptiveProbes = false;
+	bool bLastSpecularGI = false;
 
 	TRefCountPtr<IPooledRenderTarget> PrevProbeWorldPosDepth;
 	TRefCountPtr<IPooledRenderTarget> PrevProbeNormalState;
 	TRefCountPtr<IPooledRenderTarget> PrevProbeIrradiance;
-	TRefCountPtr<IPooledRenderTarget> PrevProbeSH_R;
-	TRefCountPtr<IPooledRenderTarget> PrevProbeSH_G;
-	TRefCountPtr<IPooledRenderTarget> PrevProbeSH_B;
+	TRefCountPtr<IPooledRenderTarget> PrevProbeSH_Y;
+	TRefCountPtr<IPooledRenderTarget> PrevProbeSH_Chroma;
 	TRefCountPtr<IPooledRenderTarget> PrevOcta;
 	TRefCountPtr<IPooledRenderTarget> PrevIndirectHistory;
 	TRefCountPtr<IPooledRenderTarget> PrevIndirectHistoryDepth;
+	TRefCountPtr<IPooledRenderTarget> PrevSpecularHistory;
+	TRefCountPtr<IPooledRenderTarget> PrevSceneColor;
 
 	void Release()
 	{
 		PrevProbeWorldPosDepth.SafeRelease();
 		PrevProbeNormalState.SafeRelease();
 		PrevProbeIrradiance.SafeRelease();
-		PrevProbeSH_R.SafeRelease();
-		PrevProbeSH_G.SafeRelease();
-		PrevProbeSH_B.SafeRelease();
+		PrevProbeSH_Y.SafeRelease();
+		PrevProbeSH_Chroma.SafeRelease();
 		PrevOcta.SafeRelease();
 		PrevIndirectHistory.SafeRelease();
 		PrevIndirectHistoryDepth.SafeRelease();
+		PrevSpecularHistory.SafeRelease();
+		PrevSceneColor.SafeRelease();
 		bHasValidHistory = false;
 	}
 };
@@ -60,11 +63,11 @@ struct FBrickGIGPUPool
 	TRefCountPtr<IPooledRenderTarget> BrickBitMask;             // 64x128    R32_UINT        (32 KB)
 	TRefCountPtr<IPooledRenderTarget> BrickVoxelBitMask;        // 512x128   R32_UINT        (256 KB - VoxelRT 4x4x4 leaf masks)
 	TRefCountPtr<IPooledRenderTarget> BrickOpacityAtlas;        // 512x512x8 R8              (2 MB - legacy baseline A/B)
-	TRefCountPtr<IPooledRenderTarget> BrickMappingAtlas;        // 512x512x8 R32_UINT        (8 MB)
-	TRefCountPtr<IPooledRenderTarget> BrickVisFacesAlbedo;      // 1024x1024 R32_UINT        (4 MB)
-	TRefCountPtr<IPooledRenderTarget> BrickVisFacesNormal;      // 1024x1024 R32_UINT        (4 MB)
+	TRefCountPtr<IPooledRenderTarget> BrickMappingAtlas;        // 512x512x8 R16_UINT        (4 MB - Spec 010!)
+	TRefCountPtr<IPooledRenderTarget> BrickPageTableTex;        // 2048x64   R16_UINT        (256 KB, 32 pages/brick)
+	TRefCountPtr<IPooledRenderTarget> BrickVisFacesAlbedo;      // 1024x1024 R32_UINT        (4 MB, RGB8 + EmisHi8)
+	TRefCountPtr<IPooledRenderTarget> BrickVisFacesNormal;      // 1024x1024 R32_UINT        (4 MB, Oct10-10 + EmisLo12)
 	TRefCountPtr<IPooledRenderTarget> BrickVisFacesLighting;    // 1024x1024 FloatR11G11B10  (4 MB)
-	TRefCountPtr<IPooledRenderTarget> BrickVisFacesEmissive;    // 1024x1024 FloatR11G11B10  (4 MB)
 	TRefCountPtr<FRDGPooledBuffer>    ZeroUintBuffer;           // 4-byte persistent zero SRV (avoids per-frame clear pass)
 
 	// Per-view isolated temporal history (prevents Editor thumbnails / secondary views from wiping main viewport history!)
@@ -93,10 +96,10 @@ struct FBrickGIGPUPool
 		BrickVoxelBitMask.SafeRelease();
 		BrickOpacityAtlas.SafeRelease();
 		BrickMappingAtlas.SafeRelease();
+		BrickPageTableTex.SafeRelease();
 		BrickVisFacesAlbedo.SafeRelease();
 		BrickVisFacesNormal.SafeRelease();
 		BrickVisFacesLighting.SafeRelease();
-		BrickVisFacesEmissive.SafeRelease();
 		ZeroUintBuffer.SafeRelease();
 		ReleaseAllHistories();
 		bInitialized = false;
@@ -140,30 +143,36 @@ private:
 		FRDGTextureRef ExpectedSceneColor = nullptr;
 		FRDGTextureRef SceneDepthTex = nullptr;
 		FRDGTextureRef SafeGBufferA = nullptr;
+		FRDGTextureRef SafeGBufferB = nullptr;
 		FRDGTextureRef SafeGBufferC = nullptr;
+		FRDGTextureRef SpecularHistoryOut = nullptr;
 		FRDGTextureRef ProbeRadianceAtlas = nullptr;
 		FRDGTextureRef IndirectHistoryOut = nullptr;
 		FRDGTextureRef IndirectHistoryDepthOut = nullptr;
 		FRDGTextureRef ProbeWorldPosDepth = nullptr;
 		FRDGTextureRef ProbeNormalState = nullptr;
 		FRDGTextureRef OctaFiltered = nullptr;
-		FRDGTextureRef ProbeSHFiltered_R = nullptr;
-		FRDGTextureRef ProbeSHFiltered_G = nullptr;
-		FRDGTextureRef ProbeSHFiltered_B = nullptr;
+		FRDGTextureRef ProbeSHFiltered_Y = nullptr;
+		FRDGTextureRef ProbeSHFiltered_Chroma = nullptr;
 		FMatrix44f ClipToWorld = FMatrix44f::Identity;
 		FVector4f ViewRectMinSize = FVector4f::Zero();
 		FVector4f InvZTransform = FVector4f::Zero();
+		FVector3f CameraWorldPosCm = FVector3f::ZeroVector;
 		FIntRect ViewRect;
 		FIntPoint ProbeGridSize = FIntPoint::ZeroValue;
 		FIntPoint ProbeAtlasGridSize = FIntPoint::ZeroValue;
 		FIntPoint GIMapSize = FIntPoint::ZeroValue;
 		uint32 NormalDecodeMode = 0;
+		uint32 HasGBufferB = 0;
 		uint32 HasGBufferC = 0;
 		uint32 DebugView = 0;
 		float PreExposure = 1.0f;
+		float SpecularIntensity = 1.0f;
+		float SpecularMaxRoughness = 0.75f;
 		bool bUseHalfRes = false;
 		bool bUseL1SH = false;
 		bool bUseOcta = false;
+		bool bUseSpecularGI = false;
 		bool bValid = false;
 	};
 
@@ -176,6 +185,7 @@ private:
 		FRDGTextureRef SceneColorTarget,
 		FRDGTextureRef SceneDepthTex,
 		FRDGTextureRef GBufferATex,
+		FRDGTextureRef GBufferBTex,
 		FRDGTextureRef GBufferCTex,
 		uint32 NormalDecodeMode,
 		bool bAllowScreenDirectRescue = true);
@@ -193,6 +203,7 @@ private:
 		FRDGTextureRef SceneColorTarget,
 		FRDGTextureRef SceneDepthTex,
 		FRDGTextureRef GBufferATex,
+		FRDGTextureRef GBufferBTex,
 		FRDGTextureRef GBufferCTex,
 		uint32 NormalDecodeMode);
 
@@ -204,10 +215,10 @@ private:
 		FRDGTextureRef BrickVoxelBitMask = nullptr;
 		FRDGTextureRef BrickOpacityAtlas = nullptr;
 		FRDGTextureRef BrickMappingAtlas = nullptr;
+		FRDGTextureRef BrickPageTableTex = nullptr;
 		FRDGTextureRef VisFacesAlbedo = nullptr;
 		FRDGTextureRef VisFacesNormal = nullptr;
 		FRDGTextureRef VisFacesLighting = nullptr;
-		FRDGTextureRef VisFacesEmissive = nullptr;
 		FRDGBufferRef  ZeroUintBuffer = nullptr;
 	};
 

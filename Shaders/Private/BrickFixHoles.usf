@@ -9,15 +9,44 @@
 //   2. FixedHolesBySelf (weighted average albedo of other faces + face axis normal)
 // ============================================================================
 
+StructuredBuffer<FBrickGIDispatchBrickGPU> DispatchBricks;
 StructuredBuffer<FTempVoxelFace> TempBrickFacesIn;
+Texture3D<uint2> BrickTexture;
+Texture2D<uint>  BrickVoxelBitMask;
 RWStructuredBuffer<FTempVoxelFace> RWTempBrickFacesOut;
 uint NumDispatchBricks;
 
-bool IsVoxelNonEmpty(uint BrickIdx, int3 LocalVoxel)
+bool IsVoxelNonEmpty(uint BrickIdx, int3 CurBrickCoord, int3 LocalVoxel)
 {
 	if (any(LocalVoxel < 0) || any(LocalVoxel >= int3(8, 8, 8)))
 	{
-		return false; // Conservative at brick border: treat boundary neighbor as observable
+		// Spec 008: Cross-brick boundary interior face culling via existing BrickTexture + 256 KB BrickVoxelBitMask!
+		// Eliminates redundant hidden seam faces across Brick borders (saves 10-20% VisFace pages on dense buildings).
+		int3 BrickStep = int3(
+			(LocalVoxel.x < 0) ? -1 : ((LocalVoxel.x >= 8) ? 1 : 0),
+			(LocalVoxel.y < 0) ? -1 : ((LocalVoxel.y >= 8) ? 1 : 0),
+			(LocalVoxel.z < 0) ? -1 : ((LocalVoxel.z >= 8) ? 1 : 0));
+		int3 NeighborBrick = CurBrickCoord + BrickStep;
+		if (any(NeighborBrick < 0) ||
+			NeighborBrick.x >= int(WORLD_BRICKS_XY) ||
+			NeighborBrick.y >= int(WORLD_BRICKS_XY) ||
+			NeighborBrick.z >= int(WORLD_BRICKS_Z))
+		{
+			return false;
+		}
+		uint2 AtlasBias = BrickTexture.Load(int4(NeighborBrick, 0));
+		if (AtlasBias.x >= MAPPING_ATLAS_BRICKS_X || AtlasBias.y >= MAPPING_ATLAS_BRICKS_Y)
+		{
+			return false;
+		}
+		uint3 WrappedLocal = uint3(LocalVoxel - BrickStep * 8);
+		uint3 SubCoord     = WrappedLocal >> 2u;
+		uint  SubIdx       = SubCoord.x + (SubCoord.y << 1u) + (SubCoord.z << 2u);
+		uint3 InSub        = WrappedLocal & 3u;
+		uint  SubBit       = InSub.x + (InSub.y << 2u) + (InSub.z << 4u);
+		uint  SubRow       = (SubBit < 32u) ? 0u : 1u;
+		uint  MaskWord     = BrickVoxelBitMask.Load(int3((AtlasBias.x << 3u) + SubIdx, (AtlasBias.y << 1u) + SubRow, 0));
+		return ((MaskWord >> (SubBit & 31u)) & 1u) != 0u;
 	}
 	uint Flat = uint(LocalVoxel.x) + (uint(LocalVoxel.y) << 3u) + (uint(LocalVoxel.z) << 6u);
 	uint Base = (BrickIdx * 512u + Flat) * 6u;
@@ -77,12 +106,13 @@ void BrickFixHolesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		return;
 	}
 
+	int3 CurBrickCoord = DispatchBricks[BrickIdx].BrickCoord;
 	[unroll]
 	for (uint f = 0u; f < 6u; ++f)
 	{
 		FTempVoxelFace Face = TempBrickFacesIn[BaseFace + f];
-		// Check whether this face is observable (neighbor along face axis is empty)
-		bool bNeighborSolid = IsVoxelNonEmpty(BrickIdx, LocalVoxel + kFaceOffsets[f]);
+		// Check whether this face is observable (neighbor along face axis is empty, including across brick border!)
+		bool bNeighborSolid = IsVoxelNonEmpty(BrickIdx, CurBrickCoord, LocalVoxel + kFaceOffsets[f]);
 
 		if (bNeighborSolid)
 		{

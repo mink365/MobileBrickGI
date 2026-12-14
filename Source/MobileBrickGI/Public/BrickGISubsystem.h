@@ -8,6 +8,7 @@
 
 class UStaticMesh;
 class UStaticMeshComponent;
+class ULightComponentBase;
 class UTexture2D;
 
 struct FBrickGICachedMeshTriangles
@@ -86,6 +87,7 @@ private:
 	bool bInitializedOrigin = false;
 	bool bPendingFullReset = true;
 	bool bLastHwVoxelize = false;
+	int32 LastQualityTier = -1;
 	uint64 FrameCounter = 0;
 	float LastVoxelSizeCm = 50.0f;
 
@@ -101,8 +103,13 @@ private:
 	TArray<FIntVector3> CandidateBricks;
 	TArray<FIntVector3> WaitForInjectBricks;
 
-	// Tracked scene primitives for incremental dynamic dirty detection
+	// Tracked scene primitives for incremental dynamic dirty detection (Spec 008: split Static vs Movable + cached Lights)
 	TMap<TWeakObjectPtr<UStaticMeshComponent>, FBrickGIPrimitiveState> TrackedPrimitives;
+	TArray<TWeakObjectPtr<UStaticMeshComponent>> MovablePrimitives;
+	TArray<TWeakObjectPtr<ULightComponentBase>> TrackedLights;
+	FDelegateHandle ActorSpawnedHandle;
+	bool bNeedsFullActorRescan = true;
+	int32 StaticRescanCounter = 0;
 	TMap<TWeakObjectPtr<UStaticMesh>, FBrickGICachedMeshTriangles> MeshTriangleCache;
 	mutable TMap<TWeakObjectPtr<UTexture2D>, FLinearColor> TextureAvgColorCache;
 	int32 LightingRoundRobinCursor = 0;

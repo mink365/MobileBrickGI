@@ -213,6 +213,7 @@ FBrickGIHit TraceBrickHDDA(
 	Texture2D<uint>   BrickVoxelBitMaskTex,
 	Texture3D<float>  BrickOpacityAtlasTex,
 	Texture3D<uint>   BrickMappingAtlasTex,
+	Texture2D<uint>   BrickPageTableTex,
 	bool   bSkipInvalidStart = false)
 {
 	FBrickGIHit Result;
@@ -311,7 +312,7 @@ FBrickGIHit TraceBrickHDDA(
 				uint PackedMap = BrickMappingAtlasTex.Load(int4(AtlasVoxelCoord, 0));
 				uint HitFace   = ComputeHitFaceIndex(LastStepAxis, RayDir);
 				uint2 VisTexel;
-				bool bValidFace = ResolveBestVisFaceTexel(PackedMap, HitFace, RayDir, VisTexel);
+				bool bValidFace = ResolveBestVisFaceTexel(PackedMap, CachedAtlasBias, HitFace, RayDir, BrickPageTableTex, VisTexel);
 				if (bSkipInvalidStart && Step == 0u && !bValidFace)
 				{
 					AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, bAxisActive, 0u, T, LastStepAxis);
@@ -389,7 +390,7 @@ FBrickGIHit TraceBrickHDDA(
 			uint PackedMap = BrickMappingAtlasTex.Load(int4(AtlasVoxelCoord, 0));
 			uint HitFace   = ComputeHitFaceIndex(LastStepAxis, RayDir);
 			uint2 VisTexel;
-			bool bValidFace = ResolveBestVisFaceTexel(PackedMap, HitFace, RayDir, VisTexel);
+			bool bValidFace = ResolveBestVisFaceTexel(PackedMap, AtlasBias, HitFace, RayDir, BrickPageTableTex, VisTexel);
 			if (bSkipInvalidStart && Step == 0u && !bValidFace)
 			{
 				AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, bAxisActive, 0u, T, LastStepAxis);
@@ -480,7 +481,7 @@ FBrickGIHit TraceBrickHDDA(
 			uint PackedMap = BrickMappingAtlasTex.Load(int4(AtlasVoxelCoord, 0));
 			uint HitFace   = ComputeHitFaceIndex(LastStepAxis, RayDir);
 			uint2 VisTexel;
-			bool bValidFace = ResolveBestVisFaceTexel(PackedMap, HitFace, RayDir, VisTexel);
+			bool bValidFace = ResolveBestVisFaceTexel(PackedMap, AtlasBias, HitFace, RayDir, BrickPageTableTex, VisTexel);
 			if (bSkipInvalidStart && Step == 0u && !bValidFace)
 			{
 				AdvanceHDDACell(OriginV, RayDir, InvDir, 1.0, T, LastStepAxis);

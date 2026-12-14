@@ -145,17 +145,50 @@ TAutoConsoleVariable<int32> CVarBrickGIAdaptiveChangeHoldUpdates(
 
 TAutoConsoleVariable<int32> CVarBrickGIScreenTrace(
 	TEXT("r.BrickGI.ScreenTrace"), 1,
-	TEXT("Spec 007: 1=enable 6-step short-range screen-space first-hit trace before HDDA (crisp contact AO & thin-prop color bleed, auto-disabled on TBDR pre-lighting)."), ECVF_RenderThreadSafe);
+	TEXT("Spec 007/008: 1=enable screen-space first-hit trace before HDDA (Desktop current SceneColor + Mobile TBDR PrevSceneColor)."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIScreenTraceQuality(
+	TEXT("r.BrickGI.ScreenTraceQuality"), 0,
+	TEXT("Spec 011 (on-demand): 0=8-step 4.8m mobile fast ScreenTrace (default), 1=16-step 10.0m + 2-step binary refinement for long-range precision."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGISpecularGI(
+	TEXT("r.BrickGI.SpecularGI"), 0,
+	TEXT("Spec 011 (on-demand): 0=Off (0 ms, 0 VRAM), 1=Half-Res Dynamic Rough/Glossy Specular GI (GGX ScreenTrace + VoxelRT HDDA + EnvBRDF additive composite)."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<float> CVarBrickGISpecularIntensity(
+	TEXT("r.BrickGI.SpecularIntensity"), 1.0f,
+	TEXT("Spec 011: Indirect glossy specular reflection intensity multiplier when r.BrickGI.SpecularGI=1."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<float> CVarBrickGISpecularMaxRoughness(
+	TEXT("r.BrickGI.SpecularMaxRoughness"), 0.45f,
+	TEXT("Spec 011: Roughness cutoff above which specular reflection tracing is skipped (0.45 matches Lumen glossy cutoff, skips matte/rough walls)."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIQualityTier(
+	TEXT("r.BrickGI.QualityTier"), -1,
+	TEXT("Spec 011 one-switch scalability preset: -1=Manual CVars (default), 0=Mobile Low/Mid 60FPS, 1=Mobile High/Flagship, 2=PC/Ultra (+10m ScreenTrace + SpecularGI)."), ECVF_Default);
 
 void UBrickGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
+	if (UWorld* World = GetWorld())
+	{
+		ActorSpawnedHandle = World->AddOnActorSpawnedHandler(
+			FOnActorSpawned::FDelegate::CreateLambda([this](AActor*)
+			{
+				bNeedsFullActorRescan = true;
+			}));
+	}
 	ResetBrickScene();
 	UE_LOG(LogMobileBrickGI, Log, TEXT("UBrickGISubsystem initialized for world %s"), *GetWorld()->GetName());
 }
 
 void UBrickGISubsystem::Deinitialize()
 {
+	if (UWorld* World = GetWorld(); World && ActorSpawnedHandle.IsValid())
+	{
+		World->RemoveOnActorSpawnedHandler(ActorSpawnedHandle);
+		ActorSpawnedHandle.Reset();
+	}
 	if (FMobileBrickGIModule::Get().GetViewExtension().IsValid())
 	{
 		FMobileBrickGIModule::Get().GetViewExtension()->UnregisterWorldUpload(GetWorld());
@@ -165,6 +198,8 @@ void UBrickGISubsystem::Deinitialize()
 	CandidateBricks.Empty();
 	WaitForInjectBricks.Empty();
 	TrackedPrimitives.Empty();
+	MovablePrimitives.Empty();
+	TrackedLights.Empty();
 	MeshTriangleCache.Empty();
 	TextureAvgColorCache.Empty();
 	Super::Deinitialize();
@@ -189,6 +224,10 @@ void UBrickGISubsystem::ResetBrickScene()
 	CandidateBricks.Empty();
 	WaitForInjectBricks.Empty();
 	TrackedPrimitives.Empty();
+	MovablePrimitives.Empty();
+	TrackedLights.Empty();
+	bNeedsFullActorRescan = true;
+	StaticRescanCounter = 0;
 	LightingRoundRobinCursor = 0;
 	bInitializedOrigin = false;
 	bPendingFullReset = true;
@@ -752,101 +791,90 @@ void UBrickGISubsystem::GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, F
 	OutLights.Reset();
 	OutSkyColor = FLinearColor::Black;
 
-	UWorld* World = GetWorld();
-	if (!World)
+	// Spec 008: Iterate cached TrackedLights (2-16 components) instead of per-frame full-world TActorIterator<AActor>!
+	for (const TWeakObjectPtr<ULightComponentBase>& WeakLight : TrackedLights)
 	{
-		return;
-	}
-
-	for (TActorIterator<AActor> It(World); It; ++It)
-	{
-		AActor* Actor = *It;
-		if (!Actor || Actor->IsHidden())
+		ULightComponentBase* BaseComp = WeakLight.Get();
+		if (!BaseComp || !BaseComp->IsVisible() || !BaseComp->bAffectsWorld ||
+			!BaseComp->bAffectGlobalIllumination || BaseComp->Intensity <= 0.0f ||
+			BaseComp->IndirectLightingIntensity <= 0.0f)
+		{
+			continue;
+		}
+		if (const AActor* Owner = BaseComp->GetOwner(); Owner && Owner->IsHidden())
 		{
 			continue;
 		}
 
-		TInlineComponentArray<ULightComponentBase*> LightComps;
-		Actor->GetComponents(LightComps);
-		for (ULightComponentBase* BaseComp : LightComps)
+		if (USkyLightComponent* Sky = Cast<USkyLightComponent>(BaseComp))
 		{
-			if (!BaseComp || !BaseComp->IsVisible() || !BaseComp->bAffectsWorld ||
-				!BaseComp->bAffectGlobalIllumination || BaseComp->Intensity <= 0.0f ||
-				BaseComp->IndirectLightingIntensity <= 0.0f)
-			{
-				continue;
-			}
+			OutSkyColor = Sky->GetLightColor() * (Sky->Intensity * Sky->IndirectLightingIntensity);
+			continue;
+		}
 
-			if (USkyLightComponent* Sky = Cast<USkyLightComponent>(BaseComp))
-			{
-				OutSkyColor = Sky->GetLightColor() * (Sky->Intensity * Sky->IndirectLightingIntensity);
-				continue;
-			}
+		if (OutLights.Num() >= 16)
+		{
+			continue;
+		}
 
-			if (OutLights.Num() >= 16)
-			{
-				continue;
-			}
-
-			if (UDirectionalLightComponent* Dir = Cast<UDirectionalLightComponent>(BaseComp))
-			{
-				const FVector3f Forward = FVector3f(Dir->GetComponentRotation().Vector()).GetSafeNormal();
-				const FLinearColor Col = Dir->GetColoredLightBrightness() * Dir->IndirectLightingIntensity;
-				FBrickGILightGPU L;
-				L.Position_Radius = FVector4f(-Forward.X, -Forward.Y, -Forward.Z, 0.0f);
-				L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 0.0f);
-				L.Direction_CosOuter = FVector4f(Forward.X, Forward.Y, Forward.Z, -1.0f);
-				L.ExtraParams = FVector4f::Zero();
-				OutLights.Add(L);
-			}
-			else if (USpotLightComponent* Spot = Cast<USpotLightComponent>(BaseComp))
-			{
-				const FVector3f Pos = FVector3f(Spot->GetComponentLocation());
-				const FVector3f Forward = FVector3f(Spot->GetComponentRotation().Vector()).GetSafeNormal();
-				// Match UE / Lumen direct lighting units including color temperature and IndirectLightingIntensity.
-				const FLinearColor Col = Spot->GetColoredLightBrightness() * Spot->IndirectLightingIntensity;
-				const float ClampedInner = FMath::Clamp(Spot->InnerConeAngle, 0.0f, 89.0f);
-				const float ClampedOuter = FMath::Clamp(Spot->OuterConeAngle, ClampedInner + 0.01f, 89.5f);
-				const float CosInner = FMath::Cos(FMath::DegreesToRadians(ClampedInner));
-				const float CosOuter = FMath::Cos(FMath::DegreesToRadians(ClampedOuter));
-				const float InvCosDiff = 1.0f / FMath::Max(CosInner - CosOuter, 0.0001f);
-				FBrickGILightGPU L;
-				L.Position_Radius = FVector4f(Pos.X, Pos.Y, Pos.Z, Spot->AttenuationRadius);
-				// Low 2 bits = light type; upper bits = 4 * FalloffExponent when the light has no inverse-squared falloff.
-				const float FalloffPack = Spot->bUseInverseSquaredFalloff ? 0.0f : 4.0f * FMath::Max(Spot->LightFalloffExponent, 1.0f);
-				L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 2.0f + FalloffPack);
-				L.Direction_CosOuter = FVector4f(Forward.X, Forward.Y, Forward.Z, CosOuter);
-				L.ExtraParams = FVector4f(CosInner, InvCosDiff, 0.0f, 0.0f);
-				OutLights.Add(L);
-			}
-			else if (URectLightComponent* Rect = Cast<URectLightComponent>(BaseComp))
-			{
-				const FVector3f Pos = FVector3f(Rect->GetComponentLocation());
-				const FVector3f Forward = FVector3f(Rect->GetComponentRotation().Vector()).GetSafeNormal();
-				const FLinearColor Col = Rect->GetColoredLightBrightness() * Rect->IndirectLightingIntensity;
-				const float HalfW = FMath::Max(Rect->SourceWidth * 0.5f, 1.0f);
-				const float HalfH = FMath::Max(Rect->SourceHeight * 0.5f, 1.0f);
-				const float AreaOverTwoPi = FMath::Max((Rect->SourceWidth * Rect->SourceHeight) / (2.0f * PI), 1.0f);
-				FBrickGILightGPU L;
-				L.Position_Radius = FVector4f(Pos.X, Pos.Y, Pos.Z, Rect->AttenuationRadius);
-				// URectLightComponent is always physically inverse-squared (FalloffPack = 0)
-				L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 3.0f);
-				L.Direction_CosOuter = FVector4f(Forward.X, Forward.Y, Forward.Z, 0.0f);
-				L.ExtraParams = FVector4f(HalfW, HalfH, AreaOverTwoPi, 0.0f);
-				OutLights.Add(L);
-			}
-			else if (UPointLightComponent* Point = Cast<UPointLightComponent>(BaseComp))
-			{
-				const FVector3f Pos = FVector3f(Point->GetComponentLocation());
-				const FLinearColor Col = Point->GetColoredLightBrightness() * Point->IndirectLightingIntensity;
-				FBrickGILightGPU L;
-				L.Position_Radius = FVector4f(Pos.X, Pos.Y, Pos.Z, Point->AttenuationRadius);
-				const float FalloffPack = Point->bUseInverseSquaredFalloff ? 0.0f : 4.0f * FMath::Max(Point->LightFalloffExponent, 1.0f);
-				L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 1.0f + FalloffPack);
-				L.Direction_CosOuter = FVector4f(0.0f, 0.0f, -1.0f, -1.0f);
-				L.ExtraParams = FVector4f::Zero();
-				OutLights.Add(L);
-			}
+		if (UDirectionalLightComponent* Dir = Cast<UDirectionalLightComponent>(BaseComp))
+		{
+			const FVector3f Forward = FVector3f(Dir->GetComponentRotation().Vector()).GetSafeNormal();
+			const FLinearColor Col = Dir->GetColoredLightBrightness() * Dir->IndirectLightingIntensity;
+			FBrickGILightGPU L;
+			L.Position_Radius = FVector4f(-Forward.X, -Forward.Y, -Forward.Z, 0.0f);
+			L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 0.0f);
+			L.Direction_CosOuter = FVector4f(Forward.X, Forward.Y, Forward.Z, -1.0f);
+			L.ExtraParams = FVector4f::Zero();
+			OutLights.Add(L);
+		}
+		else if (USpotLightComponent* Spot = Cast<USpotLightComponent>(BaseComp))
+		{
+			const FVector3f Pos = FVector3f(Spot->GetComponentLocation());
+			const FVector3f Forward = FVector3f(Spot->GetComponentRotation().Vector()).GetSafeNormal();
+			// Match UE / Lumen direct lighting units including color temperature and IndirectLightingIntensity.
+			const FLinearColor Col = Spot->GetColoredLightBrightness() * Spot->IndirectLightingIntensity;
+			const float ClampedInner = FMath::Clamp(Spot->InnerConeAngle, 0.0f, 89.0f);
+			const float ClampedOuter = FMath::Clamp(Spot->OuterConeAngle, ClampedInner + 0.01f, 89.5f);
+			const float CosInner = FMath::Cos(FMath::DegreesToRadians(ClampedInner));
+			const float CosOuter = FMath::Cos(FMath::DegreesToRadians(ClampedOuter));
+			const float InvCosDiff = 1.0f / FMath::Max(CosInner - CosOuter, 0.0001f);
+			FBrickGILightGPU L;
+			L.Position_Radius = FVector4f(Pos.X, Pos.Y, Pos.Z, Spot->AttenuationRadius);
+			// Low 2 bits = light type; upper bits = 4 * FalloffExponent when the light has no inverse-squared falloff.
+			const float FalloffPack = Spot->bUseInverseSquaredFalloff ? 0.0f : 4.0f * FMath::Max(Spot->LightFalloffExponent, 1.0f);
+			L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 2.0f + FalloffPack);
+			L.Direction_CosOuter = FVector4f(Forward.X, Forward.Y, Forward.Z, CosOuter);
+			L.ExtraParams = FVector4f(CosInner, InvCosDiff, 0.0f, 0.0f);
+			OutLights.Add(L);
+		}
+		else if (URectLightComponent* Rect = Cast<URectLightComponent>(BaseComp))
+		{
+			const FVector3f Pos = FVector3f(Rect->GetComponentLocation());
+			const FVector3f Forward = FVector3f(Rect->GetComponentRotation().Vector()).GetSafeNormal();
+			const FLinearColor Col = Rect->GetColoredLightBrightness() * Rect->IndirectLightingIntensity;
+			const float HalfW = FMath::Max(Rect->SourceWidth * 0.5f, 1.0f);
+			const float HalfH = FMath::Max(Rect->SourceHeight * 0.5f, 1.0f);
+			const float AreaOverTwoPi = FMath::Max((Rect->SourceWidth * Rect->SourceHeight) / (2.0f * PI), 1.0f);
+			FBrickGILightGPU L;
+			L.Position_Radius = FVector4f(Pos.X, Pos.Y, Pos.Z, Rect->AttenuationRadius);
+			// URectLightComponent is always physically inverse-squared (FalloffPack = 0)
+			L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 3.0f);
+			L.Direction_CosOuter = FVector4f(Forward.X, Forward.Y, Forward.Z, 0.0f);
+			L.ExtraParams = FVector4f(HalfW, HalfH, AreaOverTwoPi, 0.0f);
+			OutLights.Add(L);
+		}
+		else if (UPointLightComponent* Point = Cast<UPointLightComponent>(BaseComp))
+		{
+			const FVector3f Pos = FVector3f(Point->GetComponentLocation());
+			const FLinearColor Col = Point->GetColoredLightBrightness() * Point->IndirectLightingIntensity;
+			FBrickGILightGPU L;
+			L.Position_Radius = FVector4f(Pos.X, Pos.Y, Pos.Z, Point->AttenuationRadius);
+			const float FalloffPack = Point->bUseInverseSquaredFalloff ? 0.0f : 4.0f * FMath::Max(Point->LightFalloffExponent, 1.0f);
+			L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 1.0f + FalloffPack);
+			L.Direction_CosOuter = FVector4f(0.0f, 0.0f, -1.0f, -1.0f);
+			L.ExtraParams = FVector4f::Zero();
+			OutLights.Add(L);
 		}
 	}
 }
@@ -890,6 +918,45 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 	if (!World || CVarBrickGIEnable.GetValueOnGameThread() == 0)
 	{
 		return;
+	}
+
+	const int32 RequestedTier = CVarBrickGIQualityTier.GetValueOnGameThread();
+	if (RequestedTier != LastQualityTier)
+	{
+		LastQualityTier = RequestedTier;
+		if (RequestedTier == 0)
+		{
+			// Mobile Low/Mid 60 FPS preset
+			CVarBrickGIHalfProbeRays->Set(1, ECVF_SetByCode);
+			CVarBrickGIRadiosityRays->Set(4, ECVF_SetByCode);
+			CVarBrickGILightingUpdateInterval->Set(2, ECVF_SetByCode);
+			CVarBrickGIScreenTrace->Set(1, ECVF_SetByCode);
+			CVarBrickGIScreenTraceQuality->Set(0, ECVF_SetByCode);
+			CVarBrickGISpecularGI->Set(0, ECVF_SetByCode);
+			UE_LOG(LogMobileBrickGI, Display, TEXT("QualityTier=0 applied (Mobile Low/Mid: HalfProbeRays=1, RadRays=4, LightInterval=2, SpecularGI=0)"));
+		}
+		else if (RequestedTier == 1)
+		{
+			// Mobile High / Flagship preset
+			CVarBrickGIHalfProbeRays->Set(0, ECVF_SetByCode);
+			CVarBrickGIRadiosityRays->Set(8, ECVF_SetByCode);
+			CVarBrickGILightingUpdateInterval->Set(1, ECVF_SetByCode);
+			CVarBrickGIScreenTrace->Set(1, ECVF_SetByCode);
+			CVarBrickGIScreenTraceQuality->Set(0, ECVF_SetByCode);
+			CVarBrickGISpecularGI->Set(0, ECVF_SetByCode);
+			UE_LOG(LogMobileBrickGI, Display, TEXT("QualityTier=1 applied (Mobile High: HalfProbeRays=0, RadRays=8, LightInterval=1, SpecularGI=0)"));
+		}
+		else if (RequestedTier >= 2)
+		{
+			// High-End / PC Ultra preset
+			CVarBrickGIHalfProbeRays->Set(0, ECVF_SetByCode);
+			CVarBrickGIRadiosityRays->Set(8, ECVF_SetByCode);
+			CVarBrickGILightingUpdateInterval->Set(1, ECVF_SetByCode);
+			CVarBrickGIScreenTrace->Set(1, ECVF_SetByCode);
+			CVarBrickGIScreenTraceQuality->Set(1, ECVF_SetByCode);
+			CVarBrickGISpecularGI->Set(1, ECVF_SetByCode);
+			UE_LOG(LogMobileBrickGI, Display, TEXT("QualityTier=2 applied (PC/Ultra: 16-step 10m ScreenTrace + SpecularGI=1)"));
+		}
 	}
 
 	const float CurrentVoxelSize = FMath::Max(10.0f, CVarBrickGIVoxelSizeCm.GetValueOnGameThread());
@@ -970,12 +1037,7 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		MapBoxMinGlobalBrick.Y * BrickSizeCm,
 		MapBoxMinGlobalBrick.Z * BrickSizeCm);
 
-	// 1. Scan StaticMeshComponents for added, moved, or removed geometry (SIGGRAPH 2024 p.12)
-	for (auto& Pair : TrackedPrimitives)
-	{
-		Pair.Value.bSeenThisFrame = false;
-	}
-
+	// 1. Scan StaticMeshComponents for added, moved, or removed geometry (Spec 008: split Static vs Movable + cached Lights)
 	TSet<FIntVector3> DirtyBrickSet;
 	auto MarkBoundsDirty = [&](const FBox& Box)
 	{
@@ -1001,45 +1063,127 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		}
 	};
 
-	for (TActorIterator<AActor> It(World); It; ++It)
+	const bool bDoFullRescan = bNeedsFullActorRescan || TrackedPrimitives.IsEmpty() || (++StaticRescanCounter >= 60);
+	if (bDoFullRescan)
 	{
-		AActor* Actor = *It;
-		if (!Actor || Actor->IsHidden())
+		bNeedsFullActorRescan = false;
+		StaticRescanCounter = 0;
+		MovablePrimitives.Reset();
+		TrackedLights.Reset();
+
+		for (auto& Pair : TrackedPrimitives)
 		{
-			continue;
+			Pair.Value.bSeenThisFrame = false;
 		}
 
-		TInlineComponentArray<UStaticMeshComponent*> MeshComps;
-		Actor->GetComponents(MeshComps);
-		for (UStaticMeshComponent* Comp : MeshComps)
+		for (TActorIterator<AActor> It(World); It; ++It)
 		{
-			if (!Comp || !Comp->IsVisible() || !Comp->GetStaticMesh())
-			{
-				continue;
-			}
-			// Skip sky sphere / huge non-shadow background meshes (> 200m extent)
-			const FBox WorldBounds = Comp->Bounds.GetBox();
-			if (WorldBounds.GetExtent().GetMax() > 20000.0)
+			AActor* Actor = *It;
+			if (!Actor)
 			{
 				continue;
 			}
 
-			const FTransform CurXform = Comp->GetComponentTransform();
-			FBrickGIPrimitiveState* State = TrackedPrimitives.Find(Comp);
-			if (!State)
+			// Cache all light components in the same single pass (including currently hidden lights so instant toggle works)
+			TInlineComponentArray<ULightComponentBase*> LightComps;
+			Actor->GetComponents(LightComps);
+			for (ULightComponentBase* LightComp : LightComps)
 			{
-				FBrickGIPrimitiveState NewState;
-				NewState.WorldBounds = WorldBounds;
-				NewState.WorldTransform = CurXform;
-				NewState.bSeenThisFrame = true;
-				TrackedPrimitives.Add(Comp, NewState);
-				MarkBoundsDirty(WorldBounds);
+				if (LightComp)
+				{
+					TrackedLights.Add(LightComp);
+				}
 			}
-			else
+
+			if (Actor->IsHidden())
 			{
-				State->bSeenThisFrame = true;
+				continue;
+			}
+
+			TInlineComponentArray<UStaticMeshComponent*> MeshComps;
+			Actor->GetComponents(MeshComps);
+			for (UStaticMeshComponent* Comp : MeshComps)
+			{
+				if (!Comp || !Comp->IsVisible() || !Comp->GetStaticMesh())
+				{
+					continue;
+				}
+				// Skip sky sphere / huge non-shadow background meshes (> 200m extent)
+				const FBox WorldBounds = Comp->Bounds.GetBox();
+				if (WorldBounds.GetExtent().GetMax() > 20000.0)
+				{
+					continue;
+				}
+
+				if (Comp->Mobility != EComponentMobility::Static)
+				{
+					MovablePrimitives.Add(Comp);
+				}
+
+				const FTransform CurXform = Comp->GetComponentTransform();
+				FBrickGIPrimitiveState* State = TrackedPrimitives.Find(Comp);
+				if (!State)
+				{
+					FBrickGIPrimitiveState NewState;
+					NewState.WorldBounds = WorldBounds;
+					NewState.WorldTransform = CurXform;
+					NewState.bSeenThisFrame = true;
+					TrackedPrimitives.Add(Comp, NewState);
+					MarkBoundsDirty(WorldBounds);
+				}
+				else
+				{
+					State->bSeenThisFrame = true;
+					if (!State->WorldTransform.Equals(CurXform, 0.05f))
+					{
+						MarkBoundsDirty(State->WorldBounds);
+						MarkBoundsDirty(WorldBounds);
+						State->WorldBounds = WorldBounds;
+						State->WorldTransform = CurXform;
+					}
+				}
+			}
+		}
+
+		// Detect deleted/hidden primitives
+		TArray<TWeakObjectPtr<UStaticMeshComponent>> RemovedComps;
+		for (const auto& Pair : TrackedPrimitives)
+		{
+			if (!Pair.Key.IsValid() || !Pair.Value.bSeenThisFrame)
+			{
+				MarkBoundsDirty(Pair.Value.WorldBounds);
+				RemovedComps.Add(Pair.Key);
+			}
+		}
+		for (const auto& Key : RemovedComps)
+		{
+			TrackedPrimitives.Remove(Key);
+		}
+	}
+	else
+	{
+		// Fast steady-state path (59/60 frames): O(NumMovable) only — ZERO TActorIterator<AActor> scans!
+		for (int32 i = MovablePrimitives.Num() - 1; i >= 0; --i)
+		{
+			const TWeakObjectPtr<UStaticMeshComponent>& WeakComp = MovablePrimitives[i];
+			UStaticMeshComponent* Comp = WeakComp.Get();
+			FBrickGIPrimitiveState* State = TrackedPrimitives.Find(WeakComp);
+			if (!Comp || !Comp->IsVisible() || !Comp->GetStaticMesh() || (Comp->GetOwner() && Comp->GetOwner()->IsHidden()))
+			{
+				if (State)
+				{
+					MarkBoundsDirty(State->WorldBounds);
+					TrackedPrimitives.Remove(WeakComp);
+				}
+				MovablePrimitives.RemoveAtSwap(i);
+				continue;
+			}
+			if (State)
+			{
+				const FTransform CurXform = Comp->GetComponentTransform();
 				if (!State->WorldTransform.Equals(CurXform, 0.05f))
 				{
+					const FBox WorldBounds = Comp->Bounds.GetBox();
 					MarkBoundsDirty(State->WorldBounds);
 					MarkBoundsDirty(WorldBounds);
 					State->WorldBounds = WorldBounds;
@@ -1047,21 +1191,6 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 				}
 			}
 		}
-	}
-
-	// Detect deleted/hidden primitives
-	TArray<TWeakObjectPtr<UStaticMeshComponent>> RemovedComps;
-	for (const auto& Pair : TrackedPrimitives)
-	{
-		if (!Pair.Key.IsValid() || !Pair.Value.bSeenThisFrame)
-		{
-			MarkBoundsDirty(Pair.Value.WorldBounds);
-			RemovedComps.Add(Pair.Key);
-		}
-	}
-	for (const auto& Key : RemovedComps)
-	{
-		TrackedPrimitives.Remove(Key);
 	}
 
 	// Re-queue any bricks whose HW voxelization fell back to WorldGridMaterial while on-demand shaders compiled

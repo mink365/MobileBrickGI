@@ -16,10 +16,10 @@ RWStructuredBuffer<uint> RWBrickPageCursor; // 1 uint per DispatchBrick (initial
 
 RWTexture3D<uint2>  RWBrickTexture;         // 128x128x32 R16G16_UINT
 RWTexture3D<float>  RWBrickOpacityAtlas;    // 512x512x8  R8
-RWTexture3D<uint>   RWBrickMappingAtlas;    // 512x512x8  R32_UINT
-RWTexture2D<uint>   RWBrickVisFacesAlbedo;  // 1024x1024  R32_UINT
-RWTexture2D<uint>   RWBrickVisFacesNormal;  // 1024x1024  R32_UINT
-RWTexture2D<float3> RWBrickVisFacesEmissive;// 1024x1024  R11G11B10F
+RWTexture3D<uint>   RWBrickMappingAtlas;    // 512x512x8  R16_UINT (4 MB - Spec 010!)
+RWTexture2D<uint>   RWBrickPageTableTex;    // 2048x64    R16_UINT (256 KB, 32 pages/brick)
+RWTexture2D<uint>   RWBrickVisFacesAlbedo;  // 1024x1024  R32_UINT (RGB8 Albedo + EmisRGBE20[19..12])
+RWTexture2D<uint>   RWBrickVisFacesNormal;  // 1024x1024  R32_UINT (Oct10-10 Normal + EmisRGBE20[11..0])
 RWTexture2D<float3> RWBrickVisFacesLighting;// 1024x1024  R11G11B10F
 
 RWTexture2D<uint>   RWBrickBitMask;         // 64x128   R32_UINT (2 rows per brick = 64 bits)
@@ -44,6 +44,16 @@ void BrickPrepareCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	RWBrickPageCursor[BrickIdx] = 0u;
 	RWBrickTexture[uint3(Cmd.BrickCoord)] = AtlasBias;
+
+	// Spec 010: Store up to 32 compact 14-bit page coords for this brick into 256 KB R16_UINT page table
+	uint NumPages = min(Cmd.PageCount, 32u);
+	[loop]
+	for (uint p = 0u; p < NumPages; ++p)
+	{
+		uint PackedPage  = BrickPageTable[Cmd.PageTableStart + p];
+		uint CompactPage = (PackedPage & 0x7Fu) | (((PackedPage >> 16u) & 0x7Fu) << 7u);
+		RWBrickPageTableTex[uint2((AtlasBias.x << 5u) + p, AtlasBias.y)] = CompactPage;
+	}
 
 	// Clear this brick's 64-bit VoxelGroup mask (legacy only) & 8x64-bit VoxelRT leaf masks before refilling
 	if (WriteLegacyMasks != 0u)
@@ -129,23 +139,21 @@ void BrickVisFaceCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		return;
 	}
 
-	// Allocate contiguous slots inside a single 8x8 page so all faces of this voxel stay in 1 page
-	uint MaxSlots = Cmd.PageCount * 64u;
-	uint StartSlot = 0u;
-	uint PageIndex = 0u;
+	// Allocate 2-slot-aligned contiguous slots inside a single 8x8 page so StartSlot>>1 fits 10 bits (up to 32 pages/brick)!
+	uint MaxPages   = min(Cmd.PageCount, 32u);
+	uint AllocSlots = (ValidCount + 1u) & ~1u; // 2, 2, 4, 4, 6, 6 -> StartSlot is always even (< 2048)
+	uint StartSlot  = 0u;
+	uint PageIndex  = 0u;
 	uint InPageStart = 0u;
 	bool bAllocated = false;
 
-	// Race-free page-local allocation: if StartSlot straddles a 64-slot page end,
-	// RWBrickPageCursor has already advanced into the next page, so simply retrying
-	// InterlockedAdd lands cleanly inside the next page with zero wasted padding!
 	[unroll]
 	for (uint attempt = 0u; attempt < 4u; ++attempt)
 	{
-		InterlockedAdd(RWBrickPageCursor[BrickIdx], ValidCount, StartSlot);
+		InterlockedAdd(RWBrickPageCursor[BrickIdx], AllocSlots, StartSlot);
 		PageIndex   = StartSlot >> 6u;
 		InPageStart = StartSlot & 63u;
-		if (PageIndex >= Cmd.PageCount)
+		if (PageIndex >= MaxPages)
 		{
 			break;
 		}
@@ -156,7 +164,7 @@ void BrickVisFaceCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 	}
 
-	if (!bAllocated || PageIndex >= Cmd.PageCount)
+	if (!bAllocated || PageIndex >= MaxPages)
 	{
 		RWBrickMappingAtlas[AtlasVoxelCoord] = 0u;
 		return;
@@ -166,9 +174,7 @@ void BrickVisFaceCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	uint2 PageCoord = uint2(PackedPage & 0xFFFFu, (PackedPage >> 16u) & 0xFFFFu);
 	uint2 PageBasePx = PageCoord * VISFACE_PAGE_DIM;
 
-	uint XBias = PageBasePx.x + (InPageStart & 7u);
-	uint YBias = PageBasePx.y + (InPageStart >> 3u);
-	RWBrickMappingAtlas[AtlasVoxelCoord] = PackBrickMapping(XBias, YBias, FaceBit);
+	RWBrickMappingAtlas[AtlasVoxelCoord] = PackBrickMapping16(StartSlot, FaceBit);
 
 	uint WriteIdx = InPageStart;
 	[unroll]
@@ -178,9 +184,9 @@ void BrickVisFaceCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		{
 			FTempVoxelFace Face = TempBrickFaces[BaseFace + f2];
 			uint2 Texel = PageBasePx + uint2(WriteIdx & 7u, WriteIdx >> 3u);
-			RWBrickVisFacesAlbedo[Texel]   = PackRGBA8(float4(Face.AlbedoOpacity.rgb, 1.0));
-			RWBrickVisFacesNormal[Texel]   = PackNormalU32(Face.NormalEmissive.xyz);
-			RWBrickVisFacesEmissive[Texel] = Face.EmissivePad.rgb;
+			uint EmisRGBE20 = PackEmissiveRGBE20(Face.EmissivePad.rgb);
+			RWBrickVisFacesAlbedo[Texel]   = PackAlbedoWithEmisHi(Face.AlbedoOpacity.rgb, EmisRGBE20);
+			RWBrickVisFacesNormal[Texel]   = PackNormalOct20WithEmisLo(Face.NormalEmissive.xyz, EmisRGBE20);
 			RWBrickVisFacesLighting[Texel] = Face.EmissivePad.rgb;
 			WriteIdx += 1u;
 		}

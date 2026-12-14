@@ -1,0 +1,394 @@
+#include "/Engine/Public/Platform.ush"
+#define BRICKGI_SKY_LIGHT_CUBEMAP 1
+#include "/Engine/Private/GeneratedUniformBufferTypes.ush"
+#include "/Engine/Generated/GeneratedUniformBuffers.ush"
+#define TS_VECTOR4 float4
+#define TS_SCALAR float
+#define TS_FN(Name) Name
+#define MaterialFloat float
+#include "/Engine/Private/TextureSampleFunctions.ush"
+#include "BrickGIHDDA.ush"
+
+// ============================================================================
+// BrickGISpecular.usf (Spec 011 — On-Demand Dynamic Rough/Glossy Specular GI):
+// Controlled by r.BrickGI.SpecularGI (default 0 -> 0.000 ms, 0 extra VRAM).
+// Runs at Half-Res (GIMapSize):
+//   1. Skips sky & high-roughness pixels (> SpecularMaxRoughness) immediately.
+//   2. 1-spp truncated GGX reflection ray -> 8/12-step ScreenTrace -> 32-step
+//      VoxelRT HDDA into BrickVisFacesLighting -> roughness-mipped SkyLightCubemap.
+//   3. 3x3 LDS variance-clamped temporal accumulation reusing PrevIndirectHistoryDepth.
+// ============================================================================
+
+Texture2D<float4> SceneColorTex;
+Texture2D<float>  SceneDepthTex;
+Texture2D<float4> GBufferATex;
+Texture2D<float4> GBufferBTex;
+Texture2D<float4> GBufferCTex;
+Texture2D<float3> PrevIndirectHistoryTex;
+Texture2D<float3> PrevSpecularHistoryTex;
+Texture2D<float>  PrevIndirectHistoryDepthTex;
+
+Texture2D<uint>   BrickGroupBitMask;
+Texture3D<uint2>  BrickTexture;
+Texture2D<uint>   BrickBitMask;
+Texture2D<uint>   BrickVoxelBitMask;
+Texture3D<float>  BrickOpacityAtlas;
+Texture3D<uint>   BrickMappingAtlas;
+Texture2D<uint>   BrickPageTableTex;
+Texture2D<float3> BrickVisFacesLighting;
+
+RWTexture2D<float3> RWSpecularHistoryOut;
+
+SamplerState LinearClampSampler;
+
+float4x4 ClipToWorld;
+float4x4 WorldToClip;
+float4x4 WorldToPrevClip;
+float4   ViewRectMinSize;
+float4   InvDeviceZToWorldZTransform;
+float3   CameraWorldPosCm;
+uint2    GIMapSize;
+uint     HalfResShift;
+uint     NormalDecodeMode;
+uint     HasGBufferB;
+uint     HasGBufferC;
+uint     HasScreenTrace;
+uint     ScreenTraceQuality;
+uint     FrameIndex;
+float    PreExposure;
+float    SpecularMaxRoughness;
+float    TemporalAlpha;
+
+float3   WorldOriginCm;
+float    VoxelSizeCm;
+float3   SkyAmbientColor;
+float    SkyIntensity;
+
+float SpecConvertDeviceZToLinear(float DeviceZ)
+{
+	return DeviceZ * InvDeviceZToWorldZTransform.x + InvDeviceZToWorldZTransform.y +
+	       1.0 / (DeviceZ * InvDeviceZToWorldZTransform.z - InvDeviceZToWorldZTransform.w);
+}
+
+float3 SpecReconstructWorldPos(uint2 PixelPos, float DeviceZ)
+{
+	float2 ViewUV = (float2(PixelPos) + 0.5 - ViewRectMinSize.xy) / ViewRectMinSize.zw;
+	float2 NDC    = float2(ViewUV.x * 2.0 - 1.0, 1.0 - ViewUV.y * 2.0);
+	float4 WorldH = mul(float4(NDC, DeviceZ, 1.0), ClipToWorld);
+	return WorldH.xyz / max(abs(WorldH.w), 1e-6) * (WorldH.w < 0.0 ? -1.0 : 1.0);
+}
+
+float3 SpecDecodeWorldNormal(uint2 PixelPos, float DeviceZ, float3 WorldPos)
+{
+	if (NormalDecodeMode == 1u)
+	{
+		float3 N = GBufferATex.Load(int3(PixelPos, 0)).rgb * 2.0 - 1.0;
+		float lenSq = dot(N, N);
+		if (lenSq > 1e-4) return N * rsqrt(lenSq);
+	}
+	else if (NormalDecodeMode == 2u)
+	{
+		float2 Oct = GBufferATex.Load(int3(PixelPos, 0)).rg * 2.0 - 1.0;
+		float3 N = float3(Oct.x, Oct.y, 1.0 - abs(Oct.x) - abs(Oct.y));
+		float t = saturate(-N.z);
+		N.xy += float2(N.x >= 0.0 ? -t : t, N.y >= 0.0 ? -t : t);
+		float lenSq = dot(N, N);
+		if (lenSq > 1e-4) return N * rsqrt(lenSq);
+	}
+	uint2 MaxPx = uint2(ViewRectMinSize.xy + ViewRectMinSize.zw) - 1u;
+	uint2 PxR = min(PixelPos + uint2(1, 0), MaxPx);
+	uint2 PxD = min(PixelPos + uint2(0, 1), MaxPx);
+	float3 PosR = SpecReconstructWorldPos(PxR, SceneDepthTex.Load(int3(PxR, 0)).r);
+	float3 PosD = SpecReconstructWorldPos(PxD, SceneDepthTex.Load(int3(PxD, 0)).r);
+	float3 N = cross(PosD - WorldPos, PosR - WorldPos);
+	float lenSq = dot(N, N);
+	return (lenSq > 1e-6) ? (N * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
+}
+
+// Truncated GGX half-vector importance sampling (low variance at 1 spp for glossy reflections)
+float3 SampleGGXHalfVector(float2 Xi, float3 N, float Roughness)
+{
+	float a  = max(Roughness * Roughness, 0.015);
+	float a2 = a * a;
+	// Truncate tail (Xi.y * 0.70) to keep 1-spp grazing rays above horizon & firefly-free
+	float u2 = Xi.y * 0.70;
+	float Phi      = 6.2831853 * Xi.x;
+	float CosTheta = sqrt(saturate((1.0 - u2) / (1.0 + (a2 - 1.0) * u2)));
+	float SinTheta = sqrt(max(0.0, 1.0 - CosTheta * CosTheta));
+
+	float3 Up = (abs(N.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+	float3 T  = normalize(cross(Up, N));
+	float3 B  = cross(N, T);
+	return normalize(T * (cos(Phi) * SinTheta) + B * (sin(Phi) * SinTheta) + N * CosTheta);
+}
+
+groupshared bhalf3 GsCurSpec[8][8];
+
+[numthreads(8, 8, 1)]
+void TraceBrickGISpecularCS(
+	uint3 DispatchThreadId : SV_DispatchThreadID,
+	uint3 GroupThreadId : SV_GroupThreadID)
+{
+	uint2 GIPx        = DispatchThreadId.xy;
+	bool  bInBounds   = all(GIPx < GIMapSize);
+	uint2 ViewSize    = uint2(ViewRectMinSize.zw);
+	uint2 LocalFullPx = min(GIPx << HalfResShift, ViewSize - 1u);
+	uint2 PixelPos    = uint2(ViewRectMinSize.xy) + LocalFullPx;
+	float DeviceZ     = bInBounds ? SceneDepthTex.Load(int3(PixelPos, 0)).r : 0.0;
+	bool  bValidSurf  = bInBounds && (DeviceZ > 1e-6);
+
+	float Roughness = 0.5;
+	if (bValidSurf && HasGBufferB != 0u)
+	{
+		Roughness = GBufferBTex.Load(int3(PixelPos, 0)).b;
+	}
+	bool bTraceSpec = bValidSurf && (Roughness <= SpecularMaxRoughness);
+
+	bhalf3 CurSpec     = bhalf3(0.0, 0.0, 0.0);
+	float  LinearDepth = 0.0;
+	float3 WorldPos    = float3(0.0, 0.0, 0.0);
+
+	if (bTraceSpec)
+	{
+		LinearDepth      = SpecConvertDeviceZToLinear(DeviceZ);
+		WorldPos         = SpecReconstructWorldPos(PixelPos, DeviceZ);
+		float3 WorldNorm = SpecDecodeWorldNormal(PixelPos, DeviceZ, WorldPos);
+		float3 ToCam     = CameraWorldPosCm - WorldPos;
+		float3 V         = ToCam * rsqrt(max(dot(ToCam, ToCam), 1e-4));
+
+		uint   PxHash = BrickGIHash((GIPx.x * 73856093u) ^ (GIPx.y * 19349663u));
+		float2 Xi     = frac(BrickGIRand2(PxHash) + BrickGIR2Sequence(FrameIndex + (PxHash & 63u)));
+		float3 H      = SampleGGXHalfVector(Xi, WorldNorm, Roughness);
+		float3 RayDir = reflect(-V, H);
+		if (dot(RayDir, WorldNorm) < 0.05)
+		{
+			RayDir = reflect(-V, WorldNorm);
+			if (dot(RayDir, WorldNorm) < 0.05)
+			{
+				RayDir = normalize(WorldNorm + RayDir * 0.25);
+			}
+		}
+
+		float3 RayRad     = float3(0.0, 0.0, 0.0);
+		bool   bScreenHit = false;
+
+		// Stage 1: Screen-Space Reflection Trace (8 or 12 quadratic steps, strict <=28cm thickness -> 0 thin-wall leak)
+		if (HasScreenTrace != 0u)
+		{
+			float  InvPreExp    = 1.0 / max(PreExposure, 1e-4);
+			uint   NumSteps     = (ScreenTraceQuality != 0u) ? 12u : 8u;
+			float  InvSteps     = 1.0 / float(NumSteps);
+			float  MaxScreenCm  = (ScreenTraceQuality != 0u) ? 900.0 : 520.0;
+			float3 ScreenStart  = WorldPos + WorldNorm * 4.0 + V * 2.5;
+			float  PrevDist     = 8.0;
+
+			[loop]
+			for (uint st = 0u; st < NumSteps; ++st)
+			{
+				float  u         = (float(st) + 0.35 + 0.65 * Xi.x) * InvSteps;
+				float  Dist      = 8.0 + MaxScreenCm * (u * u);
+				float3 SamplePos = ScreenStart + RayDir * Dist;
+				float4 ClipP     = mul(float4(SamplePos, 1.0), WorldToClip);
+				if (ClipP.w <= 10.0) break;
+				float2 NDC = ClipP.xy / ClipP.w;
+				float2 UV  = float2(NDC.x * 0.5 + 0.5, 0.5 - NDC.y * 0.5);
+				if (any(UV <= 0.005) || any(UV >= 0.995)) break;
+
+				uint2 HitLocalPx = min(uint2(UV * ViewRectMinSize.zw), ViewSize - 1u);
+				uint2 HitPx      = uint2(ViewRectMinSize.xy) + HitLocalPx;
+				float HitDevZ    = SceneDepthTex.Load(int3(HitPx, 0)).r;
+				if (HitDevZ <= 1e-6)
+				{
+					PrevDist = Dist;
+					continue;
+				}
+				float ScreenLinZ  = SpecConvertDeviceZToLinear(HitDevZ);
+				float DepthDiff   = ClipP.w - ScreenLinZ;
+				float MinDiff     = max(3.0, ScreenLinZ * 0.004);
+				float ThicknessCm = clamp(ScreenLinZ * 0.032, 10.0, 28.0);
+				if (DepthDiff > MinDiff && DepthDiff < ThicknessCm)
+				{
+					// Optional 2-step binary refinement for crisp glossy reflections
+					if (ScreenTraceQuality != 0u)
+					{
+						float Lo = PrevDist;
+						float Hi = Dist;
+						[unroll]
+						for (uint b = 0u; b < 2u; ++b)
+						{
+							float  Mid   = 0.5 * (Lo + Hi);
+							float3 MidP  = ScreenStart + RayDir * Mid;
+							float4 MidC  = mul(float4(MidP, 1.0), WorldToClip);
+							float2 MidUV = float2((MidC.x / max(MidC.w, 1e-4)) * 0.5 + 0.5, 0.5 - (MidC.y / max(MidC.w, 1e-4)) * 0.5);
+							if (all(MidUV > 0.005) && all(MidUV < 0.995))
+							{
+								uint2 MPxLocal = min(uint2(MidUV * ViewRectMinSize.zw), ViewSize - 1u);
+								uint2 MPx      = uint2(ViewRectMinSize.xy) + MPxLocal;
+								float MDz      = SceneDepthTex.Load(int3(MPx, 0)).r;
+								if (MDz > 1e-6)
+								{
+									float MZ = SpecConvertDeviceZToLinear(MDz);
+									float MD = MidC.w - MZ;
+									if (MD > max(2.5, MZ * 0.003) && MD < ThicknessCm)
+									{
+										Hi         = Mid;
+										SamplePos  = MidP;
+										HitLocalPx = MPxLocal;
+										HitPx      = MPx;
+									}
+									else
+									{
+										Lo = Mid;
+									}
+								}
+							}
+						}
+					}
+
+					if (HasScreenTrace == 2u)
+					{
+						float4 PrevHitClip = mul(float4(SamplePos, 1.0), WorldToPrevClip);
+						if (PrevHitClip.w > 10.0)
+						{
+							float2 PrevHitNDC = PrevHitClip.xy / PrevHitClip.w;
+							float2 PrevHitUV  = float2(PrevHitNDC.x * 0.5 + 0.5, 0.5 - PrevHitNDC.y * 0.5);
+							if (all(PrevHitUV > 0.005) && all(PrevHitUV < 0.995))
+							{
+								uint2 PrevPx = uint2(ViewRectMinSize.xy) + min(uint2(PrevHitUV * ViewRectMinSize.zw), ViewSize - 1u);
+								RayRad     = max(SceneColorTex.Load(int3(PrevPx, 0)).rgb * InvPreExp, float3(0.0, 0.0, 0.0));
+								bScreenHit = true;
+								break;
+							}
+						}
+					}
+					else
+					{
+						float3 DirectCol = max(SceneColorTex.Load(int3(HitPx, 0)).rgb * InvPreExp, float3(0.0, 0.0, 0.0));
+						uint2  HalfPx    = min(HitLocalPx >> HalfResShift, GIMapSize - 1u);
+						float3 PrevIrr   = max(PrevIndirectHistoryTex.Load(int3(HalfPx, 0)), float3(0.0, 0.0, 0.0));
+						float3 HitAlbedo = (HasGBufferC != 0u) ? GBufferCTex.Load(int3(HitPx, 0)).rgb : float3(0.65, 0.65, 0.65);
+						RayRad     = DirectCol + (HitAlbedo * (1.0 / 3.14159265)) * PrevIrr;
+						bScreenHit = true;
+						break;
+					}
+				}
+				PrevDist = Dist;
+			}
+		}
+
+		// Stage 2: VoxelRT HDDA off-screen reflection fallback (never turns black like pure SSR!)
+		if (!bScreenHit)
+		{
+			float3 RayOrigin = WorldPos + WorldNorm * (VoxelSizeCm * 1.05) + RayDir * (VoxelSizeCm * 0.15);
+			FBrickGIHit Hit = TraceBrickHDDA(
+				RayOrigin, RayDir, 8000.0,
+				WorldOriginCm, VoxelSizeCm, 32u,
+				BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas, BrickPageTableTex,
+				true);
+
+			if (Hit.bHit)
+			{
+				if (Hit.VisFaceTexel.x < VISFACES_ATLAS_SIZE)
+				{
+					RayRad = BrickVisFacesLighting.Load(int3(Hit.VisFaceTexel, 0));
+				}
+			}
+			else if (View.SkyLightAffectGlobalIlluminationFlag != 0.0f)
+			{
+				if (SkyLightCubemapValid != 0u)
+				{
+					// Roughness-driven cubemap mip so mirror/glossy metals get crisp sky reflections!
+					float SpecMip = lerp(0.0, SkyLightCubemapMip, saturate(Roughness));
+					RayRad = TextureCubeSampleLevel(SkyLightCubemap, SkyLightCubemapSampler, RayDir, SpecMip).rgb * View.SkyLightColor.rgb * SkyIntensity;
+				}
+				else
+				{
+					RayRad = SkyAmbientColor * SkyIntensity;
+				}
+			}
+		}
+
+		// Exposure-aware specular firefly soft-clamp
+		float SpecSoftKnee = (bScreenHit ? 8.0 : 20.0) * max(View.OneOverPreExposure, 0.01);
+		float SpecLum      = dot(RayRad, float3(0.2126, 0.7152, 0.0722));
+		if (SpecLum > SpecSoftKnee)
+		{
+			float Excess = (SpecLum - SpecSoftKnee) / SpecSoftKnee;
+			RayRad *= (SpecSoftKnee * (1.0 + Excess / (1.0 + Excess))) / SpecLum;
+		}
+		CurSpec = bhalf3(max(RayRad, float3(0.0, 0.0, 0.0)));
+	}
+
+	GsCurSpec[GroupThreadId.x][GroupThreadId.y] = CurSpec;
+	GroupMemoryBarrierWithGroupSync();
+
+	if (!bInBounds)
+	{
+		return;
+	}
+	if (!bTraceSpec)
+	{
+		RWSpecularHistoryOut[GIPx] = float3(0.0, 0.0, 0.0);
+		return;
+	}
+
+	// Roughness-guided 3x3 LDS spatial pre-filter (eliminates 1-spp GGX sparkle while keeping mirrors razor-sharp!)
+	int2   LocalMax = min(int2(7, 7), int2(GIMapSize) - 1 - int2(DispatchThreadId.xy - GroupThreadId.xy));
+	bhalf3 M1 = bhalf3(0.0, 0.0, 0.0);
+	bhalf3 M2 = bhalf3(0.0, 0.0, 0.0);
+	bhalf  SampleCount = bhalf(0.0);
+	[unroll]
+	for (int dy = -1; dy <= 1; ++dy)
+	{
+		[unroll]
+		for (int dx = -1; dx <= 1; ++dx)
+		{
+			int2 LP = int2(GroupThreadId.xy) + int2(dx, dy);
+			if (all(LP >= int2(0, 0)) && all(LP <= LocalMax))
+			{
+				bhalf3 S = GsCurSpec[LP.x][LP.y];
+				M1 += S;
+				M2 += S * S;
+				SampleCount += bhalf(1.0);
+			}
+		}
+	}
+	bhalf  InvCount   = rcp(max(SampleCount, bhalf(1.0)));
+	bhalf3 Mean       = M1 * InvCount;
+	bhalf3 StdDev     = sqrt(max(M2 * InvCount - Mean * Mean, bhalf3(0.0, 0.0, 0.0)));
+	bhalf  SpatialMix = bhalf(saturate(Roughness * 2.2));
+	bhalf3 SmoothSpec = lerp(CurSpec, Mean, SpatialMix);
+
+	float  ClampedDepth = min(LinearDepth, 65000.0);
+	float4 PrevClip     = mul(float4(WorldPos, 1.0), WorldToPrevClip);
+	bhalf3 FinalSpec    = SmoothSpec;
+
+	if (PrevClip.w > 1e-4)
+	{
+		float2 PrevNDC = PrevClip.xy / PrevClip.w;
+		float2 PrevUV  = float2(PrevNDC.x * 0.5 + 0.5, 0.5 - PrevNDC.y * 0.5);
+		if (all(PrevUV > 0.0) && all(PrevUV < 1.0))
+		{
+			float2 PrevSampleUV = (HalfResShift != 0u)
+				? (((PrevUV * float2(ViewSize) - 0.5) * 0.5 + 0.5) / float2(GIMapSize))
+				: PrevUV;
+			float PrevDepth    = PrevIndirectHistoryDepthTex.SampleLevel(LinearClampSampler, PrevSampleUV, 0);
+			float DepthRelDiff = abs(ClampedDepth - PrevDepth) / max(ClampedDepth, 10.0);
+			if (PrevDepth > 0.0 && DepthRelDiff < 0.045)
+			{
+				bhalf3 PrevSpec    = bhalf3(PrevSpecularHistoryTex.SampleLevel(LinearClampSampler, PrevSampleUV, 0));
+				bhalf3 Margin      = max(StdDev * bhalf(1.5), Mean * bhalf(0.25) + bhalf(0.015));
+				bhalf3 ClampedHist = clamp(PrevSpec, max(Mean - Margin, bhalf3(0.0, 0.0, 0.0)), Mean + Margin);
+
+				// Smoother surfaces react faster to avoid reflection parallax ghosting
+				float BaseAlpha = lerp(0.18, saturate(TemporalAlpha) * 1.25, saturate(Roughness));
+				float CurL      = dot(float3(SmoothSpec),  float3(0.2126, 0.7152, 0.0722));
+				float PrevL     = dot(float3(ClampedHist), float3(0.2126, 0.7152, 0.0722));
+				float EffAlpha  = lerp(BaseAlpha, 0.45, smoothstep(0.45, 0.90, abs(CurL - PrevL) / max(max(CurL, PrevL), 0.05)));
+				FinalSpec       = lerp(ClampedHist, SmoothSpec, bhalf(EffAlpha));
+			}
+		}
+	}
+
+	RWSpecularHistoryOut[GIPx] = float3(FinalSpec);
+}

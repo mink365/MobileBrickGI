@@ -82,6 +82,7 @@ struct FBrickGIMemoryStats
 	uint64 BrickVoxelBitMaskBytes = 0;
 	uint64 BrickOpacityAtlasBytes = 0;
 	uint64 BrickMappingAtlasBytes = 0;
+	uint64 BrickPageTableTexBytes = 0;
 	uint64 VisFacesAlbedoBytes = 0;
 	uint64 VisFacesNormalBytes = 0;
 	uint64 VisFacesLightingBytes = 0;
@@ -91,14 +92,14 @@ struct FBrickGIMemoryStats
 	uint64 GetCore9TexturesBytes() const
 	{
 		return BrickGroupBitMaskBytes + BrickTextureBytes + BrickBitMaskBytes +
-			BrickOpacityAtlasBytes + BrickMappingAtlasBytes +
+			BrickOpacityAtlasBytes + BrickMappingAtlasBytes + BrickPageTableTexBytes +
 			VisFacesAlbedoBytes + VisFacesNormalBytes + VisFacesLightingBytes + VisFacesEmissiveBytes;
 	}
 
 	uint64 GetVoxelRTOptCoreBytes() const
 	{
 		return BrickGroupBitMaskBytes + BrickTextureBytes + BrickVoxelBitMaskBytes +
-			BrickMappingAtlasBytes +
+			BrickMappingAtlasBytes + BrickPageTableTexBytes +
 			VisFacesAlbedoBytes + VisFacesNormalBytes + VisFacesLightingBytes + VisFacesEmissiveBytes;
 	}
 
@@ -165,3 +166,8 @@ extern TAutoConsoleVariable<int32> CVarBrickGIAdaptiveLightingInterval;
 extern TAutoConsoleVariable<int32> CVarBrickGIStaticCameraFrames;
 extern TAutoConsoleVariable<int32> CVarBrickGIAdaptiveChangeHoldUpdates;
 extern TAutoConsoleVariable<int32> CVarBrickGIScreenTrace;
+extern TAutoConsoleVariable<int32> CVarBrickGIScreenTraceQuality;
+extern TAutoConsoleVariable<int32> CVarBrickGISpecularGI;
+extern TAutoConsoleVariable<float> CVarBrickGISpecularIntensity;
+extern TAutoConsoleVariable<float> CVarBrickGISpecularMaxRoughness;
+extern TAutoConsoleVariable<int32> CVarBrickGIQualityTier;

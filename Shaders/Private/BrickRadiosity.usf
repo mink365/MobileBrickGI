@@ -27,6 +27,7 @@ Texture2D<uint>   BrickBitMask;
 Texture2D<uint>   BrickVoxelBitMask;
 Texture3D<float>  BrickOpacityAtlas;
 Texture3D<uint>   BrickMappingAtlas;
+Texture2D<uint>   BrickPageTableTex;
 
 Texture2D<uint>   BrickVisFacesAlbedo;
 Texture2D<uint>   BrickVisFacesNormal;
@@ -46,120 +47,152 @@ uint   NumRadiosityRays;
 uint   EnableRadiosity;
 uint   FrameIndex;
 
-[numthreads(64, 1, 1)]
-void BrickRadiosityCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+// Spec 010: 8-Lane/Face Collaborative Radiosity Tracing ([numthreads(8, 8, 1)]):
+//   GroupThreadId.y (0..7) = 8 VisibleFaces per ThreadGroup
+//   GroupThreadId.x (0..7) = 8 collaborative HDDA ray lanes per Face (1 ray/lane at default NumRadiosityRays=8!)
+// Eliminates serial 8-ray loop divergence, boosts ray-level parallelism 8x, and reduces live register footprint!
+groupshared float3 GsFaceRad[8][8];
+
+[numthreads(8, 8, 1)]
+void BrickRadiosityCS(
+	uint3 GroupId : SV_GroupID,
+	uint3 GroupThreadId : SV_GroupThreadID)
 {
 	uint TotalFaces = min(LightingFaceCounterSRV[0], MaxLightingFaces);
-	uint Idx = DispatchThreadId.x;
-	if (Idx >= TotalFaces)
+	uint Idx        = GroupId.x * 8u + GroupThreadId.y;
+	uint Lane       = GroupThreadId.x;
+
+	bool bValidFace = (Idx < TotalFaces);
+	FLightingFaceItem Item;
+	Item.PackedVoxelCoord = 0u;
+	Item.VisFaceXY        = 0u;
+	Item.FaceIndex        = 0u;
+	Item.BrickCoordPacked = 0u;
+
+	uint2  Texel         = uint2(0u, 0u);
+	float3 Direct        = float3(0.0, 0.0, 0.0);
+	bhalf3 Albedo        = bhalf3(0.0, 0.0, 0.0);
+	float3 PrevBounce    = float3(0.0, 0.0, 0.0);
+	float  PrevBounceLum = 0.0;
+	bool   bRunTrace     = false;
+
+	if (bValidFace)
 	{
-		return;
-	}
-
-	FLightingFaceItem Item = LightingFacesSRV[Idx];
-	uint2 Texel = uint2(Item.VisFaceXY & 0xFFFFu, (Item.VisFaceXY >> 16u) & 0xFFFFu);
-	float3 Direct = LightingDirectSRV[Idx].rgb;
-
-	if (EnableRadiosity == 0u || NumRadiosityRays == 0u)
-	{
-		RWLightingStagingOut[Idx] = float4(Direct, 0.0);
-		return;
-	}
-
-	bhalf3 Albedo = UnpackRGBA8Half(BrickVisFacesAlbedo.Load(int3(Texel, 0))).rgb;
-	// Zero-albedo early-out: pure black faces reflect zero multi-bounce energy -> skip all HDDA rays!
-	if (max(float(Albedo.r), max(float(Albedo.g), float(Albedo.b))) < 0.01)
-	{
-		RWLightingStagingOut[Idx] = float4(Direct, 0.0);
-		return;
-	}
-
-	uint3 BrickCoord = uint3(Item.BrickCoordPacked & 0xFFu,
-	                         (Item.BrickCoordPacked >> 8u) & 0xFFu,
-	                         (Item.BrickCoordPacked >> 16u) & 0xFFu);
-	uint3 LocalVoxel = uint3(Item.PackedVoxelCoord & 0xFu,
-	                         (Item.PackedVoxelCoord >> 4u) & 0xFu,
-	                         (Item.PackedVoxelCoord >> 8u) & 0xFu);
-
-	uint3 GlobalVoxel = BrickCoord * BRICK_VOXEL_DIM + LocalVoxel;
-	float3 VoxelCenterCm = WorldOriginCm + (float3(GlobalVoxel) + 0.5) * VoxelSizeCm;
-
-	float3 Normal  = float3(UnpackNormalU32Half(BrickVisFacesNormal.Load(int3(Texel, 0))));
-	float3 FaceDir = kFaceNormals[Item.FaceIndex];
-
-	// Push start point cleanly outside the voxel along its face direction
-	float3 RayOrigin = VoxelCenterCm + FaceDir * (VoxelSizeCm * 0.65);
-
-	float3 PrevTotal     = BrickVisFacesLightingPrev.Load(int3(Texel, 0));
-	float3 PrevBounce    = max(PrevTotal - Direct, float3(0.0, 0.0, 0.0));
-	float  PrevBounceLum = dot(PrevBounce, float3(0.2126, 0.7152, 0.0722));
-	// Exposure-aware Lumen-grade per-ray firefly soft-clamp (compare LumenRadiosity MaxRayIntensity = 40 * OneOverPreExposure)
-	// Preserves 100% of physical sunlit & emissive bounce while preventing single-ray NaN/boiling spikes.
-	float  OneOverPreExp = max(View.OneOverPreExposure, 0.01);
-	float  RaySoftKnee   = max(PrevBounceLum * 6.0 + 4.0, 20.0 * OneOverPreExp);
-
-	float3 RadianceSum = float3(0.0, 0.0, 0.0);
-	uint BaseHash = BrickGIHash((Texel.x * 1973u) ^ (Texel.y * 9277u));
-	float2 SpatialShift = BrickGIRand2(BaseHash);
-	float2 TemporalShift = BrickGIR2Sequence(FrameIndex);
-
-	// Exact rectangular 2D stratification over [0,1)^2 (e.g. 4x2 for 8 rays, 4x4 for 16 rays) + R2 temporal rotation
-	uint GridX = (NumRadiosityRays <= 4u) ? 2u : ((NumRadiosityRays <= 6u) ? 3u : ((NumRadiosityRays <= 16u) ? 4u : 5u));
-	uint GridY = max((NumRadiosityRays + GridX - 1u) / GridX, 1u);
-	float2 InvGrid = float2(1.0 / float(GridX), 1.0 / float(GridY));
-
-	for (uint r = 0u; r < NumRadiosityRays; ++r)
-	{
-		uint sy = r / GridX;
-		uint sx = r - sy * GridX;
-		float2 Stratum = (float2(float(sx), float(sy)) + frac(SpatialShift + TemporalShift + BrickGIR2Sequence(r))) * InvGrid;
-		float2 Xi = frac(Stratum);
-		float3 RayDir = SampleCosineHemisphere(Xi, Normal);
-
-		// Keep ray strictly in the face's outward hemisphere to prevent thin-wall leaks
-		if (dot(RayDir, FaceDir) < 0.05)
+		Item   = LightingFacesSRV[Idx];
+		Texel  = uint2(Item.VisFaceXY & 0xFFFFu, (Item.VisFaceXY >> 16u) & 0xFFFFu);
+		Direct = LightingDirectSRV[Idx].rgb;
+		if (EnableRadiosity != 0u && NumRadiosityRays != 0u)
 		{
-			RayDir = normalize(RayDir + FaceDir * 0.35);
+			Albedo = UnpackRGBA8Half(BrickVisFacesAlbedo.Load(int3(Texel, 0))).rgb;
+			bRunTrace = (max(float(Albedo.r), max(float(Albedo.g), float(Albedo.b))) >= 0.01);
 		}
+	}
 
-		FBrickGIHit Hit = TraceBrickHDDA(
-			RayOrigin, RayDir, 8000.0,
-			WorldOriginCm, VoxelSizeCm, 32u,
-			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas,
-			true);
+	float3 LaneRadSum = float3(0.0, 0.0, 0.0);
 
-		if (Hit.bHit)
+	if (bRunTrace)
+	{
+		uint3 BrickCoord = uint3(Item.BrickCoordPacked & 0xFFu,
+		                         (Item.BrickCoordPacked >> 8u) & 0xFFu,
+		                         (Item.BrickCoordPacked >> 16u) & 0xFFu);
+		uint3 LocalVoxel = uint3(Item.PackedVoxelCoord & 0xFu,
+		                         (Item.PackedVoxelCoord >> 4u) & 0xFu,
+		                         (Item.PackedVoxelCoord >> 8u) & 0xFu);
+
+		uint3  GlobalVoxel   = BrickCoord * BRICK_VOXEL_DIM + LocalVoxel;
+		float3 VoxelCenterCm = WorldOriginCm + (float3(GlobalVoxel) + 0.5) * VoxelSizeCm;
+
+		float3 Normal  = float3(UnpackNormalU32Half(BrickVisFacesNormal.Load(int3(Texel, 0))));
+		float3 FaceDir = kFaceNormals[Item.FaceIndex];
+
+		// Push start point cleanly outside the voxel along its face direction
+		float3 RayOrigin = VoxelCenterCm + FaceDir * (VoxelSizeCm * 0.65);
+
+		float3 PrevTotal = BrickVisFacesLightingPrev.Load(int3(Texel, 0));
+		PrevBounce       = max(PrevTotal - Direct, float3(0.0, 0.0, 0.0));
+		PrevBounceLum    = dot(PrevBounce, float3(0.2126, 0.7152, 0.0722));
+		// Exposure-aware Lumen-grade per-ray firefly soft-clamp
+		float OneOverPreExp = max(View.OneOverPreExposure, 0.01);
+		float RaySoftKnee   = max(PrevBounceLum * 6.0 + 4.0, 20.0 * OneOverPreExp);
+
+		uint   BaseHash      = BrickGIHash((Texel.x * 1973u) ^ (Texel.y * 9277u));
+		float2 SpatialShift  = BrickGIRand2(BaseHash);
+		float2 TemporalShift = BrickGIR2Sequence(FrameIndex);
+
+		// Exact rectangular 2D stratification over [0,1)^2 (e.g. 4x2 for 8 rays, 4x4 for 16 rays) + R2 temporal rotation
+		uint   GridX   = (NumRadiosityRays <= 4u) ? 2u : ((NumRadiosityRays <= 6u) ? 3u : ((NumRadiosityRays <= 16u) ? 4u : 5u));
+		uint   GridY   = max((NumRadiosityRays + GridX - 1u) / GridX, 1u);
+		float2 InvGrid = float2(1.0 / float(GridX), 1.0 / float(GridY));
+
+		for (uint r = Lane; r < NumRadiosityRays; r += 8u)
 		{
-			if (Hit.VisFaceTexel.x < VISFACES_ATLAS_SIZE)
+			uint   sy      = r / GridX;
+			uint   sx      = r - sy * GridX;
+			float2 Stratum = (float2(float(sx), float(sy)) + frac(SpatialShift + TemporalShift + BrickGIR2Sequence(r))) * InvGrid;
+			float2 Xi      = frac(Stratum);
+			float3 RayDir  = SampleCosineHemisphere(Xi, Normal);
+
+			// Keep ray strictly in the face's outward hemisphere to prevent thin-wall leaks
+			if (dot(RayDir, FaceDir) < 0.05)
 			{
-				float3 HitRad = BrickVisFacesLightingPrev.Load(int3(Hit.VisFaceTexel, 0));
-				float HitLum = dot(HitRad, float3(0.2126, 0.7152, 0.0722));
-				if (HitLum > RaySoftKnee)
+				RayDir = normalize(RayDir + FaceDir * 0.35);
+			}
+
+			FBrickGIHit Hit = TraceBrickHDDA(
+				RayOrigin, RayDir, 8000.0,
+				WorldOriginCm, VoxelSizeCm, 32u,
+				BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas, BrickPageTableTex,
+				true);
+
+			if (Hit.bHit)
+			{
+				if (Hit.VisFaceTexel.x < VISFACES_ATLAS_SIZE)
 				{
-					float Excess = (HitLum - RaySoftKnee) / RaySoftKnee;
-					float ClampedLum = RaySoftKnee * (1.0 + Excess / (1.0 + Excess));
-					HitRad *= (ClampedLum / HitLum);
+					float3 HitRad = BrickVisFacesLightingPrev.Load(int3(Hit.VisFaceTexel, 0));
+					float  HitLum = dot(HitRad, float3(0.2126, 0.7152, 0.0722));
+					if (HitLum > RaySoftKnee)
+					{
+						float Excess     = (HitLum - RaySoftKnee) / RaySoftKnee;
+						float ClampedLum = RaySoftKnee * (1.0 + Excess / (1.0 + Excess));
+						HitRad *= (ClampedLum / HitLum);
+					}
+					LaneRadSum += HitRad;
 				}
-				RadianceSum += HitRad;
+			}
+			else
+			{
+				// Escaped to sky: SkyLight cubemap sampled along the ray direction (Lumen-style) times the user multiplier
+				LaneRadSum += BrickGISkyRadiance(RayDir, SkyAmbientColor) * SkyIntensity;
 			}
 		}
-		else
-		{
-			// Escaped to sky: SkyLight cubemap sampled along the ray direction (Lumen-style) times the user multiplier
-			RadianceSum += BrickGISkyRadiance(RayDir, SkyAmbientColor) * SkyIntensity;
-		}
 	}
 
-	// Cosine-weighted PDF cancels PI/NdotL -> Radiance integral = (Albedo) * Avg(L_i)
-	// Clamp bounce reflectance slightly below 0.94 for energy stability without attenuating white walls
-	float3 BounceRadiance = min(float3(Albedo), float3(0.94, 0.94, 0.94)) * (RadianceSum / float(NumRadiosityRays));
+	// Uniform single-barrier 8-lane reduction in LDS (768 bytes, 100% ES3.1 / Metal / DX12 / Vulkan safe)
+	GsFaceRad[GroupThreadId.y][Lane] = LaneRadSum;
+	GroupMemoryBarrierWithGroupSync();
 
-	// Keep Direct lighting + Emissive instant (zero lag); temporally integrate ONLY BounceRadiance!
-	// When PrevBounceLum is near 0 (first sweep after direct lit), initialize immediately (alpha=1.0),
-	// then accumulate multi-bounce with alpha=0.25 for ~4-sweep convergence.
-	float BlendAlpha = (PrevBounceLum < 1e-4) ? 1.0 : 0.25;
-	float3 OutTotal  = Direct + lerp(PrevBounce, BounceRadiance, BlendAlpha);
-	RWLightingStagingOut[Idx] = float4(OutTotal, 0.0);
+	if (bValidFace && Lane == 0u)
+	{
+		if (!bRunTrace)
+		{
+			RWLightingStagingOut[Idx] = float4(Direct, 0.0);
+			return;
+		}
+
+		float3 RadianceSum =
+			GsFaceRad[GroupThreadId.y][0] + GsFaceRad[GroupThreadId.y][1] +
+			GsFaceRad[GroupThreadId.y][2] + GsFaceRad[GroupThreadId.y][3] +
+			GsFaceRad[GroupThreadId.y][4] + GsFaceRad[GroupThreadId.y][5] +
+			GsFaceRad[GroupThreadId.y][6] + GsFaceRad[GroupThreadId.y][7];
+
+		// Cosine-weighted PDF cancels PI/NdotL -> Radiance integral = (Albedo) * Avg(L_i)
+		float3 BounceRadiance = min(float3(Albedo), float3(0.94, 0.94, 0.94)) * (RadianceSum / float(NumRadiosityRays));
+
+		// Keep Direct lighting + Emissive instant (zero lag); temporally integrate ONLY BounceRadiance!
+		float  BlendAlpha = (PrevBounceLum < 1e-4) ? 1.0 : 0.25;
+		float3 OutTotal   = Direct + lerp(PrevBounce, BounceRadiance, BlendAlpha);
+		RWLightingStagingOut[Idx] = float4(OutTotal, 0.0);
+	}
 }
 
 // Scatter ONLY the updated visible faces (~0.1-1% of 1024x1024 atlas) back into VisFacesLightingAtlas.

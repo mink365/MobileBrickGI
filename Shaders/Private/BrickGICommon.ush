@@ -123,18 +123,83 @@ float4 UnpackRGBA8(uint p)
 	) * (1.0 / 255.0);
 }
 
-// Pack/Unpack unit normal in R32_UINT (snorm 10-10-10 or RGBA8 biased)
+// Octahedral hemisphere / full-sphere mapping for Screen Probes & 20-bit VisFace normals
+float2 OctEncode(float3 n)
+{
+	n /= (abs(n.x) + abs(n.y) + abs(n.z) + 1e-6);
+	if (n.z < 0.0)
+	{
+		float2 wrapped = (1.0 - abs(n.yx)) * float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+		n.xy = wrapped;
+	}
+	return n.xy * 0.5 + 0.5;
+}
+
+float3 OctDecode(float2 uv)
+{
+	float2 f = uv * 2.0 - 1.0;
+	float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+	float t = saturate(-n.z);
+	n.xy += float2(n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
+	return normalize(n);
+}
+
+// Spec 008: 20-bit shared-exponent HDR RGBE Emissive (R5G5B5E5, range [2^-14..65536], 0 = no emissive)
+// Packed into the 8 unused alpha bits of VisFacesAlbedo + 12 unused upper bits of Oct10-10 VisFacesNormal!
+// Retires the entire 4.000 MB 1024x1024 VisFacesEmissiveAtlas with ZERO Albedo/Normal precision loss!
+uint PackEmissiveRGBE20(float3 Emis)
+{
+	float MaxC = max(Emis.r, max(Emis.g, Emis.b));
+	if (MaxC <= 1e-4)
+	{
+		return 0u;
+	}
+	int Exp = clamp(int(ceil(log2(MaxC))) + 15, 1, 31);
+	float Scale = exp2(float(15 - Exp));
+	uint3 Q = uint3(saturate(Emis * Scale) * 31.0 + 0.5);
+	return (uint(Exp) << 15u) | (Q.b << 10u) | (Q.g << 5u) | Q.r;
+}
+
+float3 UnpackEmissiveRGBE20(uint PackedAlbedo, uint PackedNormal)
+{
+	uint RGBE = ((PackedAlbedo >> 24u) << 12u) | (PackedNormal >> 20u);
+	uint Exp  = (RGBE >> 15u) & 31u;
+	if (Exp == 0u)
+	{
+		return float3(0.0, 0.0, 0.0);
+	}
+	float Scale = exp2(float(int(Exp) - 15)) * (1.0 / 31.0);
+	float3 M = float3(
+		float( RGBE         & 31u),
+		float((RGBE >> 5u)  & 31u),
+		float((RGBE >> 10u) & 31u));
+	return M * Scale;
+}
+
+uint PackAlbedoWithEmisHi(float3 Albedo, uint EmisRGBE20)
+{
+	uint3 Q = uint3(saturate(Albedo) * 255.0 + 0.5);
+	return Q.r | (Q.g << 8u) | (Q.b << 16u) | (((EmisRGBE20 >> 12u) & 0xFFu) << 24u);
+}
+
+uint PackNormalOct20WithEmisLo(float3 Normal, uint EmisRGBE20)
+{
+	float3 nn = normalize(Normal + float3(1e-6, 0.0, 0.0));
+	float2 oct = OctEncode(nn);
+	uint2 q = uint2(saturate(oct) * 1023.0 + 0.5);
+	return (q.x & 0x3FFu) | ((q.y & 0x3FFu) << 10u) | ((EmisRGBE20 & 0xFFFu) << 20u);
+}
+
+// Pack/Unpack unit normal in R32_UINT (Spec 008: 10+10-bit Octahedral in bits [0..19], 4x finer than old 8-8-8!)
 uint PackNormalU32(float3 n)
 {
-	float3 nn = normalize(n + float3(1e-6, 0.0, 0.0));
-	return PackRGBA8(float4(nn * 0.5 + 0.5, 1.0));
+	return PackNormalOct20WithEmisLo(n, 0u);
 }
 
 float3 UnpackNormalU32(uint p)
 {
-	float3 n = UnpackRGBA8(p).xyz * 2.0 - 1.0;
-	float lenSq = dot(n, n);
-	return (lenSq > 1e-6) ? (n * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
+	float2 oct = float2(float(p & 0x3FFu), float((p >> 10u) & 0x3FFu)) * (1.0 / 1023.0);
+	return OctDecode(oct);
 }
 
 bhalf4 UnpackRGBA8Half(uint p)
@@ -149,31 +214,22 @@ bhalf4 UnpackRGBA8Half(uint p)
 
 bhalf3 UnpackNormalU32Half(uint p)
 {
-	bhalf3 n = UnpackRGBA8Half(p).xyz * bhalf(2.0) - bhalf(1.0);
-	bhalf lenSq = dot(n, n);
-	return (lenSq > bhalf(1e-4)) ? (n * rsqrt(lenSq)) : bhalf3(0.0, 0.0, 1.0);
+	return bhalf3(UnpackNormalU32(p));
 }
 
-// SIGGRAPH 2024 p.11: 32-bit BrickMappingAtlas layout:
-// Bits [31..19] = 13-bit XBias, Bits [18..6] = 13-bit YBias, Bits [5..0] = 6-bit FaceBit
-uint PackBrickMapping(uint XBias, uint YBias, uint FaceBit)
+// Spec 010: 16-bit BrickMappingAtlas (PF_R16_UINT, 4.000 MB -> saves 4.000 MB VRAM vs 8 MB R32_UINT!):
+// Bits [15..6] = 10-bit 2-slot-aligned brick-local start slot (0..2046 = up to 32 pages/brick)
+// Bits [5..0]  = 6-bit valid FaceBit mask
+uint PackBrickMapping16(uint StartSlot, uint FaceBit)
 {
-	return ((XBias & 0x1FFFu) << 19u) | ((YBias & 0x1FFFu) << 6u) | (FaceBit & 0x3Fu);
-}
-
-void UnpackBrickMapping(uint Packed, out uint XBias, out uint YBias, out uint FaceBit)
-{
-	XBias   = (Packed >> 19u) & 0x1FFFu;
-	YBias   = (Packed >> 6u)  & 0x1FFFu;
-	FaceBit =  Packed         & 0x3Fu;
+	return (((StartSlot >> 1u) & 0x3FFu) << 6u) | (FaceBit & 0x3Fu);
 }
 
 // Resolve texel coord inside 1024x1024 VisFacesAtlas for a specific face index (0..5)
-// All valid faces of one voxel sit contiguously within the same 8x8 page.
-bool ResolveVisFaceTexel(uint PackedMapping, uint FaceIdx, out uint2 OutTexel)
+// via 256 KB per-brick compact page table (BrickPageTableTex: 2048x64 R16_UINT, 32 pages/brick).
+bool ResolveVisFaceTexel(uint PackedMapping, uint2 AtlasBias, uint FaceIdx, Texture2D<uint> BrickPageTableTex, out uint2 OutTexel)
 {
-	uint XBias, YBias, FaceBit;
-	UnpackBrickMapping(PackedMapping, XBias, YBias, FaceBit);
+	uint FaceBit = PackedMapping & 0x3Fu;
 
 	uint Mask = 1u << FaceIdx;
 	if ((FaceBit & Mask) == 0u)
@@ -191,20 +247,21 @@ bool ResolveVisFaceTexel(uint PackedMapping, uint FaceIdx, out uint2 OutTexel)
 	}
 
 	uint PrecedingCount = countbits(FaceBit & (Mask - 1u));
-	uint PageBaseX = XBias & ~7u;
-	uint PageBaseY = YBias & ~7u;
-	uint LocalIdx  = (XBias & 7u) + ((YBias & 7u) << 3u) + PrecedingCount;
-	OutTexel = uint2(PageBaseX + (LocalIdx & 7u), PageBaseY + (LocalIdx >> 3u));
+	uint BaseSlot       = ((PackedMapping >> 6u) & 0x3FFu) << 1u;
+	uint PageIdx        = BaseSlot >> 6u;
+	uint LocalIdx       = (BaseSlot & 63u) + PrecedingCount;
+	uint CompactPage    = BrickPageTableTex.Load(int3((AtlasBias.x << 5u) + PageIdx, AtlasBias.y, 0));
+	uint2 PageBasePx    = uint2((CompactPage & 0x7Fu) << 3u, ((CompactPage >> 7u) & 0x7Fu) << 3u);
+	OutTexel = PageBasePx + uint2(LocalIdx & 7u, LocalIdx >> 3u);
 	return true;
 }
 
 // Direction-aware face lookup for HDDA radiance hits: if the exact entry axis face was culled by an
 // adjacent solid neighbor (e.g. grazing floor/arch/stair hit), pick the valid non-opposite face most
 // aligned with -RayDir (strictly front-facing -> zero thin-wall leaking, eliminates grazing black voids).
-bool ResolveBestVisFaceTexel(uint PackedMapping, uint FaceIdx, float3 RayDir, out uint2 OutTexel)
+bool ResolveBestVisFaceTexel(uint PackedMapping, uint2 AtlasBias, uint FaceIdx, float3 RayDir, Texture2D<uint> BrickPageTableTex, out uint2 OutTexel)
 {
-	uint XBias, YBias, FaceBit;
-	UnpackBrickMapping(PackedMapping, XBias, YBias, FaceBit);
+	uint FaceBit = PackedMapping & 0x3Fu;
 
 	uint Mask = 1u << FaceIdx;
 	if ((FaceBit & Mask) == 0u)
@@ -242,10 +299,12 @@ bool ResolveBestVisFaceTexel(uint PackedMapping, uint FaceIdx, float3 RayDir, ou
 	}
 
 	uint PrecedingCount = countbits(FaceBit & (Mask - 1u));
-	uint PageBaseX = XBias & ~7u;
-	uint PageBaseY = YBias & ~7u;
-	uint LocalIdx  = (XBias & 7u) + ((YBias & 7u) << 3u) + PrecedingCount;
-	OutTexel = uint2(PageBaseX + (LocalIdx & 7u), PageBaseY + (LocalIdx >> 3u));
+	uint BaseSlot       = ((PackedMapping >> 6u) & 0x3FFu) << 1u;
+	uint PageIdx        = BaseSlot >> 6u;
+	uint LocalIdx       = (BaseSlot & 63u) + PrecedingCount;
+	uint CompactPage    = BrickPageTableTex.Load(int3((AtlasBias.x << 5u) + PageIdx, AtlasBias.y, 0));
+	uint2 PageBasePx    = uint2((CompactPage & 0x7Fu) << 3u, ((CompactPage >> 7u) & 0x7Fu) << 3u);
+	OutTexel = PageBasePx + uint2(LocalIdx & 7u, LocalIdx >> 3u);
 	return true;
 }
 
@@ -261,26 +320,7 @@ bool AnyBit64(uint2 Mask)
 	return (Mask.x | Mask.y) != 0u;
 }
 
-// Octahedral hemisphere / full-sphere mapping for Screen Probes (8x8 = 64 directions)
-float2 OctEncode(float3 n)
-{
-	n /= (abs(n.x) + abs(n.y) + abs(n.z) + 1e-6);
-	if (n.z < 0.0)
-	{
-		float2 wrapped = (1.0 - abs(n.yx)) * float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
-		n.xy = wrapped;
-	}
-	return n.xy * 0.5 + 0.5;
-}
-
-float3 OctDecode(float2 uv)
-{
-	float2 f = uv * 2.0 - 1.0;
-	float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
-	float t = saturate(-n.z);
-	n.xy += float2(n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
-	return normalize(n);
-}
+// OctEncode / OctDecode moved above PackNormalU32 for Spec 008 Oct20 VisFace encoding.
 
 // Simple low-cost integer hash for jitter & hemisphere sampling
 uint BrickGIHash(uint x)

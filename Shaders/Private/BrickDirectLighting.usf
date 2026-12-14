@@ -11,6 +11,7 @@
 
 StructuredBuffer<FBrickGIDispatchBrickGPU> LightingBricks;
 Texture3D<uint>   BrickMappingAtlas;
+Texture2D<uint>   BrickPageTableTex;
 Texture3D<float>  BrickOpacityAtlas;
 Texture2D<uint>   BrickGroupBitMask;
 Texture3D<uint2>  BrickTexture;
@@ -18,9 +19,9 @@ Texture2D<uint>   BrickBitMask;
 Texture2D<uint>   BrickVoxelBitMask;
 Texture2D<uint>   BrickVisFacesAlbedo;
 Texture2D<uint>   BrickVisFacesNormal;
-Texture2D<float3> BrickVisFacesEmissive;
 Texture2D<float4> SceneColorTex;
 Texture2D<float>  SceneDepthTex;
+Texture2D<float4> GBufferBTex;
 
 StructuredBuffer<FBrickGILightGPU> SceneLights;
 
@@ -35,6 +36,7 @@ float4   InvDeviceZToWorldZTransform;
 float3   CameraWorldPosCm;
 float    PreExposure;
 uint     HasSceneColorDirect;
+uint     HasGBufferB;
 float3   WorldOriginCm;
 float    VoxelSizeCm;
 uint     NumLightingBricks;
@@ -58,8 +60,7 @@ void BrickCompactLightingFacesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	                         LocalVoxel.z);
 
 	uint PackedMap = BrickMappingAtlas.Load(int4(AtlasVoxel, 0));
-	uint XBias, YBias, FaceBit;
-	UnpackBrickMapping(PackedMap, XBias, YBias, FaceBit);
+	uint FaceBit = PackedMap & 0x3Fu;
 	if (FaceBit == 0u)
 	{
 		return;
@@ -83,7 +84,7 @@ void BrickCompactLightingFacesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		if ((FaceBit & (1u << f)) != 0u)
 		{
 			uint2 Texel;
-			ResolveVisFaceTexel(PackedMap, f, Texel);
+			ResolveVisFaceTexel(PackedMap, AtlasBias, f, BrickPageTableTex, Texel);
 			FLightingFaceItem Item;
 			Item.PackedVoxelCoord = PackedLocal;
 			Item.VisFaceXY        = Texel.x | (Texel.y << 16u);
@@ -99,9 +100,14 @@ void BrickCompactLightingFacesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 void BrickBuildIndirectArgsCS()
 {
 	uint TotalFaces = min(RWLightingFaceCounter[0], MaxLightingFaces);
+	// Slot 0 (offset 0): 64 faces / ThreadGroup (BrickDirectLightingCS, BrickRadiosityScatterCS)
 	RWIndirectDispatchArgs[0] = (TotalFaces + 63u) >> 6u;
 	RWIndirectDispatchArgs[1] = 1u;
 	RWIndirectDispatchArgs[2] = 1u;
+	// Slot 1 (offset 12): 8 faces / ThreadGroup x 8 collaborative ray lanes/face (Spec 010 BrickRadiosityCS!)
+	RWIndirectDispatchArgs[3] = (TotalFaces + 7u) >> 3u;
+	RWIndirectDispatchArgs[4] = 1u;
+	RWIndirectDispatchArgs[5] = 1u;
 }
 
 StructuredBuffer<FLightingFaceItem> LightingFacesSRV;
@@ -129,9 +135,11 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	uint3 GlobalVoxel = BrickCoord * BRICK_VOXEL_DIM + LocalVoxel;
 	float3 VoxelCenterCm = WorldOriginCm + (float3(GlobalVoxel) + 0.5) * VoxelSizeCm;
 
-	bhalf3 Albedo   = UnpackRGBA8Half(BrickVisFacesAlbedo.Load(int3(Texel, 0))).rgb;
-	bhalf3 Normal   = UnpackNormalU32Half(BrickVisFacesNormal.Load(int3(Texel, 0)));
-	bhalf3 Emissive = bhalf3(BrickVisFacesEmissive.Load(int3(Texel, 0)));
+	uint PackedAlbedo = BrickVisFacesAlbedo.Load(int3(Texel, 0));
+	uint PackedNormal = BrickVisFacesNormal.Load(int3(Texel, 0));
+	bhalf3 Albedo   = UnpackRGBA8Half(PackedAlbedo).rgb;
+	bhalf3 Normal   = UnpackNormalU32Half(PackedNormal);
+	bhalf3 Emissive = bhalf3(UnpackEmissiveRGBE20(PackedAlbedo, PackedNormal));
 	bhalf3 FaceDir  = bhalf3(kFaceNormals[Item.FaceIndex]);
 
 	// Offset ray start outward along face axis to avoid self-intersection inside the voxel (SIGGRAPH 2024 p.19)
@@ -219,7 +227,7 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		FBrickGIHit ShadowHit = TraceBrickHDDA(
 			ShadowOrigin, L, MaxDist,
 			WorldOriginCm, VoxelSizeCm, 64u,
-			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas,
+			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas, BrickPageTableTex,
 			false);
 		float Visibility = ShadowHit.bHit ? 0.0 : 1.0;
 
@@ -275,9 +283,20 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 							                   1.0 / (DevZ * InvDeviceZToWorldZTransform.z - InvDeviceZToWorldZTransform.w);
 							if (abs(ClipPos.w - ScreenLinZ) < DepthTol)
 							{
-								float3 Col = max(SceneColorTex.Load(int3(Px, 0)).rgb * InvPreExp, float3(0.0, 0.0, 0.0));
-								ScreenRadSum += min(Col, float3(40.0, 40.0, 40.0) * InvPreExp);
-								ScreenHitCnt += 1.0;
+								// Spec 008 Glossy Roughness Guard: suppress view-dependent specular highlights on
+								// smooth metals/mirrors/water (Roughness < 0.25) from flashing into diffuse voxels!
+								float DiffuseW = 1.0;
+								if (HasGBufferB != 0u)
+								{
+									float Roughness = GBufferBTex.Load(int3(Px, 0)).b;
+									DiffuseW = smoothstep(0.10, 0.32, Roughness);
+								}
+								if (DiffuseW > 0.05)
+								{
+									float3 Col = max(SceneColorTex.Load(int3(Px, 0)).rgb * InvPreExp, float3(0.0, 0.0, 0.0));
+									ScreenRadSum += min(Col, float3(40.0, 40.0, 40.0) * InvPreExp) * DiffuseW;
+									ScreenHitCnt += DiffuseW;
+								}
 							}
 						}
 					}
