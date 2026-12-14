@@ -1,4 +1,14 @@
 #include "/Engine/Public/Platform.ush"
+#define BRICKGI_SKY_LIGHT_CUBEMAP 1
+// Engine View uniform buffer (SkyLightColor, SH) and cubemap sampling helpers only; Common.ush is not
+// includable here because it redefines BrickGI's UnpackRGBA8.
+#include "/Engine/Private/GeneratedUniformBufferTypes.ush"
+#include "/Engine/Generated/GeneratedUniformBuffers.ush"
+#define TS_VECTOR4 float4
+#define TS_SCALAR float
+#define TS_FN(Name) Name
+#define MaterialFloat float
+#include "/Engine/Private/TextureSampleFunctions.ush"
 #include "BrickGIHDDA.ush"
 
 // ============================================================================
@@ -73,14 +83,15 @@ void BrickRadiosityCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	// Push start point cleanly outside the voxel along its face direction
 	float3 RayOrigin = VoxelCenterCm + FaceDir * (VoxelSizeCm * 0.65);
 
-	bhalf3 PrevTotal  = bhalf3(BrickVisFacesLightingPrev.Load(int3(Texel, 0)));
-	bhalf  PrevEnergy = max(PrevTotal.r, max(PrevTotal.g, PrevTotal.b));
-	bhalf3 PrevBounce = max(PrevTotal - bhalf3(Direct), bhalf3(0.0, 0.0, 0.0));
-	float  PrevBounceLum = dot(float3(PrevBounce), float3(0.2126, 0.7152, 0.0722));
-	float  RaySoftKnee   = (PrevEnergy < bhalf(1e-4)) ? 8.0 : max(PrevBounceLum * 4.0 + 2.0, 3.5);
+	float3 PrevTotal     = BrickVisFacesLightingPrev.Load(int3(Texel, 0));
+	float3 PrevBounce    = max(PrevTotal - Direct, float3(0.0, 0.0, 0.0));
+	float  PrevBounceLum = dot(PrevBounce, float3(0.2126, 0.7152, 0.0722));
+	// Exposure-aware Lumen-grade per-ray firefly soft-clamp (compare LumenRadiosity MaxRayIntensity = 40 * OneOverPreExposure)
+	// Preserves 100% of physical sunlit & emissive bounce while preventing single-ray NaN/boiling spikes.
+	float  OneOverPreExp = max(View.OneOverPreExposure, 0.01);
+	float  RaySoftKnee   = max(PrevBounceLum * 6.0 + 4.0, 20.0 * OneOverPreExp);
 
-	bhalf3 RadianceSum = bhalf3(0.0, 0.0, 0.0);
-	bhalf3 SkyRadiance = bhalf3(SkyAmbientColor) * bhalf(SkyIntensity);
+	float3 RadianceSum = float3(0.0, 0.0, 0.0);
 	uint BaseHash = BrickGIHash((Texel.x * 1973u) ^ (Texel.y * 9277u));
 	float2 SpatialShift = BrickGIRand2(BaseHash);
 	float2 TemporalShift = BrickGIR2Sequence(FrameIndex);
@@ -104,16 +115,16 @@ void BrickRadiosityCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 
 		FBrickGIHit Hit = TraceBrickHDDA(
-			RayOrigin, RayDir, 6000.0,
-			WorldOriginCm, VoxelSizeCm, 36u,
-			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas);
+			RayOrigin, RayDir, 8000.0,
+			WorldOriginCm, VoxelSizeCm, 32u,
+			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas,
+			true);
 
 		if (Hit.bHit)
 		{
 			if (Hit.VisFaceTexel.x < VISFACES_ATLAS_SIZE)
 			{
 				float3 HitRad = BrickVisFacesLightingPrev.Load(int3(Hit.VisFaceTexel, 0));
-				// Hue-preserving per-ray firefly soft-clamp prevents 16-ray boiling from small high-HDR emissives
 				float HitLum = dot(HitRad, float3(0.2126, 0.7152, 0.0722));
 				if (HitLum > RaySoftKnee)
 				{
@@ -121,34 +132,26 @@ void BrickRadiosityCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 					float ClampedLum = RaySoftKnee * (1.0 + Excess / (1.0 + Excess));
 					HitRad *= (ClampedLum / HitLum);
 				}
-				RadianceSum += bhalf3(HitRad);
+				RadianceSum += HitRad;
 			}
 		}
 		else
 		{
-			// Escaped to sky
-			RadianceSum += SkyRadiance;
+			// Escaped to sky: SkyLight cubemap sampled along the ray direction (Lumen-style) times the user multiplier
+			RadianceSum += BrickGISkyRadiance(RayDir, SkyAmbientColor) * SkyIntensity;
 		}
 	}
 
 	// Cosine-weighted PDF cancels PI/NdotL -> Radiance integral = (Albedo) * Avg(L_i)
-	// Clamp bounce reflectance slightly below 0.92 for energy stability
-	bhalf3 BounceRadiance = min(Albedo, bhalf3(0.92, 0.92, 0.92)) * (RadianceSum * rcp(bhalf(NumRadiosityRays)));
-	if (PrevEnergy >= bhalf(1e-4))
-	{
-		float BounceLum = dot(float3(BounceRadiance), float3(0.2126, 0.7152, 0.0722));
-		float MaxBounceLum = max(PrevBounceLum * 1.8 + 0.25, 0.85);
-		if (BounceLum > MaxBounceLum)
-		{
-			BounceRadiance *= bhalf(MaxBounceLum / BounceLum);
-		}
-	}
-	bhalf3 NewTotal = bhalf3(Direct) + BounceRadiance;
+	// Clamp bounce reflectance slightly below 0.94 for energy stability without attenuating white walls
+	float3 BounceRadiance = min(float3(Albedo), float3(0.94, 0.94, 0.94)) * (RadianceSum / float(NumRadiosityRays));
 
-	// Instant init on first lighting pass; calm alpha (0.08) prevents two-stage radiosity boiling
-	// under sparse round-robin updates against high-HDR emissive / area-light sources.
-	bhalf BlendAlpha = (PrevEnergy < bhalf(1e-4)) ? bhalf(1.0) : bhalf(0.08);
-	RWLightingStagingOut[Idx] = float4(float3(lerp(PrevTotal, NewTotal, BlendAlpha)), 0.0);
+	// Keep Direct lighting + Emissive instant (zero lag); temporally integrate ONLY BounceRadiance!
+	// When PrevBounceLum is near 0 (first sweep after direct lit), initialize immediately (alpha=1.0),
+	// then accumulate multi-bounce with alpha=0.25 for ~4-sweep convergence.
+	float BlendAlpha = (PrevBounceLum < 1e-4) ? 1.0 : 0.25;
+	float3 OutTotal  = Direct + lerp(PrevBounce, BounceRadiance, BlendAlpha);
+	RWLightingStagingOut[Idx] = float4(OutTotal, 0.0);
 }
 
 // Scatter ONLY the updated visible faces (~0.1-1% of 1024x1024 atlas) back into VisFacesLightingAtlas.

@@ -88,7 +88,7 @@ void AccumulateVoxelFace(uint FaceFlat, float3 Albedo, float3 WorldNorm, float3 
 	uint Base = FaceFlat * 10u;
 	uint3 QAlb  = uint3(saturate(Albedo) * 1024.0 + 0.5);
 	uint3 QNorm = uint3(saturate(WorldNorm * 0.5 + 0.5) * 1024.0 + 0.5);
-	uint3 QEmis = uint3(clamp(Emissive, 0.0, 64.0) * 1024.0 + 0.5);
+	uint3 QEmis = uint3(clamp(Emissive, 0.0, 256.0) * 256.0 + 0.5);
 
 	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 0u], QAlb.x);
 	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 1u], QAlb.y);
@@ -172,10 +172,12 @@ void BrickHwVoxelizePS(
 		#undef CurrentBSDF
 	}
 #else
-	float3 BaseColor = GetMaterialBaseColor(PixelMaterialInputs);
-	float  Metallic  = GetMaterialMetallic(PixelMaterialInputs);
-	DiffuseAlbedo    = saturate(BaseColor * (1.0 - Metallic));
-	Emissive         = max(GetMaterialEmissive(PixelMaterialInputs), float3(0.0, 0.0, 0.0));
+	float3 BaseColor     = GetMaterialBaseColor(PixelMaterialInputs);
+	float  Metallic      = GetMaterialMetallic(PixelMaterialInputs);
+	// Match LumenCardBasePass specular-as-diffuse energy for metals/rough specular surfaces
+	float3 SpecularColor = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
+	DiffuseAlbedo        = saturate(BaseColor * (1.0 - Metallic) + SpecularColor * 0.45);
+	Emissive             = max(GetMaterialEmissive(PixelMaterialInputs), float3(0.0, 0.0, 0.0));
 #endif
 
 	float NLenSq = dot(WorldNormal, WorldNormal);

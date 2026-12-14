@@ -19,6 +19,8 @@ Texture2D<uint>   BrickVoxelBitMask;
 Texture2D<uint>   BrickVisFacesAlbedo;
 Texture2D<uint>   BrickVisFacesNormal;
 Texture2D<float3> BrickVisFacesEmissive;
+Texture2D<float4> SceneColorTex;
+Texture2D<float>  SceneDepthTex;
 
 StructuredBuffer<FBrickGILightGPU> SceneLights;
 
@@ -27,11 +29,17 @@ RWBuffer<uint>    RWLightingFaceCounter;
 RWBuffer<uint>    RWIndirectDispatchArgs;
 RWTexture2D<float3> RWBrickVisFacesDirect;
 
-float3 WorldOriginCm;
-float  VoxelSizeCm;
-uint   NumLightingBricks;
-uint   MaxLightingFaces;
-uint   NumLights;
+float4x4 WorldToClip;
+float4   ViewRectMinSize;
+float4   InvDeviceZToWorldZTransform;
+float3   CameraWorldPosCm;
+float    PreExposure;
+uint     HasSceneColorDirect;
+float3   WorldOriginCm;
+float    VoxelSizeCm;
+uint     NumLightingBricks;
+uint     MaxLightingFaces;
+uint     NumLights;
 
 [numthreads(4, 4, 4)]
 void BrickCompactLightingFacesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
@@ -134,10 +142,13 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	for (uint li = 0u; li < NumLights; ++li)
 	{
 		FBrickGILightGPU Light = SceneLights[li];
-		uint LightType = uint(Light.Color_Type.w + 0.5);
+		// Low 2 bits = light type; upper bits = 4 * FalloffExponent for lights without inverse-squared falloff (0 = inverse-squared).
+		uint LightPacked = uint(Light.Color_Type.w + 0.5);
+		uint LightType = LightPacked & 3u;
+		float FalloffExponent = float(LightPacked >> 2);
 		float3 L;
 		float MaxDist = 12000.0; // 120m directional shadow trace
-		bhalf Atten = bhalf(1.0);
+		float Atten = 1.0;
 
 		if (LightType == 0u)
 		{
@@ -154,37 +165,132 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 				continue;
 			}
 			L = ToLight / Dist;
-			MaxDist = max(Dist - VoxelSizeCm * 0.5, 1.0);
-			bhalf Falloff = saturate(bhalf(1.0 - (Dist / Radius)));
-			bhalf DistM = bhalf(Dist * 0.01);
-			Atten = (Falloff * Falloff) * rcp(bhalf(1.0) + DistM * DistM);
+			// Clear fixture self-shadowing within 1 voxel of the light bulb/panel
+			MaxDist = max(Dist - VoxelSizeCm * 1.05, 1.0);
+			// Same attenuation as UE GetLocalLightAttenuation(), so voxel direct lighting (and the indirect
+			// light bounced from it) matches what Lumen starts from. Scene light colour is already scaled by
+			// GetColoredLightBrightness() * IndirectLightingIntensity, hence the cm-based inverse-square term.
+			float Ratio = Dist / Radius;
+			if (FalloffExponent < 0.5)
+			{
+				// Inverse-squared: Square(1 - (d/R)^4) / (d_cm^2 + AreaTerm)
+				float Window = saturate(1.0 - Ratio * Ratio * Ratio * Ratio);
+				float AreaTerm = (LightType == 3u) ? max(Light.ExtraParams.z, 1.0) : 1.0;
+				Atten = Window * Window * rcp(Dist * Dist + AreaTerm);
+			}
+			else
+			{
+				// Legacy falloff: RadialAttenuation = (1 - (d/R)^2)^FalloffExponent, no inverse-square term
+				float Mask = saturate(1.0 - Ratio * Ratio);
+				Atten = pow(Mask, FalloffExponent);
+			}
 
 			if (LightType == 2u)
 			{
-				bhalf CosAng = dot(bhalf3(-L), bhalf3(normalize(Light.Direction_CosOuter.xyz)));
-				bhalf CosOuter = bhalf(Light.Direction_CosOuter.w);
-				Atten *= smoothstep(CosOuter, min(CosOuter + bhalf(0.15), bhalf(0.999)), CosAng);
+				// Exact UE SpotLight cone attenuation matching DeferredLightingCommon.ush
+				float CosAng   = dot(-L, normalize(Light.Direction_CosOuter.xyz));
+				float CosOuter = Light.Direction_CosOuter.w;
+				float SpotMask = saturate((CosAng - CosOuter) * Light.ExtraParams.y);
+				Atten *= SpotMask * SpotMask;
+			}
+			else if (LightType == 3u)
+			{
+				// RectLight one-sided cosine emitter attenuation
+				float CosEmit = saturate(dot(-L, normalize(Light.Direction_CosOuter.xyz)));
+				Atten *= CosEmit;
 			}
 		}
 
-		bhalf3 Lh = bhalf3(L);
-		bhalf NdotL = max(dot(Normal, Lh), bhalf(0.0));
-		// Also enforce hemisphere alignment with the voxel face normal to prevent back-face lighting leaks
-		if (NdotL <= bhalf(0.001) || dot(FaceDir, Lh) <= bhalf(-0.15) || Atten <= bhalf(0.0005))
+		float3 Lh = L;
+		float NdotL = max(dot(float3(Normal), Lh), 0.0);
+		// Irradiance reaching this face; inverse-squared lights have a tiny attenuation but a large pre-scaled colour.
+		float3 Irradiance = Light.Color_Type.rgb * (NdotL * Atten);
+		// Reject true opposite back-faces (dot < -0.50, >120 deg) to preserve thin-wall isolation, while still
+		// allowing curved pillar/arch faces whose averaged Normal faces the sun (NdotL > 0) to receive sunlight!
+		if (NdotL <= 0.001 || dot(float3(FaceDir), Lh) <= -0.50 || max(Irradiance.r, max(Irradiance.g, Irradiance.b)) <= 0.0005)
 		{
 			continue;
 		}
 
+		// Single-tap HDDA shadow ray (1x cost; on-screen sunlit surfaces are rescued accurately by SceneColor/SceneDepth below)
+		float3 ShadowOrigin = (LightType == 0u)
+			? (VoxelCenterCm + float3(FaceDir) * (VoxelSizeCm * 0.65) + L * (VoxelSizeCm * 0.25))
+			: RayOrigin;
 		FBrickGIHit ShadowHit = TraceBrickHDDA(
-			RayOrigin, L, MaxDist,
-			WorldOriginCm, VoxelSizeCm, 48u,
-			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas);
+			ShadowOrigin, L, MaxDist,
+			WorldOriginCm, VoxelSizeCm, 64u,
+			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas,
+			false);
+		float Visibility = ShadowHit.bHit ? 0.0 : 1.0;
 
-		if (!ShadowHit.bHit)
+		if (Visibility > 0.0)
 		{
-			DirectRadiance += (Albedo * bhalf(1.0 / 3.14159265)) * bhalf3(Light.Color_Type.rgb) * (NdotL * Atten);
+			DirectRadiance += bhalf3(float3(Albedo) * (1.0 / 3.14159265) * Irradiance * Visibility);
 		}
 	}
 
-	RWBrickVisFacesDirect[Texel] = float3(Emissive + DirectRadiance);
+	float3 OutDirect = float3(Emissive + DirectRadiance);
+
+	if (HasSceneColorDirect != 0u)
+	{
+		// Project voxel face + 4 tangent corners onto pre-GI SceneColor/SceneDepth (exact UE CSM/VSM direct lighting + emissive):
+		// rescues coarse-voxel overhang self-shadowing on sunlit balustrades, pillars, and arches while strictly preserving
+		// occlusion & thin-wall isolation via camera-facing + linear-depth validation.
+		float3 FaceCenterPos = VoxelCenterCm + float3(FaceDir) * (VoxelSizeCm * 0.45);
+		float3 ToCam = CameraWorldPosCm - FaceCenterPos;
+		float  CamDistSq = dot(ToCam, ToCam);
+		if (CamDistSq > 100.0 && dot(float3(FaceDir), ToCam * rsqrt(CamDistSq)) > 0.02)
+		{
+			float3 AxisU = (Item.FaceIndex < 2u) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+			float3 AxisV = (Item.FaceIndex < 4u) ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
+			float  SubOff = VoxelSizeCm * 0.28;
+			const float2 TapOffs[5] = {
+				float2( 0.0,  0.0),
+				float2(-1.0, -1.0), float2( 1.0, -1.0),
+				float2(-1.0,  1.0), float2( 1.0,  1.0)
+			};
+
+			float3 ScreenRadSum = float3(0.0, 0.0, 0.0);
+			float  ScreenHitCnt = 0.0;
+			float  InvPreExp = 1.0 / max(PreExposure, 1e-4);
+			float  DepthTol  = VoxelSizeCm * 1.15;
+
+			[unroll]
+			for (uint t = 0u; t < 5u; ++t)
+			{
+				float3 SampleWorld = FaceCenterPos + (AxisU * TapOffs[t].x + AxisV * TapOffs[t].y) * SubOff;
+				float4 ClipPos = mul(float4(SampleWorld, 1.0), WorldToClip);
+				if (ClipPos.w > 10.0)
+				{
+					float2 NDC = ClipPos.xy / ClipPos.w;
+					float2 UV  = float2(NDC.x * 0.5 + 0.5, 0.5 - NDC.y * 0.5);
+					if (all(UV > 0.005) && all(UV < 0.995))
+					{
+						uint2 LocalPx = uint2(UV * ViewRectMinSize.zw);
+						uint2 Px = uint2(ViewRectMinSize.xy) + min(LocalPx, uint2(ViewRectMinSize.zw) - 1u);
+						float DevZ = SceneDepthTex.Load(int3(Px, 0)).r;
+						if (DevZ > 1e-6)
+						{
+							float ScreenLinZ = DevZ * InvDeviceZToWorldZTransform.x + InvDeviceZToWorldZTransform.y +
+							                   1.0 / (DevZ * InvDeviceZToWorldZTransform.z - InvDeviceZToWorldZTransform.w);
+							if (abs(ClipPos.w - ScreenLinZ) < DepthTol)
+							{
+								float3 Col = max(SceneColorTex.Load(int3(Px, 0)).rgb * InvPreExp, float3(0.0, 0.0, 0.0));
+								ScreenRadSum += min(Col, float3(40.0, 40.0, 40.0) * InvPreExp);
+								ScreenHitCnt += 1.0;
+							}
+						}
+					}
+				}
+			}
+
+			if (ScreenHitCnt >= 1.0)
+			{
+				float3 AvgScreenRad = ScreenRadSum / ScreenHitCnt;
+				OutDirect = max(OutDirect, AvgScreenRad);
+			}
+		}
+	}
+
+	RWBrickVisFacesDirect[Texel] = OutDirect;
 }

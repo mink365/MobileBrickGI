@@ -8,6 +8,7 @@
 #include "ShaderCompilerCore.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "BrickGITypes.h"
+#include "SceneView.h"
 
 inline void ConfigureBrickGIFP16Environment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 {
@@ -230,7 +231,15 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVisFacesAlbedo)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVisFacesNormal)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesEmissive)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, SceneColorTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWBrickVisFacesDirect)
+		SHADER_PARAMETER(FMatrix44f, WorldToClip)
+		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
+		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
+		SHADER_PARAMETER(FVector3f, CameraWorldPosCm)
+		SHADER_PARAMETER(float, PreExposure)
+		SHADER_PARAMETER(uint32, HasSceneColorDirect)
 		SHADER_PARAMETER(FVector3f, WorldOriginCm)
 		SHADER_PARAMETER(float, VoxelSizeCm)
 		SHADER_PARAMETER(uint32, MaxLightingFaces)
@@ -273,6 +282,13 @@ public:
 		SHADER_PARAMETER(float, VoxelSizeCm)
 		SHADER_PARAMETER(FVector3f, SkyAmbientColor)
 		SHADER_PARAMETER(float, SkyIntensity)
+		// Lumen-style sky lighting: the SkyLight cubemap sampled per ray direction x View.SkyLightColor (color x intensity).
+		// The cubemap is bound directly because the Renderer module's reflection uniform buffer helpers are not exported.
+		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+		SHADER_PARAMETER_RDG_TEXTURE(TextureCube, SkyLightCubemap)
+		SHADER_PARAMETER_SAMPLER(SamplerState, SkyLightCubemapSampler)
+		SHADER_PARAMETER(float, SkyLightCubemapMip)
+		SHADER_PARAMETER(uint32, SkyLightCubemapValid)
 		SHADER_PARAMETER(uint32, MaxLightingFaces)
 		SHADER_PARAMETER(uint32, NumRadiosityRays)
 		SHADER_PARAMETER(uint32, EnableRadiosity)
@@ -479,6 +495,13 @@ public:
 		SHADER_PARAMETER(float, VoxelSizeCm)
 		SHADER_PARAMETER(FVector3f, SkyAmbientColor)
 		SHADER_PARAMETER(float, SkyIntensity)
+		// Lumen-style sky lighting: the SkyLight cubemap sampled per ray direction x View.SkyLightColor (color x intensity).
+		// The cubemap is bound directly because the Renderer module's reflection uniform buffer helpers are not exported.
+		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+		SHADER_PARAMETER_RDG_TEXTURE(TextureCube, SkyLightCubemap)
+		SHADER_PARAMETER_SAMPLER(SamplerState, SkyLightCubemapSampler)
+		SHADER_PARAMETER(float, SkyLightCubemapMip)
+		SHADER_PARAMETER(uint32, SkyLightCubemapValid)
 		SHADER_PARAMETER(uint32, FrameIndex)
 		SHADER_PARAMETER(uint32, DebugViewMode)
 		SHADER_PARAMETER(float, OctaTemporalAlpha)
@@ -681,6 +704,13 @@ public:
 		SHADER_PARAMETER(float, VoxelSizeCm)
 		SHADER_PARAMETER(FVector3f, SkyAmbientColor)
 		SHADER_PARAMETER(float, SkyIntensity)
+		// Lumen-style sky lighting: the SkyLight cubemap sampled per ray direction x View.SkyLightColor (color x intensity).
+		// The cubemap is bound directly because the Renderer module's reflection uniform buffer helpers are not exported.
+		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+		SHADER_PARAMETER_RDG_TEXTURE(TextureCube, SkyLightCubemap)
+		SHADER_PARAMETER_SAMPLER(SamplerState, SkyLightCubemapSampler)
+		SHADER_PARAMETER(float, SkyLightCubemapMip)
+		SHADER_PARAMETER(uint32, SkyLightCubemapValid)
 		SHADER_PARAMETER(uint32, NormalDecodeMode)
 		SHADER_PARAMETER(uint32, DebugViewMode)
 		SHADER_PARAMETER(uint32, FrameIndex)
@@ -754,6 +784,7 @@ public:
 		SHADER_PARAMETER(uint32, NormalDecodeMode)
 		SHADER_PARAMETER(uint32, HasGBufferC)
 		SHADER_PARAMETER(uint32, DebugViewMode)
+		SHADER_PARAMETER(float, PreExposure)
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
 

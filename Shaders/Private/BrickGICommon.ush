@@ -80,12 +80,13 @@ struct FBrickGIDispatchBrickGPU
 	uint   PageCount;
 };
 
-// Matches C++ FBrickGILightGPU (48 bytes)
+// Matches C++ FBrickGILightGPU (64 bytes)
 struct FBrickGILightGPU
 {
 	float4 Position_Radius;
 	float4 Color_Type;
 	float4 Direction_CosOuter;
+	float4 ExtraParams;
 };
 
 // Transient per-face staging voxel for dirty bricks (32 bytes)
@@ -186,6 +187,57 @@ bool ResolveVisFaceTexel(uint PackedMapping, uint FaceIdx, out uint2 OutTexel)
 			return false;
 		}
 		FaceIdx = firstbitlow(AllowedMask);
+		Mask = 1u << FaceIdx;
+	}
+
+	uint PrecedingCount = countbits(FaceBit & (Mask - 1u));
+	uint PageBaseX = XBias & ~7u;
+	uint PageBaseY = YBias & ~7u;
+	uint LocalIdx  = (XBias & 7u) + ((YBias & 7u) << 3u) + PrecedingCount;
+	OutTexel = uint2(PageBaseX + (LocalIdx & 7u), PageBaseY + (LocalIdx >> 3u));
+	return true;
+}
+
+// Direction-aware face lookup for HDDA radiance hits: if the exact entry axis face was culled by an
+// adjacent solid neighbor (e.g. grazing floor/arch/stair hit), pick the valid non-opposite face most
+// aligned with -RayDir (strictly front-facing -> zero thin-wall leaking, eliminates grazing black voids).
+bool ResolveBestVisFaceTexel(uint PackedMapping, uint FaceIdx, float3 RayDir, out uint2 OutTexel)
+{
+	uint XBias, YBias, FaceBit;
+	UnpackBrickMapping(PackedMapping, XBias, YBias, FaceBit);
+
+	uint Mask = 1u << FaceIdx;
+	if ((FaceBit & Mask) == 0u)
+	{
+		uint OppositeMask = 1u << (FaceIdx ^ 1u);
+		uint AllowedMask  = FaceBit & (~OppositeMask);
+		if (AllowedMask == 0u)
+		{
+			OutTexel = uint2(0, 0);
+			return false;
+		}
+		float3 NegDir = -RayDir;
+		uint BestFace = 6u;
+		float BestDot = -0.05;
+		[unroll]
+		for (uint f = 0u; f < 6u; ++f)
+		{
+			if ((AllowedMask & (1u << f)) != 0u)
+			{
+				float d = dot(kFaceNormals[f], NegDir);
+				if (d > BestDot)
+				{
+					BestDot = d;
+					BestFace = f;
+				}
+			}
+		}
+		if (BestFace >= 6u)
+		{
+			OutTexel = uint2(0, 0);
+			return false;
+		}
+		FaceIdx = BestFace;
 		Mask = 1u << FaceIdx;
 	}
 

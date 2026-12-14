@@ -2,6 +2,75 @@
 #include "BrickGICommon.ush"
 
 // ============================================================================
+// Lumen-style SkyLight (same evaluation as LumenTracingCommon.ush EvaluateSkyRadiance):
+// the SkyLight cubemap sampled along the ray direction times View.SkyLightColor (color x intensity),
+// instead of a flat ambient color. Define BRICKGI_SKY_LIGHT_CUBEMAP and include the engine headers
+// before this file (see BrickGIScreenProbe.usf / BrickRadiosity.usf). The shaders binding these
+// must provide View and ReflectionStruct.
+// ============================================================================
+#ifdef BRICKGI_SKY_LIGHT_CUBEMAP
+// Bound by FBrickRadiosityCS, FTraceScreenProbesHDDACS and FFilterScreenProbesCS (declared here because the
+// helpers below are compiled before the per-file parameter declarations).
+TextureCube SkyLightCubemap;
+SamplerState SkyLightCubemapSampler;
+float SkyLightCubemapMip;
+uint SkyLightCubemapValid;
+
+// Same evaluation as Lumen's EvaluateSkyRadiance / GetSkyLightReflection: the SkyLight cubemap sampled along the
+// ray direction, times View.SkyLightColor (light color x intensity). Falls back to SkyAmbientColor only if the
+// cubemap is not yet ready while an active GI SkyLight exists (0 when no SkyLight is present).
+float3 BrickGISkyRadiance(float3 Dir, float3 FallbackAmbient)
+{
+	if (View.SkyLightAffectGlobalIlluminationFlag == 0.0f)
+	{
+		return float3(0.0, 0.0, 0.0);
+	}
+	if (SkyLightCubemapValid != 0u)
+	{
+		return TextureCubeSampleLevel(SkyLightCubemap, SkyLightCubemapSampler, Dir, SkyLightCubemapMip).rgb * View.SkyLightColor.rgb;
+	}
+	return FallbackAmbient;
+}
+
+// Cosine-weighted sky irradiance for a surface normal from the SkyLight SH (same code as GetSkySHDiffuse),
+// for pixels without usable probe data.
+#ifndef SkyIrradianceEnvironmentMap
+	#if (FEATURE_LEVEL <= FEATURE_LEVEL_ES3_1)
+		#define SkyIrradianceEnvironmentMap View.MobileSkyIrradianceEnvironmentMap
+	#else
+		#define SkyIrradianceEnvironmentMap View.SkyIrradianceEnvironmentMap
+	#endif
+#endif
+float3 BrickGISkyIrradiance(float3 Normal, float3 FallbackAmbient)
+{
+	float4 NormalVector = float4(Normal, 1.0f);
+
+	float3 Intermediate0, Intermediate1, Intermediate2;
+	Intermediate0.x = dot(SkyIrradianceEnvironmentMap[0], NormalVector);
+	Intermediate0.y = dot(SkyIrradianceEnvironmentMap[1], NormalVector);
+	Intermediate0.z = dot(SkyIrradianceEnvironmentMap[2], NormalVector);
+
+	float4 vB = NormalVector.xyzz * NormalVector.yzzx;
+	Intermediate1.x = dot(SkyIrradianceEnvironmentMap[3], vB);
+	Intermediate1.y = dot(SkyIrradianceEnvironmentMap[4], vB);
+	Intermediate1.z = dot(SkyIrradianceEnvironmentMap[5], vB);
+
+	float vC = NormalVector.x * NormalVector.x - NormalVector.y * NormalVector.y;
+	Intermediate2 = SkyIrradianceEnvironmentMap[6].xyz * vC;
+
+	if (View.SkyLightAffectGlobalIlluminationFlag == 0.0f)
+	{
+		return float3(0.0, 0.0, 0.0);
+	}
+	if (SkyLightCubemapValid != 0u)
+	{
+		return max(0, Intermediate0 + Intermediate1 + Intermediate2) * View.SkyLightColor.rgb * 3.14159265;
+	}
+	return FallbackAmbient * 3.14159265;
+}
+#endif
+
+// ============================================================================
 // BrickGIHDDA.ush:
 // Parametric Hierarchical DDA supporting compile-time A/B switching via
 // BRICKGI_VOXELRT_HDDA (Spec 002):
@@ -143,7 +212,8 @@ FBrickGIHit TraceBrickHDDA(
 	Texture2D<uint>   BrickBitMaskTex,
 	Texture2D<uint>   BrickVoxelBitMaskTex,
 	Texture3D<float>  BrickOpacityAtlasTex,
-	Texture3D<uint>   BrickMappingAtlasTex)
+	Texture3D<uint>   BrickMappingAtlasTex,
+	bool   bSkipInvalidStart = false)
 {
 	FBrickGIHit Result;
 	Result.bHit         = false;
@@ -241,12 +311,18 @@ FBrickGIHit TraceBrickHDDA(
 				uint PackedMap = BrickMappingAtlasTex.Load(int4(AtlasVoxelCoord, 0));
 				uint HitFace   = ComputeHitFaceIndex(LastStepAxis, RayDir);
 				uint2 VisTexel;
+				bool bValidFace = ResolveBestVisFaceTexel(PackedMap, HitFace, RayDir, VisTexel);
+				if (bSkipInvalidStart && Step == 0u && !bValidFace)
+				{
+					AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, bAxisActive, 0u, T, LastStepAxis);
+					continue;
+				}
 				Result.bHit         = true;
 				Result.HitDistCm    = T * VoxelSizeCm;
 				Result.HitFaceIdx   = HitFace;
 				Result.VoxelCoord   = VoxelU;
 				Result.StepCount    = Step + 1u;
-				Result.VisFaceTexel = ResolveVisFaceTexel(PackedMap, HitFace, VisTexel) ? VisTexel : uint2(0xFFFFu, 0xFFFFu);
+				Result.VisFaceTexel = bValidFace ? VisTexel : uint2(0xFFFFu, 0xFFFFu);
 				return Result;
 			}
 			AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, bAxisActive, 0u, T, LastStepAxis);
@@ -313,12 +389,18 @@ FBrickGIHit TraceBrickHDDA(
 			uint PackedMap = BrickMappingAtlasTex.Load(int4(AtlasVoxelCoord, 0));
 			uint HitFace   = ComputeHitFaceIndex(LastStepAxis, RayDir);
 			uint2 VisTexel;
+			bool bValidFace = ResolveBestVisFaceTexel(PackedMap, HitFace, RayDir, VisTexel);
+			if (bSkipInvalidStart && Step == 0u && !bValidFace)
+			{
+				AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, bAxisActive, 0u, T, LastStepAxis);
+				continue;
+			}
 			Result.bHit         = true;
 			Result.HitDistCm    = T * VoxelSizeCm;
 			Result.HitFaceIdx   = HitFace;
 			Result.VoxelCoord   = VoxelU;
 			Result.StepCount    = Step + 1u;
-			Result.VisFaceTexel = ResolveVisFaceTexel(PackedMap, HitFace, VisTexel) ? VisTexel : uint2(0xFFFFu, 0xFFFFu);
+			Result.VisFaceTexel = bValidFace ? VisTexel : uint2(0xFFFFu, 0xFFFFu);
 			return Result;
 		}
 
@@ -398,12 +480,18 @@ FBrickGIHit TraceBrickHDDA(
 			uint PackedMap = BrickMappingAtlasTex.Load(int4(AtlasVoxelCoord, 0));
 			uint HitFace   = ComputeHitFaceIndex(LastStepAxis, RayDir);
 			uint2 VisTexel;
+			bool bValidFace = ResolveBestVisFaceTexel(PackedMap, HitFace, RayDir, VisTexel);
+			if (bSkipInvalidStart && Step == 0u && !bValidFace)
+			{
+				AdvanceHDDACell(OriginV, RayDir, InvDir, 1.0, T, LastStepAxis);
+				continue;
+			}
 			Result.bHit         = true;
 			Result.HitDistCm    = T * VoxelSizeCm;
 			Result.HitFaceIdx   = HitFace;
 			Result.VoxelCoord   = VoxelU;
 			Result.StepCount    = Step + 1u;
-			Result.VisFaceTexel = ResolveVisFaceTexel(PackedMap, HitFace, VisTexel) ? VisTexel : uint2(0xFFFFu, 0xFFFFu);
+			Result.VisFaceTexel = bValidFace ? VisTexel : uint2(0xFFFFu, 0xFFFFu);
 			return Result;
 		}
 

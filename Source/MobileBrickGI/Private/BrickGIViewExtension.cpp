@@ -5,9 +5,11 @@
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
 #include "ScenePrivate.h"
+#include "SceneProxies/SkyLightSceneProxy.h"
 #include "SceneRendering.h"
 #include "SceneTextures.h"
 #include "PostProcess/PostProcessInputs.h"
+#include "PostProcess/MobilePostProcessInputs.h"
 #include "PostProcess/PostProcessing.h"
 #include "SystemTextures.h"
 #include "ScreenPass.h"
@@ -29,6 +31,80 @@ static uint64 CalcTexBytes(const FRDGTextureDesc& Desc)
 	const uint64 DimY = FMath::Max<uint64>(1, Desc.Extent.Y / FMath::Max<uint64>(1, GPixelFormats[Desc.Format].BlockSizeY));
 	const uint64 DimZ = FMath::Max<uint64>(1, Desc.Depth);
 	return DimX * DimY * DimZ * BlockBytes;
+}
+
+// Binds the SkyLight cubemap for Lumen-style sky lighting, following the engine's SetupReflectionUniformParameters:
+// processed cubemap (or the real-time capture convolution) with its own sampler, or a black cube when unavailable.
+// Lumen's screen probes evaluate the sky at a 4096 prefilter resolution (most blurred mip); SkyLightCubemapMip
+// reproduces that: MipLevel = clamp(CubemapMaxMip - log2(4096), 0, CubemapMaxMip).
+struct FBrickGISkyCubemap
+{
+	FRDGTextureRef Cubemap = nullptr;
+	FSamplerStateRHIRef Sampler;
+	float Mip = 0.0f;
+	uint32 Valid = 0u;
+};
+
+static FBrickGISkyCubemap GetBrickGISkyCubemap(FRDGBuilder& GraphBuilder, const FViewInfo& View)
+{
+	FBrickGISkyCubemap Out;
+	FTextureRHIRef CubemapRHI;
+	FSamplerStateRHIRef SamplerRHI;
+	const FScene* Scene = static_cast<const FScene*>(View.Family->Scene);
+	const bool bHasRealTimeCapture = Scene && Scene->ConvolvedSkyRenderTarget[Scene->ConvolvedSkyRenderTargetReadyIndex] != nullptr;
+	if (Scene && Scene->SkyLight && View.Family->EngineShowFlags.SkyLighting
+		&& (Scene->SkyLight->ProcessedTexture || bHasRealTimeCapture))
+	{
+		if (bHasRealTimeCapture)
+		{
+			CubemapRHI = Scene->ConvolvedSkyRenderTarget[Scene->ConvolvedSkyRenderTargetReadyIndex]->GetRHI();
+		}
+		else if (Scene->SkyLight->ProcessedTexture)
+		{
+			CubemapRHI = Scene->SkyLight->ProcessedTexture->TextureRHI;
+			SamplerRHI = Scene->SkyLight->ProcessedTexture->SamplerStateRHI;
+		}
+	}
+
+	if (CubemapRHI && CubemapRHI->GetTextureCube())
+	{
+		const float MaxMip = FMath::Log2(float(FMath::Max<int32>(1, CubemapRHI->GetSizeXYZ().X)));
+		Out.Cubemap = RegisterExternalTexture(GraphBuilder, CubemapRHI, TEXT("BrickGI.SkyLightCubemap"));
+		// Sample prefiltered diffuse cone mip (~4x4 per face) matching 16-64 ray hemisphere solid angle
+		// so SkyLight cubemap lookups are energy-conserving and low-variance (avoiding Mip 0 sun-disc aliasing).
+		Out.Mip = FMath::Clamp(MaxMip - 2.0f, 0.0f, MaxMip);
+		Out.Valid = 1u;
+	}
+	else
+	{
+		Out.Cubemap = GraphBuilder.CreateTexture(
+			FRDGTextureDesc::CreateCube(1, PF_B8G8R8A8, FClearValueBinding::Black, ETextureCreateFlags(TexCreate_ShaderResource), 1),
+			TEXT("BrickGI.SkyLightCubemapBlack"));
+	}
+	Out.Sampler = SamplerRHI ? SamplerRHI : FSamplerStateRHIRef(TStaticSamplerState<SF_Trilinear>::GetRHI());
+
+	static int32 DiagCounter = 0;
+	if (DiagCounter++ % 300 == 0)
+	{
+		UE_LOG(LogMobileBrickGI, Display, TEXT("SkyLight cubemap: valid=%u size=%dx%d mips=%d mip=%.1f | affectGI=%d realTimeCapture=%d processedTexture=%d convolvedReady=%d"),
+			Out.Valid, CubemapRHI ? CubemapRHI->GetSizeXYZ().X : 0, CubemapRHI ? CubemapRHI->GetSizeXYZ().Y : 0,
+			CubemapRHI ? CubemapRHI->GetNumMips() : 0, Out.Mip,
+			Scene && Scene->SkyLight ? (int32)Scene->SkyLight->bAffectGlobalIllumination : -1,
+			Scene && Scene->SkyLight ? (int32)Scene->SkyLight->bRealTimeCaptureEnabled : -1,
+			Scene && Scene->SkyLight ? (int32)(Scene->SkyLight->ProcessedTexture != nullptr) : -1,
+			Scene ? (int32)(Scene->ConvolvedSkyRenderTarget[Scene->ConvolvedSkyRenderTargetReadyIndex] != nullptr) : -1);
+	}
+	return Out;
+}
+
+static void SetBrickGISkyCubemapParameters(FRDGBuilder& GraphBuilder, const FViewInfo& View,
+	FRDGTextureRef& OutCubemap, FRHISamplerState*& OutSampler, float& OutMip, uint32& OutValid)
+{
+	const FBrickGISkyCubemap Sky = GetBrickGISkyCubemap(GraphBuilder, View);
+	OutCubemap = Sky.Cubemap;
+	OutSampler = Sky.Sampler.GetReference();
+	OutMip = Sky.Mip;
+	OutValid = Sky.Valid;
 }
 
 FBrickGIViewExtension::FBrickGIViewExtension(const FAutoRegister& AutoReg)
@@ -258,7 +334,7 @@ void FBrickGIViewExtension::HandleMobilePreLightingCompute(
 	const bool bMobileRGBNormal = MobileUsesExtendedGBuffer(View.GetShaderPlatform()) && !IsStaticLightingAllowed();
 	const uint32 NormalMode = GBufferA ? (bMobileRGBNormal ? 1u : 2u) : 0u;
 
-	FPendingCompositeData CompData = ExecuteBrickGI_ComputeOnly(GraphBuilder, View, SceneColor, SceneDepth, GBufferA, GBufferC, NormalMode);
+	FPendingCompositeData CompData = ExecuteBrickGI_ComputeOnly(GraphBuilder, View, SceneColor, SceneDepth, GBufferA, GBufferC, NormalMode, /*bAllowScreenDirectRescue*/ false);
 	if (CompData.bValid)
 	{
 		CompData.GraphBuilderPtr = &GraphBuilder;
@@ -440,7 +516,8 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	FRDGTextureRef SceneDepthTex,
 	FRDGTextureRef GBufferATex,
 	FRDGTextureRef GBufferCTex,
-	uint32 NormalDecodeMode)
+	uint32 NormalDecodeMode,
+	bool bAllowScreenDirectRescue)
 {
 	FPendingCompositeData OutComp;
 	if (!SceneColorTarget || !SceneDepthTex)
@@ -793,7 +870,12 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			RDG_EVENT_SCOPE(GraphBuilder, "BrickGI.LightingInjection");
 
 			const uint32 NumLightBricks = uint32(CombinedLightBricks.Num());
-			const uint32 MaxLightingFaces = NumLightBricks * uint32(BrickGIConstants::PagesPerBrick * 64);
+			uint32 MaxLightingFaces = 0u;
+			for (const FBrickGIDispatchBrickGPU& LitCmd : CombinedLightBricks)
+			{
+				MaxLightingFaces += FMath::Max<uint32>(LitCmd.PageCount, 1u) * 64u;
+			}
+			MaxLightingFaces = FMath::Max<uint32>(MaxLightingFaces, 64u);
 
 			FRDGBufferRef LightBricksBuf = CreateStructuredBuffer(
 				GraphBuilder, TEXT("BrickGI.LightingBricks"),
@@ -807,6 +889,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				DummyLight.Position_Radius = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
 				DummyLight.Color_Type = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
 				DummyLight.Direction_CosOuter = FVector4f(0.0f, 0.0f, -1.0f, 0.0f);
+				DummyLight.ExtraParams = FVector4f::Zero();
 				SafeLights.Add(DummyLight);
 			}
 			FRDGBufferRef LightsBuf = CreateStructuredBuffer(
@@ -849,8 +932,14 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 
 			const bool bUseVoxelRTHDDA = (CVarBrickGIHDDAOpt.GetValueOnRenderThread() != 0);
 
-			// First Bounce Direct Lighting (with HDDA ShadowRay)
+			// First Bounce Direct Lighting (HDDA ShadowRay + depth-validated on-screen SceneColor direct rescue)
 			{
+				const bool bCanSampleSceneDirect = bAllowScreenDirectRescue &&
+					SceneColorTarget && SceneColorTarget->HasBeenProduced() &&
+					!EnumHasAnyFlags(SceneColorTarget->Desc.Flags, TexCreate_Memoryless) &&
+					SceneDepthTex && SceneDepthTex->HasBeenProduced() &&
+					!EnumHasAnyFlags(SceneDepthTex->Desc.Flags, TexCreate_Memoryless);
+				const FIntPoint DirectViewSize = ViewRect.Size();
 				auto* Params = GraphBuilder.AllocParameters<FBrickDirectLightingCS::FParameters>();
 				Params->IndirectArgs = IndirectArgsBuf;
 				Params->LightingFacesSRV = GraphBuilder.CreateSRV(LightingFacesBuf);
@@ -865,7 +954,15 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				Params->BrickVisFacesAlbedo = VisFacesAlbedo;
 				Params->BrickVisFacesNormal = VisFacesNormal;
 				Params->BrickVisFacesEmissive = VisFacesEmissive;
+				Params->SceneColorTex = bCanSampleSceneDirect ? SceneColorTarget : GSystemTextures.GetBlackDummy(GraphBuilder);
+				Params->SceneDepthTex = bCanSampleSceneDirect ? SceneDepthTex : GSystemTextures.GetBlackDummy(GraphBuilder);
 				Params->RWBrickVisFacesDirect = GraphBuilder.CreateUAV(VisFacesDirect);
+				Params->WorldToClip = FMatrix44f(ViewInfo.ViewMatrices.GetWorldToClip());
+				Params->ViewRectMinSize = FVector4f(float(ViewRect.Min.X), float(ViewRect.Min.Y), float(DirectViewSize.X), float(DirectViewSize.Y));
+				Params->InvDeviceZToWorldZTransform = FVector4f(ViewInfo.InvDeviceZToWorldZTransform);
+				Params->CameraWorldPosCm = FVector3f(ViewInfo.ViewMatrices.GetViewOrigin());
+				Params->PreExposure = ViewInfo.PreExposure;
+				Params->HasSceneColorDirect = bCanSampleSceneDirect ? 1u : 0u;
 				Params->WorldOriginCm = Upload->WorldOriginCm;
 				Params->VoxelSizeCm = Upload->VoxelSizeCm;
 				Params->MaxLightingFaces = MaxLightingFaces;
@@ -904,6 +1001,8 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 					Params->VoxelSizeCm = Upload->VoxelSizeCm;
 					Params->SkyAmbientColor = SkyCol;
 					Params->SkyIntensity = SkyIntensity;
+					Params->View = ViewInfo.ViewUniformBuffer;
+					SetBrickGISkyCubemapParameters(GraphBuilder, ViewInfo, Params->SkyLightCubemap, Params->SkyLightCubemapSampler, Params->SkyLightCubemapMip, Params->SkyLightCubemapValid);
 					Params->MaxLightingFaces = MaxLightingFaces;
 					Params->NumRadiosityRays = uint32(FMath::Clamp(CVarBrickGIRadiosityRays.GetValueOnRenderThread(), 4, 32));
 					Params->EnableRadiosity = uint32(CVarBrickGIRadiosity.GetValueOnRenderThread() != 0 ? 1 : 0);
@@ -1295,6 +1394,8 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 		Params->VoxelSizeCm = Upload->VoxelSizeCm;
 		Params->SkyAmbientColor = SkyCol;
 		Params->SkyIntensity = SkyIntensity;
+		Params->View = ViewInfo.ViewUniformBuffer;
+		SetBrickGISkyCubemapParameters(GraphBuilder, ViewInfo, Params->SkyLightCubemap, Params->SkyLightCubemapSampler, Params->SkyLightCubemapMip, Params->SkyLightCubemapValid);
 		Params->FrameIndex = ViewFrameIdx;
 		Params->DebugViewMode = DebugView;
 		Params->OctaTemporalAlpha = FMath::Clamp(CVarBrickGIOctaTemporalAlpha.GetValueOnRenderThread(), 0.0f, 1.0f);
@@ -1444,6 +1545,8 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 		Params->VoxelSizeCm = Upload->VoxelSizeCm;
 		Params->SkyAmbientColor = SkyCol;
 		Params->SkyIntensity = SkyIntensity;
+		Params->View = ViewInfo.ViewUniformBuffer;
+		SetBrickGISkyCubemapParameters(GraphBuilder, ViewInfo, Params->SkyLightCubemap, Params->SkyLightCubemapSampler, Params->SkyLightCubemapMip, Params->SkyLightCubemapValid);
 		Params->NormalDecodeMode = NormalDecodeMode;
 		Params->DebugViewMode = DebugView;
 		Params->FrameIndex = ViewFrameIdx;
@@ -1529,6 +1632,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	OutComp.NormalDecodeMode = NormalDecodeMode;
 	OutComp.HasGBufferC = GBufferCTex ? 1u : 0u;
 	OutComp.DebugView = DebugView;
+	OutComp.PreExposure = ViewInfo.PreExposure;
 	OutComp.bUseHalfRes = bUseHalfRes;
 	OutComp.bUseL1SH = bUseL1SH;
 	OutComp.bUseOcta = bUseOcta;
@@ -1593,6 +1697,7 @@ void FBrickGIViewExtension::AddBrickGICompositePass(
 	Params->NormalDecodeMode = Data.NormalDecodeMode;
 	Params->HasGBufferC = Data.HasGBufferC;
 	Params->DebugViewMode = Data.DebugView;
+	Params->PreExposure = Data.PreExposure;
 
 	// Hardware Early-Z SkyCull: enabled both in merged LightingAndFog (TileComposite=1) and standalone (TileComposite=0)
 	// by binding SceneDepth as read-only DepthStencil. VS emits Z=1e-6; CF_DepthFarther culls sky pixels before PS.

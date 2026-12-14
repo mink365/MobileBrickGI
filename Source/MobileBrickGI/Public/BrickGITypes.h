@@ -23,7 +23,8 @@ namespace BrickGIConstants
 	static constexpr int32 VisFacePageDim = 8;       // 8x8 = 64 visible faces per page
 	static constexpr int32 VisFacePagesPerAxis = VisFacesAtlasSize / VisFacePageDim; // 128
 	static constexpr int32 MaxVisFacePages = VisFacePagesPerAxis * VisFacePagesPerAxis; // 16384 pages
-	static constexpr int32 PagesPerBrick = 12;       // 12 pages (768 visible faces) pre-allocated per brick (zero extra VRAM)
+	static constexpr int32 PagesPerBrick = 12;       // Baseline 12 pages (768 faces) for medium bricks
+	static constexpr int32 MaxPagesPerBrick = 28;    // Up to 28 pages (1792 faces) for ultra-dense architectural bricks (zero extra atlas VRAM)
 
 	static constexpr uint16 InvalidAtlasBias = 0xFFFF;
 	static constexpr int32 ScreenProbeTileSize = 16; // 16x16 pixels per Screen Probe (shift >> 4)
@@ -55,10 +56,11 @@ static_assert(sizeof(FBrickGIDispatchBrickGPU) == 32, "FBrickGIDispatchBrickGPU 
 struct alignas(16) FBrickGILightGPU
 {
 	FVector4f Position_Radius;    // xyz = world pos (or -dir for directional), w = radius (0 = directional)
-	FVector4f Color_Type;         // xyz = linear color * intensity, w = 0:Dir, 1:Point, 2:Spot
+	FVector4f Color_Type;         // xyz = linear color * intensity, w = (0:Dir, 1:Point, 2:Spot, 3:Rect) + 4*FalloffExp
 	FVector4f Direction_CosOuter; // xyz = forward dir, w = cos(outerCone)
+	FVector4f ExtraParams;        // Spot: (cosInner, invCosDiff, 0, 0) | Rect: (halfW, halfH, area/(2*PI), 0)
 };
-static_assert(sizeof(FBrickGILightGPU) == 48, "FBrickGILightGPU must be 48 bytes");
+static_assert(sizeof(FBrickGILightGPU) == 64, "FBrickGILightGPU must be 64 bytes");
 
 struct FBrickGIClearBrickGPU
 {

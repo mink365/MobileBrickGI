@@ -158,6 +158,7 @@ private:
 		uint32 NormalDecodeMode = 0;
 		uint32 HasGBufferC = 0;
 		uint32 DebugView = 0;
+		float PreExposure = 1.0f;
 		bool bUseHalfRes = false;
 		bool bUseL1SH = false;
 		bool bUseOcta = false;
@@ -174,7 +175,8 @@ private:
 		FRDGTextureRef SceneDepthTex,
 		FRDGTextureRef GBufferATex,
 		FRDGTextureRef GBufferCTex,
-		uint32 NormalDecodeMode);
+		uint32 NormalDecodeMode,
+		bool bAllowScreenDirectRescue = true);
 
 	void AddBrickGICompositePass(
 		FRDGBuilder& GraphBuilder,

@@ -203,10 +203,11 @@ void BrickVoxelResolveCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			float(TempVoxelAccumSRV[Base + 3u]) * InvScale * 2.0 - 1.0,
 			float(TempVoxelAccumSRV[Base + 4u]) * InvScale * 2.0 - 1.0,
 			float(TempVoxelAccumSRV[Base + 5u]) * InvScale * 2.0 - 1.0);
+		float InvEmisScale = 1.0 / (float(Count) * 256.0);
 		float3 Emissive = float3(
-			float(TempVoxelAccumSRV[Base + 6u]) * InvScale,
-			float(TempVoxelAccumSRV[Base + 7u]) * InvScale,
-			float(TempVoxelAccumSRV[Base + 8u]) * InvScale);
+			float(TempVoxelAccumSRV[Base + 6u]) * InvEmisScale,
+			float(TempVoxelAccumSRV[Base + 7u]) * InvEmisScale,
+			float(TempVoxelAccumSRV[Base + 8u]) * InvEmisScale);
 
 		float NLenSq = dot(Norm, Norm);
 		Norm = (NLenSq > 1e-4) ? (Norm * rsqrt(NLenSq)) : kFaceNormals[f];

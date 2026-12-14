@@ -9,6 +9,7 @@
 #include "Components/DirectionalLightComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Components/SpotLightComponent.h"
+#include "Components/RectLightComponent.h"
 #include "Components/SkyLightComponent.h"
 #include "Materials/MaterialInterface.h"
 #include "Engine/Texture2D.h"
@@ -54,8 +55,8 @@ TAutoConsoleVariable<float> CVarBrickGIIndirectIntensity(
 	TEXT("Multiplier for BrickGI indirect diffuse irradiance."), ECVF_RenderThreadSafe);
 
 TAutoConsoleVariable<float> CVarBrickGISkyIntensity(
-	TEXT("r.BrickGI.SkyIntensity"), 0.15f,
-	TEXT("Sky fallback intensity for HDDA rays escaping the voxel world."), ECVF_RenderThreadSafe);
+	TEXT("r.BrickGI.SkyIntensity"), 1.0f,
+	TEXT("Multiplier for SkyLight GI evaluation (1.0 = physical parity with UE Lumen EvaluateSkyRadiance)."), ECVF_RenderThreadSafe);
 
 TAutoConsoleVariable<float> CVarBrickGIVoxelSizeCm(
 	TEXT("r.BrickGI.VoxelSizeCm"), 50.0f,
@@ -497,6 +498,8 @@ const FBrickGICachedMeshTriangles* UBrickGISubsystem::GetOrCacheMeshTriangles(US
 	}
 
 	// Build section-aware triangle list (supports full architectural meshes up to 300k tris via 16x16x16 spatial grid)
+	const FStaticMeshVertexBuffer& StaticMeshVB = LOD0.VertexBuffers.StaticMeshVertexBuffer;
+	const bool bHasVertexNormals = (StaticMeshVB.GetNumVertices() == NumVerts);
 	const int32 TotalTris = Indices.Num() / 3;
 	const int32 TriStride = FMath::Max(1, TotalTris / 300000);
 	Cached.Triangles.Reserve(FMath::Min(TotalTris, 300000));
@@ -521,6 +524,19 @@ const FBrickGICachedMeshTriangles* UBrickGISubsystem::GetOrCacheMeshTriangles(US
 			Tri.V0 = PosVB.VertexPosition(I0);
 			Tri.V1 = PosVB.VertexPosition(I1);
 			Tri.V2 = PosVB.VertexPosition(I2);
+			// Auto-align triangle winding with authored vertex normals so imported CCW OBJ/glTF meshes
+			// (e.g. Stanford Dragon) always match BrickVoxelize.usf outward cross(V2 - V0, V1 - V0)!
+			if (bHasVertexNormals)
+			{
+				const FVector3f AvgVertN = FVector3f(StaticMeshVB.VertexTangentZ(I0))
+					+ FVector3f(StaticMeshVB.VertexTangentZ(I1))
+					+ FVector3f(StaticMeshVB.VertexTangentZ(I2));
+				const FVector3f GeoN = FVector3f::CrossProduct(Tri.V2 - Tri.V0, Tri.V1 - Tri.V0);
+				if (AvgVertN.SizeSquared() > 1e-6f && FVector3f::DotProduct(GeoN, AvgVertN) < 0.0f)
+				{
+					Swap(Tri.V1, Tri.V2);
+				}
+			}
 			Tri.MinP = Tri.V0.ComponentMin(Tri.V1).ComponentMin(Tri.V2);
 			Tri.MaxP = Tri.V0.ComponentMax(Tri.V1).ComponentMax(Tri.V2);
 			Tri.MaterialIndex = Section.MaterialIndex;
@@ -570,7 +586,8 @@ const FBrickGICachedMeshTriangles* UBrickGISubsystem::GetOrCacheMeshTriangles(US
 void UBrickGISubsystem::GatherWorldTrianglesForBrick(const FIntVector3& GlobalBrick, TArray<FBrickGITriangleGPU>& OutTriangles)
 {
 	const FBox BrickBox = GetGlobalBrickBounds(GlobalBrick).ExpandBy(5.0); // Slight conservative margin
-	constexpr int32 MaxTrisPerBrick = 6144;
+	constexpr int32 MaxTrisPerBrick = 16384;
+	constexpr int32 MaxTrisPerPrimitive = 4096;
 
 	struct FMatInfo
 	{
@@ -581,6 +598,10 @@ void UBrickGISubsystem::GatherWorldTrianglesForBrick(const FIntVector3& GlobalBr
 
 	for (const auto& Pair : TrackedPrimitives)
 	{
+		if (OutTriangles.Num() >= MaxTrisPerBrick)
+		{
+			break;
+		}
 		UStaticMeshComponent* Comp = Pair.Key.Get();
 		if (!Comp || !Comp->IsVisible() || !Comp->GetStaticMesh())
 		{
@@ -598,17 +619,23 @@ void UBrickGISubsystem::GatherWorldTrianglesForBrick(const FIntVector3& GlobalBr
 		}
 
 		const FTransform& Xform = Pair.Value.WorldTransform;
+		const bool bMirroredXform = (Xform.GetDeterminant() < 0.0);
 		TMap<int32, FMatInfo> MatColorCache;
+		int32 PrimTriCount = 0;
 
 		auto ProcessTriangle = [&](const FBrickGICachedMeshTriangles::FLocalTri& LocalTri) -> bool
 		{
-			if (OutTriangles.Num() >= MaxTrisPerBrick)
+			if (OutTriangles.Num() >= MaxTrisPerBrick || PrimTriCount >= MaxTrisPerPrimitive)
 			{
 				return false;
 			}
 			const FVector W0 = Xform.TransformPosition(FVector(LocalTri.V0));
-			const FVector W1 = Xform.TransformPosition(FVector(LocalTri.V1));
-			const FVector W2 = Xform.TransformPosition(FVector(LocalTri.V2));
+			FVector W1 = Xform.TransformPosition(FVector(LocalTri.V1));
+			FVector W2 = Xform.TransformPosition(FVector(LocalTri.V2));
+			if (bMirroredXform)
+			{
+				Swap(W1, W2);
+			}
 
 			FBox TriBox(ForceInit);
 			TriBox += W0;
@@ -633,13 +660,15 @@ void UBrickGISubsystem::GatherWorldTrianglesForBrick(const FIntVector3& GlobalBr
 			GpuTri.V2_AlbedoB = FVector4f(float(W2.X), float(W2.Y), float(W2.Z), MatInfo->Albedo.B);
 			GpuTri.Emissive_Opacity = FVector4f(MatInfo->Emissive.R, MatInfo->Emissive.G, MatInfo->Emissive.B, 1.0f);
 			OutTriangles.Add(GpuTri);
+			++PrimTriCount;
 
-			if (MatInfo->bTwoSided && OutTriangles.Num() < MaxTrisPerBrick)
+			if (MatInfo->bTwoSided && OutTriangles.Num() < MaxTrisPerBrick && PrimTriCount < MaxTrisPerPrimitive)
 			{
 				FBrickGITriangleGPU BackTri = GpuTri;
 				BackTri.V1_AlbedoG = FVector4f(float(W2.X), float(W2.Y), float(W2.Z), MatInfo->Albedo.G);
 				BackTri.V2_AlbedoB = FVector4f(float(W1.X), float(W1.Y), float(W1.Z), MatInfo->Albedo.B);
 				OutTriangles.Add(BackTri);
+				++PrimTriCount;
 			}
 			return true;
 		};
@@ -666,12 +695,13 @@ void UBrickGISubsystem::GatherWorldTrianglesForBrick(const FIntVector3& GlobalBr
 			const int32 MaxZ = FMath::Clamp(FMath::FloorToInt(FMax.Z), 0, GD - 1);
 
 			TSet<int32> VisitedTris;
-			for (int32 z = MinZ; z <= MaxZ; ++z)
+			bool bPrimFull = false;
+			for (int32 z = MinZ; z <= MaxZ && !bPrimFull; ++z)
 			{
-				for (int32 y = MinY; y <= MaxY; ++y)
+				for (int32 y = MinY; y <= MaxY && !bPrimFull; ++y)
 				{
 					const int32 RowBase = (z * GD + y) * GD;
-					for (int32 x = MinX; x <= MaxX; ++x)
+					for (int32 x = MinX; x <= MaxX && !bPrimFull; ++x)
 					{
 						for (int32 TriIdx : MeshTris->SpatialCells[RowBase + x])
 						{
@@ -690,7 +720,8 @@ void UBrickGISubsystem::GatherWorldTrianglesForBrick(const FIntVector3& GlobalBr
 							}
 							if (!ProcessTriangle(LocalTri))
 							{
-								return;
+								bPrimFull = true;
+								break;
 							}
 						}
 					}
@@ -703,7 +734,7 @@ void UBrickGISubsystem::GatherWorldTrianglesForBrick(const FIntVector3& GlobalBr
 			{
 				if (!ProcessTriangle(LocalTri))
 				{
-					return;
+					break;
 				}
 			}
 		}
@@ -713,7 +744,7 @@ void UBrickGISubsystem::GatherWorldTrianglesForBrick(const FIntVector3& GlobalBr
 void UBrickGISubsystem::GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, FLinearColor& OutSkyColor) const
 {
 	OutLights.Reset();
-	OutSkyColor = FLinearColor(0.12f, 0.16f, 0.24f, 1.0f);
+	OutSkyColor = FLinearColor::Black;
 
 	UWorld* World = GetWorld();
 	if (!World)
@@ -733,14 +764,16 @@ void UBrickGISubsystem::GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, F
 		Actor->GetComponents(LightComps);
 		for (ULightComponentBase* BaseComp : LightComps)
 		{
-			if (!BaseComp || !BaseComp->IsVisible() || BaseComp->Intensity <= 0.0f)
+			if (!BaseComp || !BaseComp->IsVisible() || !BaseComp->bAffectsWorld ||
+				!BaseComp->bAffectGlobalIllumination || BaseComp->Intensity <= 0.0f ||
+				BaseComp->IndirectLightingIntensity <= 0.0f)
 			{
 				continue;
 			}
 
 			if (USkyLightComponent* Sky = Cast<USkyLightComponent>(BaseComp))
 			{
-				OutSkyColor = Sky->GetLightColor() * Sky->Intensity;
+				OutSkyColor = Sky->GetLightColor() * (Sky->Intensity * Sky->IndirectLightingIntensity);
 				continue;
 			}
 
@@ -752,36 +785,60 @@ void UBrickGISubsystem::GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, F
 			if (UDirectionalLightComponent* Dir = Cast<UDirectionalLightComponent>(BaseComp))
 			{
 				const FVector3f Forward = FVector3f(Dir->GetComponentRotation().Vector()).GetSafeNormal();
-				const FLinearColor Col = Dir->GetLightColor() * Dir->Intensity;
+				const FLinearColor Col = Dir->GetColoredLightBrightness() * Dir->IndirectLightingIntensity;
 				FBrickGILightGPU L;
 				L.Position_Radius = FVector4f(-Forward.X, -Forward.Y, -Forward.Z, 0.0f);
 				L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 0.0f);
 				L.Direction_CosOuter = FVector4f(Forward.X, Forward.Y, Forward.Z, -1.0f);
+				L.ExtraParams = FVector4f::Zero();
 				OutLights.Add(L);
 			}
 			else if (USpotLightComponent* Spot = Cast<USpotLightComponent>(BaseComp))
 			{
 				const FVector3f Pos = FVector3f(Spot->GetComponentLocation());
 				const FVector3f Forward = FVector3f(Spot->GetComponentRotation().Vector()).GetSafeNormal();
-				const float UnitScale = (Spot->IntensityUnits == ELightUnits::Candelas) ? 1.0f
-					: ((Spot->IntensityUnits == ELightUnits::Lumens) ? (1.0f / (4.0f * PI)) : 0.001f);
-				const FLinearColor Col = Spot->GetLightColor() * (Spot->Intensity * UnitScale);
+				// Match UE / Lumen direct lighting units including color temperature and IndirectLightingIntensity.
+				const FLinearColor Col = Spot->GetColoredLightBrightness() * Spot->IndirectLightingIntensity;
+				const float ClampedInner = FMath::Clamp(Spot->InnerConeAngle, 0.0f, 89.0f);
+				const float ClampedOuter = FMath::Clamp(Spot->OuterConeAngle, ClampedInner + 0.01f, 89.5f);
+				const float CosInner = FMath::Cos(FMath::DegreesToRadians(ClampedInner));
+				const float CosOuter = FMath::Cos(FMath::DegreesToRadians(ClampedOuter));
+				const float InvCosDiff = 1.0f / FMath::Max(CosInner - CosOuter, 0.0001f);
 				FBrickGILightGPU L;
 				L.Position_Radius = FVector4f(Pos.X, Pos.Y, Pos.Z, Spot->AttenuationRadius);
-				L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 2.0f);
-				L.Direction_CosOuter = FVector4f(Forward.X, Forward.Y, Forward.Z, FMath::Cos(FMath::DegreesToRadians(Spot->OuterConeAngle)));
+				// Low 2 bits = light type; upper bits = 4 * FalloffExponent when the light has no inverse-squared falloff.
+				const float FalloffPack = Spot->bUseInverseSquaredFalloff ? 0.0f : 4.0f * FMath::Max(Spot->LightFalloffExponent, 1.0f);
+				L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 2.0f + FalloffPack);
+				L.Direction_CosOuter = FVector4f(Forward.X, Forward.Y, Forward.Z, CosOuter);
+				L.ExtraParams = FVector4f(CosInner, InvCosDiff, 0.0f, 0.0f);
+				OutLights.Add(L);
+			}
+			else if (URectLightComponent* Rect = Cast<URectLightComponent>(BaseComp))
+			{
+				const FVector3f Pos = FVector3f(Rect->GetComponentLocation());
+				const FVector3f Forward = FVector3f(Rect->GetComponentRotation().Vector()).GetSafeNormal();
+				const FLinearColor Col = Rect->GetColoredLightBrightness() * Rect->IndirectLightingIntensity;
+				const float HalfW = FMath::Max(Rect->SourceWidth * 0.5f, 1.0f);
+				const float HalfH = FMath::Max(Rect->SourceHeight * 0.5f, 1.0f);
+				const float AreaOverTwoPi = FMath::Max((Rect->SourceWidth * Rect->SourceHeight) / (2.0f * PI), 1.0f);
+				FBrickGILightGPU L;
+				L.Position_Radius = FVector4f(Pos.X, Pos.Y, Pos.Z, Rect->AttenuationRadius);
+				// URectLightComponent is always physically inverse-squared (FalloffPack = 0)
+				L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 3.0f);
+				L.Direction_CosOuter = FVector4f(Forward.X, Forward.Y, Forward.Z, 0.0f);
+				L.ExtraParams = FVector4f(HalfW, HalfH, AreaOverTwoPi, 0.0f);
 				OutLights.Add(L);
 			}
 			else if (UPointLightComponent* Point = Cast<UPointLightComponent>(BaseComp))
 			{
 				const FVector3f Pos = FVector3f(Point->GetComponentLocation());
-				const float UnitScale = (Point->IntensityUnits == ELightUnits::Candelas) ? 1.0f
-					: ((Point->IntensityUnits == ELightUnits::Lumens) ? (1.0f / (4.0f * PI)) : 0.001f);
-				const FLinearColor Col = Point->GetLightColor() * (Point->Intensity * UnitScale);
+				const FLinearColor Col = Point->GetColoredLightBrightness() * Point->IndirectLightingIntensity;
 				FBrickGILightGPU L;
 				L.Position_Radius = FVector4f(Pos.X, Pos.Y, Pos.Z, Point->AttenuationRadius);
-				L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 1.0f);
+				const float FalloffPack = Point->bUseInverseSquaredFalloff ? 0.0f : 4.0f * FMath::Max(Point->LightFalloffExponent, 1.0f);
+				L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 1.0f + FalloffPack);
 				L.Direction_CosOuter = FVector4f(0.0f, 0.0f, -1.0f, -1.0f);
+				L.ExtraParams = FVector4f::Zero();
 				OutLights.Add(L);
 			}
 		}
@@ -1074,18 +1131,61 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		}
 
 		bool bHasGeometry = false;
+		int32 EstimatedOverlapTris = 0;
 		TArray<FBrickGITriangleGPU> BrickTris;
 		if (bUseHwVox)
 		{
-			// Spec 006: Zero CPU vertex copy! Fast AABB overlap check only; GPU 3-Axis HW rasterizer evaluates full UE Material Graph.
+			// Spec 006: Zero CPU vertex copy! Fast AABB + spatial-grid overlap count for adaptive VisFace page budgeting.
 			const FBox BrickBox = GetGlobalBrickBounds(GlobalCoord).ExpandBy(5.0);
 			for (const auto& Pair : TrackedPrimitives)
 			{
 				UStaticMeshComponent* Comp = Pair.Key.Get();
-				if (Comp && Comp->IsVisible() && Comp->GetStaticMesh() && Pair.Value.WorldBounds.Intersect(BrickBox))
+				if (!Comp || !Comp->IsVisible() || !Comp->GetStaticMesh() || !Pair.Value.WorldBounds.Intersect(BrickBox))
 				{
-					bHasGeometry = true;
-					break;
+					continue;
+				}
+				bHasGeometry = true;
+				if (const FBrickGICachedMeshTriangles* MeshTris = GetOrCacheMeshTriangles(Comp->GetStaticMesh()))
+				{
+					if (MeshTris->bHasSpatialGrid)
+					{
+						const FBox LocalBrickBoxD = BrickBox.TransformBy(Pair.Value.WorldTransform.Inverse());
+						const FVector3f LocalMin(LocalBrickBoxD.Min);
+						const FVector3f LocalMax(LocalBrickBoxD.Max);
+						if (MeshTris->LocalBounds.Intersect(FBox3f(LocalMin, LocalMax)))
+						{
+							constexpr int32 GD = FBrickGICachedMeshTriangles::GridDim;
+							const FVector3f Extent = (MeshTris->LocalBounds.Max - MeshTris->LocalBounds.Min).ComponentMax(FVector3f(1.0f));
+							const FVector3f InvCell = FVector3f(float(GD)) / Extent;
+							const FVector3f FMin = (LocalMin - MeshTris->LocalBounds.Min) * InvCell;
+							const FVector3f FMax = (LocalMax - MeshTris->LocalBounds.Min) * InvCell;
+							const int32 MinX = FMath::Clamp(FMath::FloorToInt(FMin.X), 0, GD - 1);
+							const int32 MinY = FMath::Clamp(FMath::FloorToInt(FMin.Y), 0, GD - 1);
+							const int32 MinZ = FMath::Clamp(FMath::FloorToInt(FMin.Z), 0, GD - 1);
+							const int32 MaxX = FMath::Clamp(FMath::FloorToInt(FMax.X), 0, GD - 1);
+							const int32 MaxY = FMath::Clamp(FMath::FloorToInt(FMax.Y), 0, GD - 1);
+							const int32 MaxZ = FMath::Clamp(FMath::FloorToInt(FMax.Z), 0, GD - 1);
+							for (int32 z = MinZ; z <= MaxZ && EstimatedOverlapTris < 4096; ++z)
+							{
+								for (int32 y = MinY; y <= MaxY && EstimatedOverlapTris < 4096; ++y)
+								{
+									const int32 RowBase = (z * GD + y) * GD;
+									for (int32 x = MinX; x <= MaxX && EstimatedOverlapTris < 4096; ++x)
+									{
+										EstimatedOverlapTris += MeshTris->SpatialCells[RowBase + x].Num();
+									}
+								}
+							}
+						}
+					}
+					else
+					{
+						EstimatedOverlapTris += MeshTris->Triangles.Num();
+					}
+				}
+				else
+				{
+					EstimatedOverlapTris += 256;
 				}
 			}
 		}
@@ -1093,6 +1193,7 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		{
 			GatherWorldTrianglesForBrick(GlobalCoord, BrickTris);
 			bHasGeometry = !BrickTris.IsEmpty();
+			EstimatedOverlapTris = BrickTris.Num();
 		}
 
 		if (!bHasGeometry)
@@ -1111,6 +1212,23 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 			continue;
 		}
 
+		// Adaptive complexity-tiered page allocation (zero extra atlas VRAM!):
+		// Sparse flat walls/floors use only 6 pages (384 faces), freeing pool headroom so ultra-dense
+		// balustrade/pillar/capital bricks receive up to 28 pages (1792 faces) with zero overflow & zero pending queue!
+		int32 DesiredPages = 6;
+		if (EstimatedOverlapTris > 1536)
+		{
+			DesiredPages = BrickGIConstants::MaxPagesPerBrick; // 28 pages = 1792 faces
+		}
+		else if (EstimatedOverlapTris > 512)
+		{
+			DesiredPages = 20; // 1280 faces
+		}
+		else if (EstimatedOverlapTris > 128)
+		{
+			DesiredPages = BrickGIConstants::PagesPerBrick; // 12 pages = 768 faces
+		}
+
 		if (!Rec->bAllocated)
 		{
 			if (!BrickAllocator.Allocate(Rec->AtlasBias))
@@ -1122,12 +1240,34 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 					break;
 				}
 			}
-			if (!VisFacesAllocator.AllocatePages(BrickGIConstants::PagesPerBrick, Rec->PageList))
+			// Graceful fallback ladder if the 16384-page atlas approaches capacity
+			bool bGotPages = VisFacesAllocator.AllocatePages(DesiredPages, Rec->PageList);
+			static const int32 FallbackTiers[] = { 20, 16, 12, 8, 4 };
+			for (int32 Tier : FallbackTiers)
+			{
+				if (bGotPages)
+				{
+					break;
+				}
+				if (Tier < DesiredPages)
+				{
+					bGotPages = VisFacesAllocator.AllocatePages(Tier, Rec->PageList);
+				}
+			}
+			if (!bGotPages)
 			{
 				BrickAllocator.Free(Rec->AtlasBias);
 				break;
 			}
 			Rec->bAllocated = true;
+		}
+		else if (Rec->PageList.Num() < DesiredPages)
+		{
+			TArray<uint32> ExtraPages;
+			if (VisFacesAllocator.AllocatePages(DesiredPages - Rec->PageList.Num(), ExtraPages))
+			{
+				Rec->PageList.Append(ExtraPages);
+			}
 		}
 
 		FBrickGIDispatchBrickGPU Cmd;
