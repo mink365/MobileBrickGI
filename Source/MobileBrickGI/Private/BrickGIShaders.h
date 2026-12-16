@@ -518,6 +518,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, GBufferCTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, PrevIndirectHistoryTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, PrevIndirectHistoryDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickGroupBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint2>, BrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)

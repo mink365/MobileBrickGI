@@ -17,6 +17,8 @@ struct FBrickGIViewHistory
 	FIntPoint LastProbeGridSize = FIntPoint::ZeroValue;
 	FIntPoint LastAtlasGridSize = FIntPoint::ZeroValue;
 	FMatrix44f PrevWorldToClip = FMatrix44f::Identity;
+	FVector PrevCameraOrigin = FVector::ZeroVector;
+	FVector PrevCameraForward = FVector::ForwardVector;
 	uint32 RenderFrameCounter = 0;
 	bool bHasValidHistory = false;
 	bool bLastL1SH = false;

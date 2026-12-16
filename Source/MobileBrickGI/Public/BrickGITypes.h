@@ -132,6 +132,8 @@ struct FBrickGIFrameUpload
 
 	// True once camera, geometry and lights have all been stable long enough that steady-state radiosity has converged.
 	bool bSceneStatic = false;
+	// True when BricksToLight contains priority relight work (e.g. post-streaming occlusion relight) that must not be skipped by LightingUpdateInterval.
+	bool bHasPriorityLighting = false;
 };
 
 // Console variables exposed to runtime & benchmark commands

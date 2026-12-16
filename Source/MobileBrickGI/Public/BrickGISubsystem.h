@@ -102,6 +102,7 @@ private:
 	TArray<FIntVector3> ActiveBrickKeys; // Persistent key list avoids per-frame BricksTable.GetKeys() heap allocs
 	TArray<FIntVector3> CandidateBricks;
 	TArray<FIntVector3> WaitForInjectBricks;
+	TSet<FIntVector3> BricksLitWhileVoxelizing; // Bricks lit while world occlusion was still streaming in; relit once streaming completes
 
 	// Tracked scene primitives for incremental dynamic dirty detection (Spec 008: split Static vs Movable + cached Lights)
 	TMap<TWeakObjectPtr<UStaticMeshComponent>, FBrickGIPrimitiveState> TrackedPrimitives;
@@ -113,7 +114,9 @@ private:
 	TMap<TWeakObjectPtr<UStaticMesh>, FBrickGICachedMeshTriangles> MeshTriangleCache;
 	mutable TMap<TWeakObjectPtr<UTexture2D>, FLinearColor> TextureAvgColorCache;
 	int32 LightingRoundRobinCursor = 0;
+	int32 NearFrustumLightingCursor = 0;
 	int32 FrustumLightingCursor = 0;
+	int32 FramesSinceLightingSchedule = 0;
 
 	// Static-camera tracking (drives r.BrickGI.AdaptiveLightingInterval).
 	FVector3f LastStaticCamPos = FVector3f(FLT_MAX, FLT_MAX, FLT_MAX);

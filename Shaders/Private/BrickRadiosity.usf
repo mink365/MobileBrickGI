@@ -113,7 +113,7 @@ void BrickRadiosityCS(
 		PrevBounceLum    = dot(PrevBounce, float3(0.2126, 0.7152, 0.0722));
 		// Exposure-aware Lumen-grade per-ray firefly soft-clamp
 		float OneOverPreExp = max(View.OneOverPreExposure, 0.01);
-		float RaySoftKnee   = max(PrevBounceLum * 6.0 + 4.0, 20.0 * OneOverPreExp);
+		float RaySoftKnee   = max(PrevBounceLum * 5.0 + 3.0, 14.0 * OneOverPreExp);
 
 		uint   BaseHash      = BrickGIHash((Texel.x * 1973u) ^ (Texel.y * 9277u));
 		float2 SpatialShift  = BrickGIRand2(BaseHash);
@@ -142,7 +142,7 @@ void BrickRadiosityCS(
 				RayOrigin, RayDir, 8000.0,
 				WorldOriginCm, VoxelSizeCm, 32u,
 				BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas, BrickPageTableTex,
-				true);
+				false);
 
 			if (Hit.bHit)
 			{
@@ -185,12 +185,20 @@ void BrickRadiosityCS(
 			GsFaceRad[GroupThreadId.y][4] + GsFaceRad[GroupThreadId.y][5] +
 			GsFaceRad[GroupThreadId.y][6] + GsFaceRad[GroupThreadId.y][7];
 
-		// Cosine-weighted PDF cancels PI/NdotL -> Radiance integral = (Albedo) * Avg(L_i)
-		float3 BounceRadiance = min(float3(Albedo), float3(0.94, 0.94, 0.94)) * (RadianceSum / float(NumRadiosityRays));
+		// Cosine-weighted PDF cancels PI/NdotL -> Radiance integral = (Albedo) * Avg(L_i).
+		// Cap & damp secondary-bounce reflectance (<= 0.576) while preserving exact chromaticity and
+		// multi-bounce corridor richness (1-bounce RadOff is unaffected).
+		float3 BounceAlbedo   = min(float3(Albedo), float3(0.80, 0.80, 0.80)) * 0.72;
+		float3 BounceRadiance = BounceAlbedo * (RadianceSum / float(NumRadiosityRays));
 
 		// Keep Direct lighting + Emissive instant (zero lag); temporally integrate ONLY BounceRadiance!
-		float  BlendAlpha = (PrevBounceLum < 1e-4) ? 1.0 : 0.25;
-		float3 OutTotal   = Direct + lerp(PrevBounce, BounceRadiance, BlendAlpha);
+		// Symmetric steady-state 0.80 converges enclosed cavities within warmup without asymmetric MC bias;
+		// StalePurge boosts up to 1.0 on >3x drops (light turn-off / streaming occluder completion).
+		float  NewBounceLum   = dot(BounceRadiance, float3(0.2126, 0.7152, 0.0722));
+		float  StaleDropRatio = PrevBounceLum / max(NewBounceLum, 0.05);
+		float  StalePurge     = (PrevBounceLum > 0.20) ? smoothstep(3.0, 6.0, StaleDropRatio) : 0.0;
+		float  BlendAlpha     = (PrevBounceLum < 1e-4) ? 1.0 : lerp(0.80, 1.0, StalePurge);
+		float3 OutTotal       = Direct + lerp(PrevBounce, BounceRadiance, BlendAlpha);
 		RWLightingStagingOut[Idx] = float4(OutTotal, 0.0);
 	}
 }

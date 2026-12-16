@@ -197,6 +197,7 @@ void UBrickGISubsystem::Deinitialize()
 	ActiveBrickKeys.Empty();
 	CandidateBricks.Empty();
 	WaitForInjectBricks.Empty();
+	BricksLitWhileVoxelizing.Empty();
 	TrackedPrimitives.Empty();
 	MovablePrimitives.Empty();
 	TrackedLights.Empty();
@@ -223,12 +224,16 @@ void UBrickGISubsystem::ResetBrickScene()
 	ActiveBrickKeys.Empty();
 	CandidateBricks.Empty();
 	WaitForInjectBricks.Empty();
+	BricksLitWhileVoxelizing.Empty();
 	TrackedPrimitives.Empty();
 	MovablePrimitives.Empty();
 	TrackedLights.Empty();
 	bNeedsFullActorRescan = true;
 	StaticRescanCounter = 0;
 	LightingRoundRobinCursor = 0;
+	NearFrustumLightingCursor = 0;
+	FrustumLightingCursor = 0;
+	FramesSinceLightingSchedule = 0;
 	bInitializedOrigin = false;
 	bPendingFullReset = true;
 }
@@ -1351,9 +1356,9 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		}
 
 		// Adaptive complexity-tiered page allocation (zero extra atlas VRAM!):
-		// Sparse flat walls/floors use only 6 pages (384 faces), freeing pool headroom so ultra-dense
-		// balustrade/pillar/capital bricks receive up to 28 pages (1792 faces) with zero overflow & zero pending queue!
-		int32 DesiredPages = 6;
+		// Sparse walls/corners get at least 10 pages (640 slots, 2-slot aligned) so 3-way room corners
+		// built from low-poly cubes never overflow & zero out BrickMappingAtlas, while dense bricks still get up to 28 pages.
+		int32 DesiredPages = 10;
 		if (EstimatedOverlapTris > 1536)
 		{
 			DesiredPages = BrickGIConstants::MaxPagesPerBrick; // 28 pages = 1792 faces
@@ -1426,129 +1431,29 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		Rec->bDirty = false;
 		Rec->bVoxelized = true;
 		WaitForInjectBricks.AddUnique(GlobalCoord);
+		if (!CandidateBricks.IsEmpty())
+		{
+			BricksLitWhileVoxelizing.Add(GlobalCoord);
+		}
 		++ProcessedCount;
 	}
 
-	// 3. Schedule active voxelized bricks for DirectLighting + Multi-Bounce Radiosity
-	//    Priority: (a) newly voxelized bricks, (b) 50% in-frustum near-camera bricks for fast camera-turn
-	//    Screen Direct Rescue convergence, (c) 50% global round-robin using persistent ActiveBrickKeys (0 heap allocs!).
-	const int32 MaxLightingBricks = FMath::Max(1, CVarBrickGILightingBricksPerFrame.GetValueOnGameThread());
-	TSet<FIntVector3> ScheduledLighting;
-	ScheduledLighting.Reserve(MaxLightingBricks);
-
-	// (a) Prioritize newly voxelized bricks first (O(N) single bulk erase instead of per-element shift)
-	int32 DrainedInject = 0;
-	while (DrainedInject < WaitForInjectBricks.Num() && Upload->BricksToLight.Num() < MaxLightingBricks)
+	// Once streaming voxelization finishes (CandidateBricks empty), re-queue any bricks that were lit while
+	// surrounding occluders (ceilings/walls) were still streaming in so they get a clean occluded relight pass.
+	if (CandidateBricks.IsEmpty() && !BricksLitWhileVoxelizing.IsEmpty())
 	{
-		const FIntVector3 GlobalCoord = WaitForInjectBricks[DrainedInject++];
-		if (const FBrickRecord* Rec = BricksTable.Find(GlobalCoord))
+		for (const FIntVector3& Coord : BricksLitWhileVoxelizing)
 		{
-			if (Rec->bAllocated && Rec->bVoxelized && IsGlobalBrickInMapBox(GlobalCoord))
+			if (IsGlobalBrickInMapBox(Coord))
 			{
-				FBrickGIDispatchBrickGPU LitCmd;
-				LitCmd.BrickCoord = GlobalToLocalBrick(GlobalCoord);
-				LitCmd.AtlasBiasPacked = uint32(Rec->AtlasBias.X) | (uint32(Rec->AtlasBias.Y) << 16);
-				LitCmd.TriStart = 0;
-				LitCmd.TriCount = 0;
-				LitCmd.PageTableStart = 0;
-				LitCmd.PageCount = uint32(Rec->PageList.Num());
-				Upload->BricksToLight.Add(LitCmd);
-				ScheduledLighting.Add(GlobalCoord);
+				WaitForInjectBricks.AddUnique(Coord);
 			}
 		}
-	}
-	if (DrainedInject > 0)
-	{
-		WaitForInjectBricks.RemoveAt(0, DrainedInject, EAllowShrinking::No);
+		BricksLitWhileVoxelizing.Reset();
 	}
 
-	// (b) 50% In-Frustum Near-Camera Priority + (c) 50% Global Round-Robin using persistent ActiveBrickKeys
-	const int32 NumKeys = ActiveBrickKeys.Num();
-	if (Upload->BricksToLight.Num() < MaxLightingBricks && NumKeys > 0)
-	{
-		const int32 RemainingBudget = MaxLightingBricks - Upload->BricksToLight.Num();
-		const int32 FrustumTarget = Upload->BricksToLight.Num() + (RemainingBudget / 2);
-		const float BrickCellCm = GetBrickCellSizeCm();
-		const float MaxNearDistSq = 4000.0f * 4000.0f;
-
-		if (FrustumTarget > Upload->BricksToLight.Num() && CamForward.SizeSquared() > 0.25f)
-		{
-			int32 LastIdx = FrustumLightingCursor;
-			for (int32 Step = 0; Step < NumKeys && Upload->BricksToLight.Num() < FrustumTarget; ++Step)
-			{
-				const int32 Idx = (FrustumLightingCursor + Step) % NumKeys;
-				LastIdx = (Idx + 1) % NumKeys;
-				const FIntVector3& Key = ActiveBrickKeys[Idx];
-				if (ScheduledLighting.Contains(Key) || !IsGlobalBrickInMapBox(Key))
-				{
-					continue;
-				}
-				const FVector3f BrickCenter(
-					(float(Key.X) + 0.5f) * BrickCellCm,
-					(float(Key.Y) + 0.5f) * BrickCellCm,
-					(float(Key.Z) + 0.5f) * BrickCellCm);
-				const FVector3f ToBrick = BrickCenter - CamPos;
-				const float DistSq = ToBrick.SizeSquared();
-				if (DistSq > MaxNearDistSq)
-				{
-					continue;
-				}
-				// Near sphere (< 4m) or inside ~75-deg forward cone
-				if (DistSq > (400.0f * 400.0f))
-				{
-					const float InvDist = FMath::InvSqrt(DistSq);
-					if (FVector3f::DotProduct(ToBrick * InvDist, CamForward) < 0.25f)
-					{
-						continue;
-					}
-				}
-				if (const FBrickRecord* Rec = BricksTable.Find(Key))
-				{
-					if (Rec->bAllocated && Rec->bVoxelized)
-					{
-						FBrickGIDispatchBrickGPU LitCmd;
-						LitCmd.BrickCoord = GlobalToLocalBrick(Key);
-						LitCmd.AtlasBiasPacked = uint32(Rec->AtlasBias.X) | (uint32(Rec->AtlasBias.Y) << 16);
-						LitCmd.TriStart = 0;
-						LitCmd.TriCount = 0;
-						LitCmd.PageTableStart = 0;
-						LitCmd.PageCount = uint32(Rec->PageList.Num());
-						Upload->BricksToLight.Add(LitCmd);
-						ScheduledLighting.Add(Key);
-					}
-				}
-			}
-			FrustumLightingCursor = LastIdx;
-		}
-
-		for (int32 Step = 0; Step < NumKeys && Upload->BricksToLight.Num() < MaxLightingBricks; ++Step)
-		{
-			const int32 Idx = (LightingRoundRobinCursor + Step) % NumKeys;
-			const FIntVector3& Key = ActiveBrickKeys[Idx];
-			if (ScheduledLighting.Contains(Key) || !IsGlobalBrickInMapBox(Key))
-			{
-				continue;
-			}
-			if (const FBrickRecord* Rec = BricksTable.Find(Key))
-			{
-				if (Rec->bAllocated && Rec->bVoxelized)
-				{
-					FBrickGIDispatchBrickGPU LitCmd;
-					LitCmd.BrickCoord = GlobalToLocalBrick(Key);
-					LitCmd.AtlasBiasPacked = uint32(Rec->AtlasBias.X) | (uint32(Rec->AtlasBias.Y) << 16);
-					LitCmd.TriStart = 0;
-					LitCmd.TriCount = 0;
-					LitCmd.PageTableStart = 0;
-					LitCmd.PageCount = uint32(Rec->PageList.Num());
-					Upload->BricksToLight.Add(LitCmd);
-					ScheduledLighting.Add(Key);
-				}
-			}
-		}
-		LightingRoundRobinCursor = (LightingRoundRobinCursor + FMath::Max(1, RemainingBudget)) % NumKeys;
-	}
-
-	// 4. Gather lights & sky
+	// 3. Gather lights & sky + update scene-static gate BEFORE lighting scheduling so GameThread and RenderThread
+	//    share the exact same EffectiveLightInterval (prevents discarding half of GT's cursor steps when Interval > 1).
 	GatherSceneLights(Upload->Lights, Upload->SkyAmbientColor);
 
 	Upload->TotalActiveBricks = BrickAllocator.GetAllocatedCount();
@@ -1590,6 +1495,180 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 				Upload->bSceneStatic ? TEXT("camera+scene settled") : (!bCamStatic ? TEXT("camera moved") : LastChangeReason));
 		}
 		bLastSceneStatic = Upload->bSceneStatic;
+	}
+
+	// 4. Schedule active voxelized bricks for DirectLighting + Multi-Bounce Radiosity
+	//    Priority: (a) newly voxelized / post-streaming occlusion relight bricks (always immediate),
+	//    and on periodic lighting ticks (gated by EffectiveLightInterval so cursors never skip bricks):
+	//    (b) 67% near-camera frustum (< 12m, fast multi-bounce convergence in the active room),
+	//    (c) 17% mid-field frustum (12m-40m), (d) 16% global round-robin across all active bricks.
+	const int32 MaxLightingBricks = FMath::Max(1, CVarBrickGILightingBricksPerFrame.GetValueOnGameThread());
+	const int32 LightInterval = FMath::Max(1, CVarBrickGILightingUpdateInterval.GetValueOnGameThread());
+	const int32 AdaptiveMul = Upload->bSceneStatic
+		? FMath::Max(1, CVarBrickGIAdaptiveLightingInterval.GetValueOnGameThread())
+		: 1;
+	const int32 EffectiveLightInterval = LightInterval * AdaptiveMul;
+	++FramesSinceLightingSchedule;
+	const bool bPeriodicLightingDue = (EffectiveLightInterval <= 1) || (FramesSinceLightingSchedule >= EffectiveLightInterval);
+	if (bPeriodicLightingDue)
+	{
+		FramesSinceLightingSchedule = 0;
+	}
+
+	TSet<FIntVector3> ScheduledLighting;
+	ScheduledLighting.Reserve(MaxLightingBricks);
+
+	// (a) Prioritize newly voxelized / occlusion-relight bricks first (O(N) single bulk erase instead of per-element shift)
+	int32 DrainedInject = 0;
+	while (DrainedInject < WaitForInjectBricks.Num() && Upload->BricksToLight.Num() < MaxLightingBricks)
+	{
+		const FIntVector3 GlobalCoord = WaitForInjectBricks[DrainedInject++];
+		if (const FBrickRecord* Rec = BricksTable.Find(GlobalCoord))
+		{
+			if (Rec->bAllocated && Rec->bVoxelized && IsGlobalBrickInMapBox(GlobalCoord))
+			{
+				FBrickGIDispatchBrickGPU LitCmd;
+				LitCmd.BrickCoord = GlobalToLocalBrick(GlobalCoord);
+				LitCmd.AtlasBiasPacked = uint32(Rec->AtlasBias.X) | (uint32(Rec->AtlasBias.Y) << 16);
+				LitCmd.TriStart = 0;
+				LitCmd.TriCount = 0;
+				LitCmd.PageTableStart = 0;
+				LitCmd.PageCount = uint32(Rec->PageList.Num());
+				Upload->BricksToLight.Add(LitCmd);
+				ScheduledLighting.Add(GlobalCoord);
+			}
+		}
+	}
+	if (DrainedInject > 0)
+	{
+		WaitForInjectBricks.RemoveAt(0, DrainedInject, EAllowShrinking::No);
+		Upload->bHasPriorityLighting = true;
+	}
+
+	// (b) 3-tier distance-prioritized periodic scheduling (only advances cursors on ticks RT actually executes!)
+	const int32 NumKeys = ActiveBrickKeys.Num();
+	if (bPeriodicLightingDue && Upload->BricksToLight.Num() < MaxLightingBricks && NumKeys > 0)
+	{
+		const int32 RemainingBudget = MaxLightingBricks - Upload->BricksToLight.Num();
+		const int32 NearFrustumTarget = Upload->BricksToLight.Num() + FMath::Max(1, (RemainingBudget * 3) / 4);
+		const int32 MidFrustumTarget  = FMath::Min(MaxLightingBricks, NearFrustumTarget + FMath::Max(1, RemainingBudget / 6));
+		const float BrickCellCm = GetBrickCellSizeCm();
+		const float NearSphereDistSq = 450.0f * 450.0f;
+		const float NearFrustumDistSq = 950.0f * 950.0f;
+		const float MidFrustumDistSq = 4000.0f * 4000.0f;
+
+		auto TryAddLightingBrick = [&](const FIntVector3& Key) -> bool
+		{
+			if (const FBrickRecord* Rec = BricksTable.Find(Key))
+			{
+				if (Rec->bAllocated && Rec->bVoxelized)
+				{
+					FBrickGIDispatchBrickGPU LitCmd;
+					LitCmd.BrickCoord = GlobalToLocalBrick(Key);
+					LitCmd.AtlasBiasPacked = uint32(Rec->AtlasBias.X) | (uint32(Rec->AtlasBias.Y) << 16);
+					LitCmd.TriStart = 0;
+					LitCmd.TriCount = 0;
+					LitCmd.PageTableStart = 0;
+					LitCmd.PageCount = uint32(Rec->PageList.Num());
+					Upload->BricksToLight.Add(LitCmd);
+					ScheduledLighting.Add(Key);
+					return true;
+				}
+			}
+			return false;
+		};
+
+		if (CamForward.SizeSquared() > 0.25f)
+		{
+			// Tier 1: Immediate near-camera room (< 4.5m sphere or < 12m forward cone)
+			int32 LastNearIdx = NearFrustumLightingCursor;
+			for (int32 Step = 0; Step < NumKeys && Upload->BricksToLight.Num() < NearFrustumTarget; ++Step)
+			{
+				const int32 Idx = (NearFrustumLightingCursor + Step) % NumKeys;
+				LastNearIdx = (Idx + 1) % NumKeys;
+				const FIntVector3& Key = ActiveBrickKeys[Idx];
+				if (ScheduledLighting.Contains(Key) || !IsGlobalBrickInMapBox(Key))
+				{
+					continue;
+				}
+				const FVector3f BrickCenter(
+					(float(Key.X) + 0.5f) * BrickCellCm,
+					(float(Key.Y) + 0.5f) * BrickCellCm,
+					(float(Key.Z) + 0.5f) * BrickCellCm);
+				const FVector3f ToBrick = BrickCenter - CamPos;
+				const float DistSq = ToBrick.SizeSquared();
+				if (DistSq > NearFrustumDistSq)
+				{
+					continue;
+				}
+				if (DistSq > NearSphereDistSq)
+				{
+					const float InvDist = FMath::InvSqrt(DistSq);
+					if (FVector3f::DotProduct(ToBrick * InvDist, CamForward) < 0.25f)
+					{
+						continue;
+					}
+				}
+				TryAddLightingBrick(Key);
+			}
+			NearFrustumLightingCursor = LastNearIdx;
+
+			// Tier 2: Mid-field forward frustum (12m - 40m); also absorbs unused Tier-1 budget
+			int32 LastMidIdx = FrustumLightingCursor;
+			for (int32 Step = 0; Step < NumKeys && Upload->BricksToLight.Num() < MidFrustumTarget; ++Step)
+			{
+				const int32 Idx = (FrustumLightingCursor + Step) % NumKeys;
+				LastMidIdx = (Idx + 1) % NumKeys;
+				const FIntVector3& Key = ActiveBrickKeys[Idx];
+				if (ScheduledLighting.Contains(Key) || !IsGlobalBrickInMapBox(Key))
+				{
+					continue;
+				}
+				const FVector3f BrickCenter(
+					(float(Key.X) + 0.5f) * BrickCellCm,
+					(float(Key.Y) + 0.5f) * BrickCellCm,
+					(float(Key.Z) + 0.5f) * BrickCellCm);
+				const FVector3f ToBrick = BrickCenter - CamPos;
+				const float DistSq = ToBrick.SizeSquared();
+				if (DistSq > MidFrustumDistSq)
+				{
+					continue;
+				}
+				if (DistSq > NearSphereDistSq)
+				{
+					const float InvDist = FMath::InvSqrt(DistSq);
+					if (FVector3f::DotProduct(ToBrick * InvDist, CamForward) < 0.25f)
+					{
+						continue;
+					}
+				}
+				TryAddLightingBrick(Key);
+			}
+			FrustumLightingCursor = LastMidIdx;
+		}
+
+		// Tier 3: Global round-robin across all active bricks (keeps off-screen rooms warm & absorbs any unused slots)
+		int32 LastRoundRobinIdx = LightingRoundRobinCursor;
+		for (int32 Step = 0; Step < NumKeys && Upload->BricksToLight.Num() < MaxLightingBricks; ++Step)
+		{
+			const int32 Idx = (LightingRoundRobinCursor + Step) % NumKeys;
+			LastRoundRobinIdx = (Idx + 1) % NumKeys;
+			const FIntVector3& Key = ActiveBrickKeys[Idx];
+			if (ScheduledLighting.Contains(Key) || !IsGlobalBrickInMapBox(Key))
+			{
+				continue;
+			}
+			TryAddLightingBrick(Key);
+		}
+		LightingRoundRobinCursor = LastRoundRobinIdx;
+	}
+
+	if (!CandidateBricks.IsEmpty())
+	{
+		for (const FIntVector3& Coord : ScheduledLighting)
+		{
+			BricksLitWhileVoxelizing.Add(Coord);
+		}
 	}
 
 	{

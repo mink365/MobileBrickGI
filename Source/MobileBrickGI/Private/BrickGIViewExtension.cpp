@@ -858,36 +858,11 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 
 	// ========================================================================
 	// STAGE 2: LIGHTING INJECTION (Direct Lighting + Multi-Bounce Radiosity)
-	// Runs once per unique CPU upload frame (gated by LightingUpdateInterval in steady state;
-	// always runs immediately for newly voxelized bricks so zero pop-in!)
+	// GameThread already gates periodic BricksToLight by EffectiveLightInterval (LightingUpdateInterval * AdaptiveMul)
+	// so GT cursors and RT execution stay 100% locked in step (zero skipped bricks); priority relight work and
+	// newly voxelized bricks always run immediately.
 	// ========================================================================
-	const int32 LightInterval = FMath::Max(1, CVarBrickGILightingUpdateInterval.GetValueOnRenderThread());
-	// Camera, geometry and lights all settled (see UBrickGISubsystem scene-static gate): bounce energy has converged,
-	// so stretch the steady-state interval instead of paying the ~2 ms LightingInjection every LightInterval frames.
-	const int32 AdaptiveMul = Upload->bSceneStatic
-		? FMath::Max(1, CVarBrickGIAdaptiveLightingInterval.GetValueOnRenderThread())
-		: 1;
-	const int32 EffectiveLightInterval = LightInterval * AdaptiveMul;
-	// Count uploads since the last injection instead of testing FrameIndex % interval: the interval changes when the
-	// camera goes static, and a modulo against a changing divisor can go arbitrarily long without ever hitting 0.
-	if (bNewUploadThisFrame)
-	{
-		++FramesSinceLightingInjection;
-	}
-	bool bRunPeriodicLighting = false;
-	if (bNewUploadThisFrame)
-	{
-		if (EffectiveLightInterval <= 1)
-		{
-			bRunPeriodicLighting = true;
-			FramesSinceLightingInjection = 0;
-		}
-		else if (FramesSinceLightingInjection >= EffectiveLightInterval)
-		{
-			bRunPeriodicLighting = true;
-			FramesSinceLightingInjection = 0;
-		}
-	}
+	const bool bRunPeriodicLighting = bNewUploadThisFrame && !Upload->BricksToLight.IsEmpty();
 	if (bNewUploadThisFrame)
 	{
 		LastProcessedUploadFrame = Upload->FrameIndex;
@@ -1180,7 +1155,15 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	}
 	FBrickGIViewHistory& ViewHist = GPUPool.ViewHistories.FindOrAdd(ViewKey);
 
+	const FVector CurCamOrigin  = ViewInfo.ViewMatrices.GetViewOrigin();
+	const FVector CurCamForward = ViewInfo.GetViewDirection();
+	const bool bCameraCutOrTeleport = ViewInfo.bCameraCut ||
+		(ViewHist.bHasValidHistory &&
+		 (FVector::DistSquared(CurCamOrigin, ViewHist.PrevCameraOrigin) > FMath::Square(300.0) ||
+		  FVector::DotProduct(CurCamForward, ViewHist.PrevCameraForward) < 0.25));
+
 	const bool bHistoryMatches = ViewHist.bHasValidHistory &&
+		!bCameraCutOrTeleport &&
 		ViewHist.LastViewSize == ViewSize &&
 		ViewHist.LastGIMapSize == GIMapSize &&
 		ViewHist.LastProbeGridSize == ProbeGridSize &&
@@ -1487,6 +1470,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 		Params->SceneDepthTex = (ScreenTraceMode != 0u) ? SceneDepthTex : GSystemTextures.GetBlackDummy(GraphBuilder);
 		Params->GBufferCTex = SafeGBufferC;
 		Params->PrevIndirectHistoryTex = PrevIndirect;
+		Params->PrevIndirectHistoryDepthTex = PrevIndirectDepth;
 		Params->BrickGroupBitMask = BrickGroupBitMask;
 		Params->BrickTexture = BrickTexture;
 		Params->BrickBitMask = BrickBitMask;
@@ -1777,6 +1761,8 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	ViewHist.bLastAdaptiveProbes = bUseAdaptiveProbes;
 	ViewHist.bLastSpecularGI = bUseSpecularGI;
 	ViewHist.PrevWorldToClip = WorldToClip;
+	ViewHist.PrevCameraOrigin = CurCamOrigin;
+	ViewHist.PrevCameraForward = CurCamForward;
 	ViewHist.bHasValidHistory = true;
 
 	GPUPool.LastViewSize = ViewSize;

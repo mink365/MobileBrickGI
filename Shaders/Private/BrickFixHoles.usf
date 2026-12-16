@@ -116,8 +116,10 @@ void BrickFixHolesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 		if (bNeighborSolid)
 		{
-			// Interior occluded face -> eliminate to save VisFacesAtlas space!
-			Face.AlbedoOpacity.a = 0.0;
+			// Interior occluded face -> mark non-observable (EmissivePad.w = 0) to save VisFacesAtlas space,
+			// but KEEP AlbedoOpacity.a = 1.0 (since bSelfSolid is true) so BrickBuildBitMasksCS and
+			// BrickVisFaceCompactCS still mark fully-enclosed solid voxels (e.g. floor-wall junctions) as SOLID!
+			Face.AlbedoOpacity.a = 1.0;
 			Face.EmissivePad.w   = 0.0;
 			RWTempBrickFacesOut[BaseFace + f] = Face;
 			continue;

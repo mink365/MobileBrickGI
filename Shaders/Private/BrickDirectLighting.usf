@@ -213,16 +213,15 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		float NdotL = max(dot(float3(Normal), Lh), 0.0);
 		// Irradiance reaching this face; inverse-squared lights have a tiny attenuation but a large pre-scaled colour.
 		float3 Irradiance = Light.Color_Type.rgb * (NdotL * Atten);
-		// Reject true opposite back-faces (dot < -0.50, >120 deg) to preserve thin-wall isolation, while still
-		// allowing curved pillar/arch faces whose averaged Normal faces the sun (NdotL > 0) to receive sunlight!
-		if (NdotL <= 0.001 || dot(float3(FaceDir), Lh) <= -0.50 || max(Irradiance.r, max(Irradiance.g, Irradiance.b)) <= 0.0005)
+		// Enforce hemisphere alignment with the voxel face normal to prevent thin-wall back-face lighting leaks.
+		if (NdotL <= 0.001 || dot(float3(FaceDir), Lh) <= -0.15 || max(Irradiance.r, max(Irradiance.g, Irradiance.b)) <= 0.0005)
 		{
 			continue;
 		}
 
-		// Single-tap HDDA shadow ray (1x cost; on-screen sunlit surfaces are rescued accurately by SceneColor/SceneDepth below)
+		// Single-tap HDDA shadow ray (1x cost; keep light-dir push compact so 1-voxel thin walls never punch through)
 		float3 ShadowOrigin = (LightType == 0u)
-			? (VoxelCenterCm + float3(FaceDir) * (VoxelSizeCm * 0.65) + L * (VoxelSizeCm * 0.25))
+			? (VoxelCenterCm + float3(FaceDir) * (VoxelSizeCm * 0.62) + L * (VoxelSizeCm * 0.10))
 			: RayOrigin;
 		FBrickGIHit ShadowHit = TraceBrickHDDA(
 			ShadowOrigin, L, MaxDist,

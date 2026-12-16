@@ -254,18 +254,39 @@ void TraceBrickGISpecularCS(
 							float2 PrevHitUV  = float2(PrevHitNDC.x * 0.5 + 0.5, 0.5 - PrevHitNDC.y * 0.5);
 							if (all(PrevHitUV > 0.005) && all(PrevHitUV < 0.995))
 							{
-								uint2 PrevPx = uint2(ViewRectMinSize.xy) + min(uint2(PrevHitUV * ViewRectMinSize.zw), ViewSize - 1u);
-								RayRad     = max(SceneColorTex.Load(int3(PrevPx, 0)).rgb * InvPreExp, float3(0.0, 0.0, 0.0));
-								bScreenHit = true;
-								break;
+								uint2 PrevLocalPx = min(uint2(PrevHitUV * ViewRectMinSize.zw), ViewSize - 1u);
+								uint2 PrevHalfPx  = min(PrevLocalPx >> HalfResShift, GIMapSize - 1u);
+								float PrevHitZ    = PrevIndirectHistoryDepthTex.Load(int3(PrevHalfPx, 0));
+								if (PrevHitZ > 0.0 && abs(PrevHitClip.w - PrevHitZ) / max(PrevHitClip.w, 10.0) < 0.08)
+								{
+									uint2 PrevPx = uint2(ViewRectMinSize.xy) + PrevLocalPx;
+									RayRad     = max(SceneColorTex.Load(int3(PrevPx, 0)).rgb * InvPreExp, float3(0.0, 0.0, 0.0));
+									bScreenHit = true;
+									break;
+								}
 							}
 						}
 					}
 					else
 					{
 						float3 DirectCol = max(SceneColorTex.Load(int3(HitPx, 0)).rgb * InvPreExp, float3(0.0, 0.0, 0.0));
-						uint2  HalfPx    = min(HitLocalPx >> HalfResShift, GIMapSize - 1u);
-						float3 PrevIrr   = max(PrevIndirectHistoryTex.Load(int3(HalfPx, 0)), float3(0.0, 0.0, 0.0));
+						float3 PrevIrr   = float3(0.0, 0.0, 0.0);
+						float4 PrevHitClip = mul(float4(SamplePos, 1.0), WorldToPrevClip);
+						if (PrevHitClip.w > 10.0)
+						{
+							float2 PrevHitNDC = PrevHitClip.xy / PrevHitClip.w;
+							float2 PrevHitUV  = float2(PrevHitNDC.x * 0.5 + 0.5, 0.5 - PrevHitNDC.y * 0.5);
+							if (all(PrevHitUV > 0.005) && all(PrevHitUV < 0.995))
+							{
+								uint2 PrevLocalPx = min(uint2(PrevHitUV * ViewRectMinSize.zw), ViewSize - 1u);
+								uint2 PrevHalfPx  = min(PrevLocalPx >> HalfResShift, GIMapSize - 1u);
+								float PrevHitZ    = PrevIndirectHistoryDepthTex.Load(int3(PrevHalfPx, 0));
+								if (PrevHitZ > 0.0 && abs(PrevHitClip.w - PrevHitZ) / max(PrevHitClip.w, 10.0) < 0.08)
+								{
+									PrevIrr = max(PrevIndirectHistoryTex.Load(int3(PrevHalfPx, 0)), float3(0.0, 0.0, 0.0));
+								}
+							}
+						}
 						float3 HitAlbedo = (HasGBufferC != 0u) ? GBufferCTex.Load(int3(HitPx, 0)).rgb : float3(0.65, 0.65, 0.65);
 						RayRad     = DirectCol + (HitAlbedo * (1.0 / 3.14159265)) * PrevIrr;
 						bScreenHit = true;
@@ -279,12 +300,12 @@ void TraceBrickGISpecularCS(
 		// Stage 2: VoxelRT HDDA off-screen reflection fallback (never turns black like pure SSR!)
 		if (!bScreenHit)
 		{
-			float3 RayOrigin = WorldPos + WorldNorm * (VoxelSizeCm * 1.05) + RayDir * (VoxelSizeCm * 0.15);
+			float3 RayOrigin = WorldPos + WorldNorm * (VoxelSizeCm * 0.65) + RayDir * (VoxelSizeCm * 0.10);
 			FBrickGIHit Hit = TraceBrickHDDA(
 				RayOrigin, RayDir, 8000.0,
 				WorldOriginCm, VoxelSizeCm, 32u,
 				BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas, BrickPageTableTex,
-				true);
+				false);
 
 			if (Hit.bHit)
 			{

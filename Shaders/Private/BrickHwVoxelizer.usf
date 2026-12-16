@@ -18,7 +18,7 @@ uint   AxisIndex;
 
 struct FBrickHwVoxelInterpolantsVSToPS
 {
-	float3 BrickLocalPos01      : TEXCOORD6;
+	float4 BrickLocalPos01_Axis : TEXCOORD6;
 	float3 TranslatedWorldPos   : TEXCOORD7;
 };
 
@@ -64,8 +64,8 @@ void BrickHwVoxelizeVS(
 	}
 
 	Output.Position = float4(Proj.x * 2.0 - 1.0, Proj.y * 2.0 - 1.0, saturate(Proj.z), 1.0);
-	Output.PassInterpolants.BrickLocalPos01    = LocalPos01;
-	Output.PassInterpolants.TranslatedWorldPos = WorldPosition.xyz;
+	Output.PassInterpolants.BrickLocalPos01_Axis = float4(LocalPos01, float(AxisIndex));
+	Output.PassInterpolants.TranslatedWorldPos   = WorldPosition.xyz;
 	Output.FactoryInterpolants = VertexFactoryGetInterpolantsVSToPS(Input, VFIntermediates, VertexParameters);
 }
 #endif
@@ -116,7 +116,7 @@ void BrickHwVoxelizePS(
 	OutDummy = float4(0.0, 0.0, 0.0, 0.0);
 
 	// Fast brick-depth bounds clip before full material evaluation!
-	float3 RawLocal01 = PassInterpolants.BrickLocalPos01;
+	float3 RawLocal01 = PassInterpolants.BrickLocalPos01_Axis.xyz;
 	if (any(RawLocal01 < -0.02) || any(RawLocal01 > 1.02))
 	{
 		discard;
@@ -185,8 +185,10 @@ void BrickHwVoxelizePS(
 
 	// Skip strictly edge-on axis projections (|GeoNorm[Axis]| < 0.15) using exact vertex-interpolated normal
 	// (avoids 16x16 RT ddx/ddy quad-helper pinholes while eliminating useless edge-on atomic writes!)
+	// Read AxisIndex from VS->PS interpolant (FBrickHwVoxelPS does not bind the VS AxisIndex uniform).
 	float3 ExactAbsGN = abs(MaterialParameters.TangentToWorld[2]);
-	float AxisAlign = (AxisIndex == 0u) ? ExactAbsGN.x : ((AxisIndex == 1u) ? ExactAbsGN.y : ExactAbsGN.z);
+	uint PsAxisIndex = uint(PassInterpolants.BrickLocalPos01_Axis.w + 0.5);
+	float AxisAlign = (PsAxisIndex == 0u) ? ExactAbsGN.x : ((PsAxisIndex == 1u) ? ExactAbsGN.y : ExactAbsGN.z);
 	if (AxisAlign < 0.15)
 	{
 		discard;

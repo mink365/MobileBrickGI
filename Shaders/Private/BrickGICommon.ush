@@ -275,7 +275,9 @@ bool ResolveBestVisFaceTexel(uint PackedMapping, uint2 AtlasBias, uint FaceIdx, 
 		}
 		float3 NegDir = -RayDir;
 		uint BestFace = 6u;
-		float BestDot = -0.05;
+		// Strictly front-facing (< 78 deg) fallback: prevents grazing/corner rays inside a 1-voxel thin-wall
+		// dark room from picking an exterior sunlit face when the exact entry face is culled.
+		float BestDot = 0.20;
 		[unroll]
 		for (uint f = 0u; f < 6u; ++f)
 		{
