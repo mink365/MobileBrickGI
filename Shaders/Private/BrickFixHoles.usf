@@ -11,8 +11,8 @@
 
 StructuredBuffer<FBrickGIDispatchBrickGPU> DispatchBricks;
 StructuredBuffer<FTempVoxelFace> TempBrickFacesIn;
-Texture3D<uint2> BrickTexture;
-Texture2D<uint>  BrickVoxelBitMask;
+Texture3D<uint>  BrickTexture;
+Texture2D<uint2> BrickVoxelBitMask;
 RWStructuredBuffer<FTempVoxelFace> RWTempBrickFacesOut;
 uint NumDispatchBricks;
 
@@ -34,8 +34,8 @@ bool IsVoxelNonEmpty(uint BrickIdx, int3 CurBrickCoord, int3 LocalVoxel)
 		{
 			return false;
 		}
-		uint2 AtlasBias = BrickTexture.Load(int4(NeighborBrick, 0));
-		if (AtlasBias.x >= MAPPING_ATLAS_BRICKS_X || AtlasBias.y >= MAPPING_ATLAS_BRICKS_Y)
+		uint2 AtlasBias;
+		if (!UnpackBrickAtlasBias16(BrickTexture.Load(int4(NeighborBrick, 0)), AtlasBias))
 		{
 			return false;
 		}
@@ -44,8 +44,8 @@ bool IsVoxelNonEmpty(uint BrickIdx, int3 CurBrickCoord, int3 LocalVoxel)
 		uint  SubIdx       = SubCoord.x + (SubCoord.y << 1u) + (SubCoord.z << 2u);
 		uint3 InSub        = WrappedLocal & 3u;
 		uint  SubBit       = InSub.x + (InSub.y << 2u) + (InSub.z << 4u);
-		uint  SubRow       = (SubBit < 32u) ? 0u : 1u;
-		uint  MaskWord     = BrickVoxelBitMask.Load(int3((AtlasBias.x << 3u) + SubIdx, (AtlasBias.y << 1u) + SubRow, 0));
+		uint2 SubMask      = BrickVoxelBitMask.Load(int3((AtlasBias.x << 3u) + SubIdx, AtlasBias.y, 0));
+		uint  MaskWord     = (SubBit < 32u) ? SubMask.x : SubMask.y;
 		return ((MaskWord >> (SubBit & 31u)) & 1u) != 0u;
 	}
 	uint Flat = uint(LocalVoxel.x) + (uint(LocalVoxel.y) << 3u) + (uint(LocalVoxel.z) << 6u);

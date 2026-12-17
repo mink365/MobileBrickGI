@@ -15,6 +15,7 @@ IMPLEMENT_GLOBAL_SHADER(FBrickDirectLightingCS,       "/Plugin/MobileBrickGI/Pri
 IMPLEMENT_GLOBAL_SHADER(FBrickRadiosityCS,            "/Plugin/MobileBrickGI/Private/BrickRadiosity.usf",       "BrickRadiosityCS",            SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBrickRadiosityScatterCS,     "/Plugin/MobileBrickGI/Private/BrickRadiosity.usf",       "BrickRadiosityScatterCS",     SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FGenerateScreenProbesCS,      "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "GenerateScreenProbesCS",      SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FGenerateAndReprojectScreenProbesCS, "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf", "GenerateAndReprojectScreenProbesCS", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FAdaptiveProbeMarkCS,         "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "AdaptiveProbeMarkCS",         SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FAdaptiveProbeSpawnCS,        "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "AdaptiveProbeSpawnCS",        SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBrickGISetupAdaptiveProbeIndirectArgsCS, "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf", "SetupAdaptiveProbeIndirectArgsCS", SF_Compute);
@@ -25,6 +26,7 @@ IMPLEMENT_GLOBAL_SHADER(FOctaReprojectCS,             "/Plugin/MobileBrickGI/Pri
 IMPLEMENT_GLOBAL_SHADER(FOctaFilterCS,                "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "OctaFilterCS",                SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FFilterScreenProbesCS,        "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "FilterScreenProbesCS",        SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBuildScreenProbeMipmapCS,    "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "BuildScreenProbeMipmapCS",    SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FFilterAndMipmapScreenProbesCS, "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf", "FilterAndMipmapScreenProbesCS", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FIntegrateScreenProbesCS,     "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "IntegrateScreenProbesCS",     SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FTraceBrickGISpecularCS,      "/Plugin/MobileBrickGI/Private/BrickGISpecular.usf",      "TraceBrickGISpecularCS",      SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBrickGICompositeVS,          "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "BrickGICompositeVS",          SF_Vertex);

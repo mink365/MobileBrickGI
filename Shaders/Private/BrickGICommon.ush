@@ -225,6 +225,23 @@ uint PackBrickMapping16(uint StartSlot, uint FaceBit)
 	return (((StartSlot >> 1u) & 0x3FFu) << 6u) | (FaceBit & 0x3Fu);
 }
 
+// Pack/Unpack 64x64 AtlasBias (6+6 = 12 bits) into 16-bit PF_R16_UINT BrickTexture (saves 1.000 MB VRAM + 2x 3D cache density!)
+uint PackBrickAtlasBias16(uint2 AtlasBias)
+{
+	return (AtlasBias.x & 0x3Fu) | ((AtlasBias.y & 0x3Fu) << 6u);
+}
+
+bool UnpackBrickAtlasBias16(uint Packed, out uint2 OutAtlasBias)
+{
+	if (Packed >= (MAPPING_ATLAS_BRICKS_X * MAPPING_ATLAS_BRICKS_Y))
+	{
+		OutAtlasBias = uint2(INVALID_ATLAS_BIAS, INVALID_ATLAS_BIAS);
+		return false;
+	}
+	OutAtlasBias = uint2(Packed & 0x3Fu, (Packed >> 6u) & 0x3Fu);
+	return true;
+}
+
 // Resolve texel coord inside 1024x1024 VisFacesAtlas for a specific face index (0..5)
 // via 256 KB per-brick compact page table (BrickPageTableTex: 2048x64 R16_UINT, 32 pages/brick).
 bool ResolveVisFaceTexel(uint PackedMapping, uint2 AtlasBias, uint FaceIdx, Texture2D<uint> BrickPageTableTex, out uint2 OutTexel)

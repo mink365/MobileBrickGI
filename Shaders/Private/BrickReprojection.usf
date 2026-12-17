@@ -7,8 +7,8 @@
 // reusing all remaining bricks without re-voxelization.
 // ============================================================================
 
-Texture3D<uint2>   SrcBrickTexture;
-RWTexture3D<uint2> DstBrickTexture;
+Texture3D<uint>    SrcBrickTexture;
+RWTexture3D<uint>  DstBrickTexture;
 Texture2D<uint>    SrcBrickGroupBitMask;
 RWTexture2D<uint>  DstBrickGroupBitMask;
 int3 BrickShift;
@@ -28,7 +28,7 @@ void BrickReprojectTextureCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 	else
 	{
-		DstBrickTexture[DispatchThreadId] = uint2(INVALID_ATLAS_BIAS, INVALID_ATLAS_BIAS);
+		DstBrickTexture[DispatchThreadId] = INVALID_ATLAS_BIAS;
 	}
 }
 

@@ -14,7 +14,7 @@ StructuredBuffer<uint> BrickPageTable;
 
 RWStructuredBuffer<uint> RWBrickPageCursor; // 1 uint per DispatchBrick (initialized to 0)
 
-RWTexture3D<uint2>  RWBrickTexture;         // 128x128x32 R16G16_UINT
+RWTexture3D<uint>   RWBrickTexture;         // 128x128x32 R16_UINT (1.000 MB, packed BiasX | (BiasY<<6))
 RWTexture3D<float>  RWBrickOpacityAtlas;    // 512x512x8  R8
 RWTexture3D<uint>   RWBrickMappingAtlas;    // 512x512x8  R16_UINT (4 MB - Spec 010!)
 RWTexture2D<uint>   RWBrickPageTableTex;    // 2048x64    R16_UINT (256 KB, 32 pages/brick)
@@ -23,7 +23,7 @@ RWTexture2D<uint>   RWBrickVisFacesNormal;  // 1024x1024  R32_UINT (Oct10-10 Nor
 RWTexture2D<float3> RWBrickVisFacesLighting;// 1024x1024  R11G11B10F
 
 RWTexture2D<uint>   RWBrickBitMask;         // 64x128   R32_UINT (2 rows per brick = 64 bits)
-RWTexture2D<uint>   RWBrickVoxelBitMask;    // 512x128  R32_UINT (8 sub-blocks of 4x4x4 = 64 bits each = 256 KB)
+RWTexture2D<uint2>  RWBrickVoxelBitMask;    // 512x64   R32G32_UINT (8 sub-blocks of 4x4x4 = 64 bits each = 256 KB, single-load!)
 RWTexture2D<uint>   RWBrickGroupBitMask;    // 32x512 (32x64x8 flattened) R32_UINT (2 rows per group = 64 bits)
 
 uint NumDispatchBricks;
@@ -43,7 +43,7 @@ void BrickPrepareCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	uint2 AtlasBias = uint2(Cmd.AtlasBiasPacked & 0xFFFFu, (Cmd.AtlasBiasPacked >> 16u) & 0xFFFFu);
 
 	RWBrickPageCursor[BrickIdx] = 0u;
-	RWBrickTexture[uint3(Cmd.BrickCoord)] = AtlasBias;
+	RWBrickTexture[uint3(Cmd.BrickCoord)] = PackBrickAtlasBias16(AtlasBias);
 
 	// Spec 010: Store up to 32 compact 14-bit page coords for this brick into 256 KB R16_UINT page table
 	uint NumPages = min(Cmd.PageCount, 32u);
@@ -65,8 +65,7 @@ void BrickPrepareCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	for (uint sb = 0u; sb < 8u; ++sb)
 	{
 		uint SubX = (AtlasBias.x << 3u) + sb;
-		RWBrickVoxelBitMask[uint2(SubX, AtlasBias.y * 2u)]      = 0u;
-		RWBrickVoxelBitMask[uint2(SubX, AtlasBias.y * 2u + 1u)] = 0u;
+		RWBrickVoxelBitMask[uint2(SubX, AtlasBias.y)] = uint2(0u, 0u);
 	}
 
 	// Set bit in 64-bit BrickGroupBitMask
@@ -194,52 +193,79 @@ void BrickVisFaceCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 }
 
 // Step C: Dedicated BitMask builder (2 UAVs -> stays well within Mobile ES3_1 8-UAV hardware limit!)
+// Each [numthreads(4,4,4)] ThreadGroup owns 1 exact 4x4x4 SubBlock -> reduces in LDS and emits 1 single non-atomic R32G32_UINT write!
+groupshared uint GsSubMaskLo;
+groupshared uint GsSubMaskHi;
+
 [numthreads(4, 4, 4)]
-void BrickBuildBitMasksCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+void BrickBuildBitMasksCS(
+	uint3 DispatchThreadId : SV_DispatchThreadID,
+	uint  GroupIndex : SV_GroupIndex)
 {
-	uint BrickIdx = DispatchThreadId.z >> 3u;
-	if (BrickIdx >= NumDispatchBricks)
+	if (GroupIndex == 0u)
 	{
-		return;
+		GsSubMaskLo = 0u;
+		GsSubMaskHi = 0u;
 	}
+	GroupMemoryBarrierWithGroupSync();
 
+	uint BrickIdx = DispatchThreadId.z >> 3u;
+	bool bValidBrick = (BrickIdx < NumDispatchBricks);
 	uint3 LocalVoxel = uint3(DispatchThreadId.x, DispatchThreadId.y, DispatchThreadId.z & 7u);
-	uint  VoxelFlat  = LocalVoxel.x + (LocalVoxel.y << 3u) + (LocalVoxel.z << 6u);
-	uint  BaseFace   = (BrickIdx * 512u + VoxelFlat) * 6u;
+	FBrickGIDispatchBrickGPU Cmd;
+	uint2 AtlasBias = uint2(0u, 0u);
 
-	bool bAnySolid = false;
-	[unroll]
-	for (uint f = 0u; f < 6u; ++f)
+	if (bValidBrick)
 	{
-		if (TempBrickFaces[BaseFace + f].AlbedoOpacity.a > 0.5)
+		Cmd = DispatchBricks[BrickIdx];
+		AtlasBias = uint2(Cmd.AtlasBiasPacked & 0xFFFFu, (Cmd.AtlasBiasPacked >> 16u) & 0xFFFFu);
+
+		uint VoxelFlat = LocalVoxel.x + (LocalVoxel.y << 3u) + (LocalVoxel.z << 6u);
+		uint BaseFace  = (BrickIdx * 512u + VoxelFlat) * 6u;
+
+		bool bAnySolid = false;
+		[unroll]
+		for (uint f = 0u; f < 6u; ++f)
 		{
-			bAnySolid = true;
+			if (TempBrickFaces[BaseFace + f].AlbedoOpacity.a > 0.5)
+			{
+				bAnySolid = true;
+			}
+		}
+
+		if (bAnySolid)
+		{
+			// 2x2x2 VoxelGroup bitmask (legacy baseline A/B only; skipped when HDDAOpt=1)
+			if (WriteLegacyMasks != 0u)
+			{
+				uint3 VoxelGroup = LocalVoxel >> 1u;
+				uint  GroupBit   = VoxelGroup.x + (VoxelGroup.y << 2u) + (VoxelGroup.z << 4u);
+				uint  RowOffset  = (GroupBit < 32u) ? 0u : 1u;
+				InterlockedOr(RWBrickBitMask[uint2(AtlasBias.x, (AtlasBias.y << 1u) + RowOffset)], 1u << (GroupBit & 31u));
+			}
+
+			// 4x4x4 Leaf SubBlock 64-bit occupancy mask accumulated in on-chip LDS (zero global texture atomics!)
+			uint3 InSub  = LocalVoxel & 3u;
+			uint  SubBit = InSub.x + (InSub.y << 2u) + (InSub.z << 4u);
+			if (SubBit < 32u)
+			{
+				InterlockedOr(GsSubMaskLo, 1u << SubBit);
+			}
+			else
+			{
+				InterlockedOr(GsSubMaskHi, 1u << (SubBit - 32u));
+			}
 		}
 	}
-	if (!bAnySolid)
+
+	GroupMemoryBarrierWithGroupSync();
+
+	if (bValidBrick && GroupIndex == 0u)
 	{
-		return;
+		uint3 SubCoord = LocalVoxel >> 2u;
+		uint  SubIdx   = SubCoord.x + (SubCoord.y << 1u) + (SubCoord.z << 2u);
+		RWBrickVoxelBitMask[uint2((AtlasBias.x << 3u) + SubIdx, AtlasBias.y)] = uint2(GsSubMaskLo, GsSubMaskHi);
 	}
-
-	FBrickGIDispatchBrickGPU Cmd = DispatchBricks[BrickIdx];
-	uint2 AtlasBias = uint2(Cmd.AtlasBiasPacked & 0xFFFFu, (Cmd.AtlasBiasPacked >> 16u) & 0xFFFFu);
-
-	// 2x2x2 VoxelGroup bitmask (legacy baseline A/B only; skipped when HDDAOpt=1)
-	if (WriteLegacyMasks != 0u)
-	{
-		uint3 VoxelGroup = LocalVoxel >> 1u;
-		uint  GroupBit   = VoxelGroup.x + (VoxelGroup.y << 2u) + (VoxelGroup.z << 4u);
-		uint  RowOffset  = (GroupBit < 32u) ? 0u : 1u;
-		InterlockedOr(RWBrickBitMask[uint2(AtlasBias.x, (AtlasBias.y << 1u) + RowOffset)], 1u << (GroupBit & 31u));
-	}
-
-	// 4x4x4 Leaf SubBlock 64-bit occupancy mask (VoxelRT Opt: 256 KB total)
-	uint3 SubCoord = LocalVoxel >> 2u;
-	uint  SubIdx   = SubCoord.x + (SubCoord.y << 1u) + (SubCoord.z << 2u);
-	uint3 InSub    = LocalVoxel & 3u;
-	uint  SubBit   = InSub.x + (InSub.y << 2u) + (InSub.z << 4u);
-	uint  SubRow   = (SubBit < 32u) ? 0u : 1u;
-	InterlockedOr(RWBrickVoxelBitMask[uint2((AtlasBias.x << 3u) + SubIdx, (AtlasBias.y << 1u) + SubRow)], 1u << (SubBit & 31u));
 }
 
 // Clear recycled/emptied bricks cleanly
@@ -264,7 +290,7 @@ void BrickClearCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	FBrickGIClearBrickGPU Cmd = ClearBricks[Idx];
 	uint2 AtlasBias = uint2(Cmd.AtlasBiasPacked & 0xFFFFu, (Cmd.AtlasBiasPacked >> 16u) & 0xFFFFu);
 
-	RWBrickTexture[uint3(Cmd.BrickCoord)] = uint2(INVALID_ATLAS_BIAS, INVALID_ATLAS_BIAS);
+	RWBrickTexture[uint3(Cmd.BrickCoord)] = INVALID_ATLAS_BIAS;
 	if (WriteLegacyMasks != 0u)
 	{
 		RWBrickBitMask[uint2(AtlasBias.x, AtlasBias.y * 2u)]      = 0u;
@@ -274,8 +300,7 @@ void BrickClearCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	for (uint sb = 0u; sb < 8u; ++sb)
 	{
 		uint SubX = (AtlasBias.x << 3u) + sb;
-		RWBrickVoxelBitMask[uint2(SubX, AtlasBias.y * 2u)]      = 0u;
-		RWBrickVoxelBitMask[uint2(SubX, AtlasBias.y * 2u + 1u)] = 0u;
+		RWBrickVoxelBitMask[uint2(SubX, AtlasBias.y)] = uint2(0u, 0u);
 	}
 
 	uint3 GroupCoord = uint3(Cmd.BrickCoord) >> 2u;

@@ -14,9 +14,9 @@ Texture3D<uint>   BrickMappingAtlas;
 Texture2D<uint>   BrickPageTableTex;
 Texture3D<float>  BrickOpacityAtlas;
 Texture2D<uint>   BrickGroupBitMask;
-Texture3D<uint2>  BrickTexture;
+Texture3D<uint>   BrickTexture;
 Texture2D<uint>   BrickBitMask;
-Texture2D<uint>   BrickVoxelBitMask;
+Texture2D<uint2>  BrickVoxelBitMask;
 Texture2D<uint>   BrickVisFacesAlbedo;
 Texture2D<uint>   BrickVisFacesNormal;
 Texture2D<float4> SceneColorTex;
@@ -219,16 +219,15 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			continue;
 		}
 
-		// Single-tap HDDA shadow ray (1x cost; keep light-dir push compact so 1-voxel thin walls never punch through)
+		// Single-tap fast AnyHit HDDA shadow ray (zero BrickMappingAtlas / PageTable lookup on hit!)
 		float3 ShadowOrigin = (LightType == 0u)
 			? (VoxelCenterCm + float3(FaceDir) * (VoxelSizeCm * 0.62) + L * (VoxelSizeCm * 0.10))
 			: RayOrigin;
-		FBrickGIHit ShadowHit = TraceBrickHDDA(
+		bool bOccluded = TraceBrickHDDA_AnyHit(
 			ShadowOrigin, L, MaxDist,
 			WorldOriginCm, VoxelSizeCm, 64u,
-			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas, BrickPageTableTex,
-			false);
-		float Visibility = ShadowHit.bHit ? 0.0 : 1.0;
+			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas);
+		float Visibility = bOccluded ? 0.0 : 1.0;
 
 		if (Visibility > 0.0)
 		{
