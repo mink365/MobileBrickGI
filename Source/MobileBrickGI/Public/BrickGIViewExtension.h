@@ -16,7 +16,7 @@ struct FBrickGIViewHistory
 	FIntPoint LastGIMapSize = FIntPoint::ZeroValue;
 	FIntPoint LastProbeGridSize = FIntPoint::ZeroValue;
 	FIntPoint LastAtlasGridSize = FIntPoint::ZeroValue;
-	FMatrix44f PrevWorldToClip = FMatrix44f::Identity;
+	FMatrix PrevWorldToClip = FMatrix::Identity;
 	FVector PrevCameraOrigin = FVector::ZeroVector;
 	FVector PrevCameraForward = FVector::ForwardVector;
 	uint32 RenderFrameCounter = 0;
@@ -26,8 +26,7 @@ struct FBrickGIViewHistory
 	bool bLastAdaptiveProbes = false;
 	bool bLastSpecularGI = false;
 
-	TRefCountPtr<IPooledRenderTarget> PrevProbeWorldPosDepth;
-	TRefCountPtr<IPooledRenderTarget> PrevProbeNormalState;
+	TRefCountPtr<IPooledRenderTarget> PrevProbeGeo;
 	TRefCountPtr<IPooledRenderTarget> PrevProbeIrradiance;
 	TRefCountPtr<IPooledRenderTarget> PrevProbeSH_Y;
 	TRefCountPtr<IPooledRenderTarget> PrevProbeSH_Chroma;
@@ -39,8 +38,7 @@ struct FBrickGIViewHistory
 
 	void Release()
 	{
-		PrevProbeWorldPosDepth.SafeRelease();
-		PrevProbeNormalState.SafeRelease();
+		PrevProbeGeo.SafeRelease();
 		PrevProbeIrradiance.SafeRelease();
 		PrevProbeSH_Y.SafeRelease();
 		PrevProbeSH_Chroma.SafeRelease();
@@ -151,8 +149,6 @@ private:
 		FRDGTextureRef ProbeRadianceAtlas = nullptr;
 		FRDGTextureRef IndirectHistoryOut = nullptr;
 		FRDGTextureRef IndirectHistoryDepthOut = nullptr;
-		FRDGTextureRef ProbeWorldPosDepth = nullptr;
-		FRDGTextureRef ProbeNormalState = nullptr;
 		FRDGTextureRef OctaFiltered = nullptr;
 		FRDGTextureRef ProbeSHFiltered_Y = nullptr;
 		FRDGTextureRef ProbeSHFiltered_Chroma = nullptr;

@@ -169,8 +169,7 @@ void AdvanceHDDACellShift(
 	inout float T,
 	out uint OutStepAxis)
 {
-	uint3  CellMinU   = (VoxelU >> CellShift) << CellShift;
-	uint3  NextBoundU = CellMinU + (StepPos << CellShift);
+	uint3  NextBoundU = ((VoxelU >> CellShift) + StepPos) << CellShift;
 	float3 TMax       = (float3(NextBoundU) - OriginV) * InvDir;
 
 	if (TMax.x <= TMax.y && TMax.x <= TMax.z)
@@ -279,78 +278,107 @@ FBrickGIHit TraceBrickHDDA(
 	[loop]
 	for (; Step < MaxSteps && T < tExit; ++Step)
 	{
-		int3 VoxelI = int3(floor(OriginV + RayDir * T));
-		if (any(VoxelI < 0) || any(VoxelI >= WorldVoxelDimI))
+		float3 P = OriginV + RayDir * T;
+		if (any(P < 0.0) || any(P >= WorldVoxelDim))
 		{
 			break;
 		}
-		uint3 VoxelU      = uint3(VoxelI);
+		uint3 VoxelU      = uint3(P);
 		uint3 CurSubWorld = VoxelU >> 2u;
 		uint  CurSubKey   = CurSubWorld.x | (CurSubWorld.y << 8u) | (CurSubWorld.z << 16u);
 
+		uint StepShift = 0u;
+		bool bTestSub  = true;
+
 		if (CurSubKey != CachedSubKey)
 		{
-			// Level 2: BrickGroup (32 voxels = 16m, Shift = 5, single 64-bit ByteAddressBuffer::Load2)
-			uint3 GroupCoord = VoxelU >> 5u;
-			uint2 GroupMask  = LoadBrickGroupMask(BrickGroupBitMaskBuf, GroupCoord);
-			if (!AnyBit64(GroupMask))
+			bTestSub = false;
+			uint AtlasPacked = CachedAtlasPacked;
+			// Pack 4: 0-VGPR same-brick cache skip! Bit 0 of each CurSubWorld axis is SubCoord; upper bits are BrickCoord.
+			// Initial CachedSubKey=0xFFFFFFFF has top byte 0xFF != 0 so first iteration always fetches.
+			bool bHaveBrick = (((CurSubKey ^ CachedSubKey) & 0xFFFEFEFEu) == 0u);
+
+			if (!bHaveBrick)
 			{
-				AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, 5u, T, LastStepAxis);
-				continue;
+				// Level 2: BrickGroup (32 voxels = 16m, Shift = 5, single 64-bit ByteAddressBuffer::Load2)
+				uint3 GroupCoord = VoxelU >> 5u;
+				uint2 GroupMask  = LoadBrickGroupMask(BrickGroupBitMaskBuf, GroupCoord);
+				if (!AnyBit64(GroupMask))
+				{
+					StepShift = 5u;
+				}
+				else
+				{
+					// Level 1: Brick (8 voxels = 4m, Shift = 3)
+					uint3 BrickCoord = VoxelU >> 3u;
+					uint3 InGroup    = BrickCoord & 3u;
+					uint  BrickBit   = InGroup.x + (InGroup.y << 2u) + (InGroup.z << 4u);
+					if (!TestBit64(GroupMask, BrickBit))
+					{
+						StepShift = 3u;
+					}
+					else
+					{
+						AtlasPacked = BrickTextureTex.Load(int4(BrickCoord, 0));
+						if (AtlasPacked < (MAPPING_ATLAS_BRICKS_X * MAPPING_ATLAS_BRICKS_Y))
+						{
+							bHaveBrick = true;
+						}
+						else
+						{
+							StepShift = 3u;
+						}
+					}
+				}
 			}
 
-			// Level 1: Brick (8 voxels = 4m, Shift = 3)
-			uint3 BrickCoord = VoxelU >> 3u;
-			uint3 InGroup    = BrickCoord & 3u;
-			uint  BrickBit   = InGroup.x + (InGroup.y << 2u) + (InGroup.z << 4u);
-			if (!TestBit64(GroupMask, BrickBit))
+			if (bHaveBrick)
 			{
-				AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, 3u, T, LastStepAxis);
-				continue;
+				// Level 0.5: 4x4x4 Leaf SubBlock (4 voxels = 2m, Shift = 2, single-load 64-bit R32G32_UINT mask)
+				uint2 AtlasBias = uint2(AtlasPacked & 0x3Fu, (AtlasPacked >> 6u) & 0x3Fu);
+				uint3 SubCoord  = (VoxelU & 7u) >> 2u;
+				uint  SubIdx    = SubCoord.x + (SubCoord.y << 1u) + (SubCoord.z << 2u);
+				uint2 SubMask   = LoadSubBlockMask(BrickVoxelBitMaskTex, AtlasBias, SubIdx);
+				if (!AnyBit64(SubMask))
+				{
+					StepShift = 2u;
+				}
+				else
+				{
+					CachedSubKey      = CurSubKey;
+					CachedSubMask     = SubMask;
+					CachedAtlasPacked = AtlasPacked;
+					bTestSub          = true;
+				}
 			}
-
-			uint  AtlasPacked = BrickTextureTex.Load(int4(BrickCoord, 0));
-			uint2 AtlasBias;
-			if (!UnpackBrickAtlasBias16(AtlasPacked, AtlasBias))
-			{
-				AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, 3u, T, LastStepAxis);
-				continue;
-			}
-
-			// Level 0.5: 4x4x4 Leaf SubBlock (4 voxels = 2m, Shift = 2, single-load 64-bit R32G32_UINT mask)
-			uint3 SubCoord = (VoxelU & 7u) >> 2u;
-			uint  SubIdx   = SubCoord.x + (SubCoord.y << 1u) + (SubCoord.z << 2u);
-			uint2 SubMask  = LoadSubBlockMask(BrickVoxelBitMaskTex, AtlasBias, SubIdx);
-			if (!AnyBit64(SubMask))
-			{
-				AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, 2u, T, LastStepAxis);
-				continue;
-			}
-
-			CachedSubKey      = CurSubKey;
-			CachedSubMask     = SubMask;
-			CachedAtlasPacked = AtlasPacked;
 		}
 
-		// Unified Level 0.25 / Level 0 register-only bitmask test (ZERO texture loads!)
-		uint3 InSub    = VoxelU & 3u;
-		uint  HalfMask = (InSub.z >= 2u) ? CachedSubMask.y : CachedSubMask.x;
-		uint  OctShift = (InSub.x & 2u) + ((InSub.y & 2u) << 2u);
-		if ((HalfMask & (0x00330033u << OctShift)) == 0u)
+		if (bTestSub)
 		{
-			AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, 1u, T, LastStepAxis);
-			continue;
-		}
-		uint HalfBit = InSub.x + (InSub.y << 2u) + ((InSub.z & 1u) << 4u);
-		if ((HalfMask & (1u << HalfBit)) != 0u)
-		{
-			bHitVoxel        = true;
-			HitVoxelU        = VoxelU;
-			Result.StepCount = Step + 1u;
-			break;
+			// Unified Level 0.25 / Level 0 register-only bitmask test (ZERO texture loads!)
+			uint3 InSub    = VoxelU & 3u;
+			uint  HalfMask = (InSub.z >= 2u) ? CachedSubMask.y : CachedSubMask.x;
+			uint  OctShift = (InSub.x & 2u) + ((InSub.y & 2u) << 2u);
+			if ((HalfMask & (0x00330033u << OctShift)) == 0u)
+			{
+				StepShift = 1u;
+			}
+			else
+			{
+				uint HalfBit = InSub.x + (InSub.y << 2u) + ((InSub.z & 1u) << 4u);
+				if ((HalfMask & (1u << HalfBit)) != 0u)
+				{
+					bHitVoxel        = true;
+					HitVoxelU        = VoxelU;
+					Result.StepCount = Step + 1u;
+					break;
+				}
+				StepShift = 0u;
+			}
 		}
 
-		AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, 0u, T, LastStepAxis);
+		// Pack 4: SINGLE unified SIMD-convergent AdvanceHDDACellShift for all 5 hierarchy levels!
+		AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, StepShift, T, LastStepAxis);
 	}
 
 	if (bHitVoxel)
@@ -522,70 +550,104 @@ bool TraceBrickHDDA_AnyHit(
 		RayDir.x >= 0.0 ? 1u : 0u,
 		RayDir.y >= 0.0 ? 1u : 0u,
 		RayDir.z >= 0.0 ? 1u : 0u);
-	uint  CachedSubKey  = 0xFFFFFFFFu;
-	uint2 CachedSubMask = uint2(0u, 0u);
+	uint  CachedSubKey      = 0xFFFFFFFFu;
+	uint  CachedAtlasPacked = INVALID_ATLAS_BIAS;
+	uint2 CachedSubMask     = uint2(0u, 0u);
 
 	[loop]
 	for (uint Step = 0u; Step < MaxSteps && T < tExit; ++Step)
 	{
-		int3 VoxelI = int3(floor(OriginV + RayDir * T));
-		if (any(VoxelI < 0) || any(VoxelI >= WorldVoxelDimI))
+		float3 P = OriginV + RayDir * T;
+		if (any(P < 0.0) || any(P >= WorldVoxelDim))
 		{
 			break;
 		}
-		uint3 VoxelU      = uint3(VoxelI);
+		uint3 VoxelU      = uint3(P);
 		uint3 CurSubWorld = VoxelU >> 2u;
 		uint  CurSubKey   = CurSubWorld.x | (CurSubWorld.y << 8u) | (CurSubWorld.z << 16u);
 
+		uint StepShift = 0u;
+		bool bTestSub  = true;
+
 		if (CurSubKey != CachedSubKey)
 		{
-			uint3 GroupCoord = VoxelU >> 5u;
-			uint2 GroupMask  = LoadBrickGroupMask(BrickGroupBitMaskBuf, GroupCoord);
-			if (!AnyBit64(GroupMask))
+			bTestSub = false;
+			uint AtlasPacked = CachedAtlasPacked;
+			bool bHaveBrick  = (((CurSubKey ^ CachedSubKey) & 0xFFFEFEFEu) == 0u);
+
+			if (!bHaveBrick)
 			{
-				AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, 5u, T, DummyAxis);
-				continue;
+				uint3 GroupCoord = VoxelU >> 5u;
+				uint2 GroupMask  = LoadBrickGroupMask(BrickGroupBitMaskBuf, GroupCoord);
+				if (!AnyBit64(GroupMask))
+				{
+					StepShift = 5u;
+				}
+				else
+				{
+					uint3 BrickCoord = VoxelU >> 3u;
+					uint3 InGroup    = BrickCoord & 3u;
+					uint  BrickBit   = InGroup.x + (InGroup.y << 2u) + (InGroup.z << 4u);
+					if (!TestBit64(GroupMask, BrickBit))
+					{
+						StepShift = 3u;
+					}
+					else
+					{
+						AtlasPacked = BrickTextureTex.Load(int4(BrickCoord, 0));
+						if (AtlasPacked < (MAPPING_ATLAS_BRICKS_X * MAPPING_ATLAS_BRICKS_Y))
+						{
+							bHaveBrick = true;
+						}
+						else
+						{
+							StepShift = 3u;
+						}
+					}
+				}
 			}
-			uint3 BrickCoord = VoxelU >> 3u;
-			uint3 InGroup    = BrickCoord & 3u;
-			uint  BrickBit   = InGroup.x + (InGroup.y << 2u) + (InGroup.z << 4u);
-			if (!TestBit64(GroupMask, BrickBit))
+
+			if (bHaveBrick)
 			{
-				AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, 3u, T, DummyAxis);
-				continue;
+				uint2 AtlasBias = uint2(AtlasPacked & 0x3Fu, (AtlasPacked >> 6u) & 0x3Fu);
+				uint3 SubCoord  = (VoxelU & 7u) >> 2u;
+				uint  SubIdx    = SubCoord.x + (SubCoord.y << 1u) + (SubCoord.z << 2u);
+				uint2 SubMask   = LoadSubBlockMask(BrickVoxelBitMaskTex, AtlasBias, SubIdx);
+				if (!AnyBit64(SubMask))
+				{
+					StepShift = 2u;
+				}
+				else
+				{
+					CachedSubKey      = CurSubKey;
+					CachedSubMask     = SubMask;
+					CachedAtlasPacked = AtlasPacked;
+					bTestSub          = true;
+				}
 			}
-			uint2 AtlasBias;
-			if (!UnpackBrickAtlasBias16(BrickTextureTex.Load(int4(BrickCoord, 0)), AtlasBias))
-			{
-				AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, 3u, T, DummyAxis);
-				continue;
-			}
-			uint3 SubCoord = (VoxelU & 7u) >> 2u;
-			uint  SubIdx   = SubCoord.x + (SubCoord.y << 1u) + (SubCoord.z << 2u);
-			uint2 SubMask  = LoadSubBlockMask(BrickVoxelBitMaskTex, AtlasBias, SubIdx);
-			if (!AnyBit64(SubMask))
-			{
-				AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, 2u, T, DummyAxis);
-				continue;
-			}
-			CachedSubKey  = CurSubKey;
-			CachedSubMask = SubMask;
 		}
 
-		uint3 InSub    = VoxelU & 3u;
-		uint  HalfMask = (InSub.z >= 2u) ? CachedSubMask.y : CachedSubMask.x;
-		uint  OctShift = (InSub.x & 2u) + ((InSub.y & 2u) << 2u);
-		if ((HalfMask & (0x00330033u << OctShift)) == 0u)
+		if (bTestSub)
 		{
-			AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, 1u, T, DummyAxis);
-			continue;
+			uint3 InSub    = VoxelU & 3u;
+			uint  HalfMask = (InSub.z >= 2u) ? CachedSubMask.y : CachedSubMask.x;
+			uint  OctShift = (InSub.x & 2u) + ((InSub.y & 2u) << 2u);
+			if ((HalfMask & (0x00330033u << OctShift)) == 0u)
+			{
+				StepShift = 1u;
+			}
+			else
+			{
+				uint HalfBit = InSub.x + (InSub.y << 2u) + ((InSub.z & 1u) << 4u);
+				if ((HalfMask & (1u << HalfBit)) != 0u)
+				{
+					return true;
+				}
+				StepShift = 0u;
+			}
 		}
-		uint HalfBit = InSub.x + (InSub.y << 2u) + ((InSub.z & 1u) << 4u);
-		if ((HalfMask & (1u << HalfBit)) != 0u)
-		{
-			return true;
-		}
-		AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, 0u, T, DummyAxis);
+
+		AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, StepShift, T, DummyAxis);
 	}
 	return false;
 #else

@@ -28,7 +28,7 @@ StructuredBuffer<FBrickGILightGPU> SceneLights;
 RWStructuredBuffer<FLightingFaceItem> RWLightingFaces;
 RWBuffer<uint>    RWLightingFaceCounter;
 RWBuffer<uint>    RWIndirectDispatchArgs;
-RWStructuredBuffer<float4> RWLightingDirectOut;
+RWStructuredBuffer<uint2> RWLightingDirectOut;
 
 float4x4 WorldToClip;
 float4   ViewRectMinSize;
@@ -108,8 +108,14 @@ void BrickCompactLightingFacesCS(
 		return;
 	}
 
-	uint PackedBrick = uint(Cmd.BrickCoord.x) | (uint(Cmd.BrickCoord.y) << 8u) | (uint(Cmd.BrickCoord.z) << 16u);
-	uint PackedLocal = LocalVoxel.x | (LocalVoxel.y << 4u) | (LocalVoxel.z << 8u);
+	// Pack 4: Hoist single BrickPageTableTex.Load outside the 6-face loop (up to 6x fewer page table loads!)
+	// and write 8-byte compact FLightingFaceItem (50% less bandwidth across all 4 LightingInjection passes!)
+	uint  BaseSlot    = ((PackedMap >> 6u) & 0x3FFu) << 1u;
+	uint  PageIdx     = BaseSlot >> 6u;
+	uint  InPageBase  = BaseSlot & 63u;
+	uint  CompactPage = BrickPageTableTex.Load(int3((AtlasBias.x << 5u) + PageIdx, AtlasBias.y, 0));
+	uint2 PageBasePx  = uint2((CompactPage & 0x7Fu) << 3u, ((CompactPage >> 7u) & 0x7Fu) << 3u);
+	uint3 BrickCoordU = uint3(Cmd.BrickCoord);
 
 	uint WriteCursor = 0u;
 	[unroll]
@@ -117,14 +123,9 @@ void BrickCompactLightingFacesCS(
 	{
 		if ((FaceBit & (1u << f)) != 0u)
 		{
-			uint2 Texel;
-			ResolveVisFaceTexel(PackedMap, AtlasBias, f, BrickPageTableTex, Texel);
-			FLightingFaceItem Item;
-			Item.PackedVoxelCoord = PackedLocal;
-			Item.VisFaceXY        = Texel.x | (Texel.y << 16u);
-			Item.FaceIndex        = f;
-			Item.BrickCoordPacked = PackedBrick;
-			RWLightingFaces[BaseIdx + WriteCursor] = Item;
+			uint  LocalSlot = InPageBase + WriteCursor;
+			uint2 Texel     = PageBasePx + uint2(LocalSlot & 7u, LocalSlot >> 3u);
+			RWLightingFaces[BaseIdx + WriteCursor] = PackLightingFaceItem(Texel, f, LocalVoxel, BrickCoordU);
 			WriteCursor += 1u;
 		}
 	}
@@ -158,13 +159,10 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 
 	FLightingFaceItem Item = LightingFacesSRV[Idx];
-	uint2 Texel = uint2(Item.VisFaceXY & 0xFFFFu, (Item.VisFaceXY >> 16u) & 0xFFFFu);
-	uint3 BrickCoord = uint3(Item.BrickCoordPacked & 0xFFu,
-	                         (Item.BrickCoordPacked >> 8u) & 0xFFu,
-	                         (Item.BrickCoordPacked >> 16u) & 0xFFu);
-	uint3 LocalVoxel = uint3(Item.PackedVoxelCoord & 0xFu,
-	                         (Item.PackedVoxelCoord >> 4u) & 0xFu,
-	                         (Item.PackedVoxelCoord >> 8u) & 0xFu);
+	uint2 Texel      = UnpackLightingFaceTexel(Item);
+	uint  FaceIdx    = UnpackLightingFaceIndex(Item);
+	uint3 LocalVoxel = UnpackLightingFaceLocalVoxel(Item);
+	uint3 BrickCoord = UnpackLightingFaceBrickCoord(Item);
 
 	uint3 GlobalVoxel = BrickCoord * BRICK_VOXEL_DIM + LocalVoxel;
 	float3 VoxelCenterCm = WorldOriginCm + (float3(GlobalVoxel) + 0.5) * VoxelSizeCm;
@@ -173,8 +171,8 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	uint PackedNormal = BrickVisFacesNormal.Load(int3(Texel, 0));
 	bhalf3 Albedo   = UnpackAlbedoR5G6B5Half(PackedAlbedo);
 	bhalf3 Normal   = UnpackNormalOct16Half(PackedNormal);
-	bhalf3 Emissive = bhalf3(UnpackEmissiveRGBE16(PackedAlbedo));
-	bhalf3 FaceDir  = bhalf3(kFaceNormals[Item.FaceIndex]);
+	bhalf3 Emissive = ((PackedAlbedo >> 27u) != 0u) ? bhalf3(UnpackEmissiveRGBE16(PackedAlbedo)) : bhalf3(0.0, 0.0, 0.0);
+	bhalf3 FaceDir  = bhalf3(kFaceNormals[FaceIdx]);
 
 	// Offset ray start outward along face axis to avoid self-intersection inside the voxel (SIGGRAPH 2024 p.19)
 	float3 RayOrigin = VoxelCenterCm + float3(FaceDir) * (VoxelSizeCm * 0.62);
@@ -194,8 +192,8 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 		if (LightType == 0u)
 		{
-			// Directional sun light
-			L = normalize(Light.Position_Radius.xyz);
+			// Directional sun light (pre-normalized on CPU in GatherSceneLights)
+			L = Light.Position_Radius.xyz;
 		}
 		else
 		{
@@ -206,17 +204,18 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			{
 				continue;
 			}
-			L = ToLight / Dist;
+			L = ToLight * rcp(Dist);
 			// Clear fixture self-shadowing within 1 voxel of the light bulb/panel
 			MaxDist = max(Dist - VoxelSizeCm * 1.05, 1.0);
 			// Same attenuation as UE GetLocalLightAttenuation(), so voxel direct lighting (and the indirect
 			// light bounced from it) matches what Lumen starts from. Scene light colour is already scaled by
 			// GetColoredLightBrightness() * IndirectLightingIntensity, hence the cm-based inverse-square term.
-			float Ratio = Dist / Radius;
+			float Ratio = Dist * rcp(Radius);
 			if (FalloffExponent < 0.5)
 			{
 				// Inverse-squared: Square(1 - (d/R)^4) / (d_cm^2 + AreaTerm)
-				float Window = saturate(1.0 - Ratio * Ratio * Ratio * Ratio);
+				float R2 = Ratio * Ratio;
+				float Window = saturate(1.0 - R2 * R2);
 				float AreaTerm = (LightType == 3u) ? max(Light.ExtraParams.z, 1.0) : 1.0;
 				Atten = Window * Window * rcp(Dist * Dist + AreaTerm);
 			}
@@ -229,16 +228,16 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 			if (LightType == 2u)
 			{
-				// Exact UE SpotLight cone attenuation matching DeferredLightingCommon.ush
-				float CosAng   = dot(-L, normalize(Light.Direction_CosOuter.xyz));
+				// Exact UE SpotLight cone attenuation matching DeferredLightingCommon.ush (pre-normalized on CPU)
+				float CosAng   = dot(-L, Light.Direction_CosOuter.xyz);
 				float CosOuter = Light.Direction_CosOuter.w;
 				float SpotMask = saturate((CosAng - CosOuter) * Light.ExtraParams.y);
 				Atten *= SpotMask * SpotMask;
 			}
 			else if (LightType == 3u)
 			{
-				// RectLight one-sided cosine emitter attenuation
-				float CosEmit = saturate(dot(-L, normalize(Light.Direction_CosOuter.xyz)));
+				// RectLight one-sided cosine emitter attenuation (pre-normalized on CPU)
+				float CosEmit = saturate(dot(-L, Light.Direction_CosOuter.xyz));
 				Atten *= CosEmit;
 			}
 		}
@@ -317,5 +316,5 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 	}
 
-	RWLightingDirectOut[Idx] = float4(OutDirect, 0.0);
+	RWLightingDirectOut[Idx] = PackHalf3U2(OutDirect);
 }

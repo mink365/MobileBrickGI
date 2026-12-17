@@ -89,22 +89,89 @@ struct FBrickGILightGPU
 	float4 ExtraParams;
 };
 
-// Transient per-face staging voxel for dirty bricks (32 bytes)
+// Pack 4: Compact 8-byte (uint2) transient per-face staging voxel (6x smaller than 48B float4x3!):
+//   .x = PackAlbedoR5G6B5WithEmis16(Albedo, PackEmissiveRGBE16(Emissive))
+//   .y = PackNormalOct16(Normal) | (bSolid ? 0x10000u : 0u) | (bObservable ? 0x20000u : 0u)
 struct FTempVoxelFace
 {
-	float4 AlbedoOpacity;  // rgb = linear albedo, a = opacity (0 = empty)
-	float4 NormalEmissive; // xyz = normal (unnormalized ok), w = packed emissive or handled separately
-	float4 EmissivePad;    // rgb = emissive, w = valid flag
+	uint AlbedoEmisPacked;
+	uint NormalFlagsPacked;
 };
 
-// Compacted lighting face dispatch element (16 bytes)
+#define TEMP_FACE_SOLID_BIT      0x10000u
+#define TEMP_FACE_OBSERVABLE_BIT 0x20000u
+
+// Pack 4: Compact 8-byte (uint2) lighting face dispatch element (2x smaller than 16B struct!):
+//   PackedVisFaceLocal = VisX[0..9] | (VisY[10..19]) | (FaceIdx[20..22]) | (LocalX[23..25]) | (LocalY[26..28]) | (LocalZ[29..31])
+//   BrickCoordPacked   = bx[0..7] | (by[8..15]) | (bz[16..23])
 struct FLightingFaceItem
 {
-	uint PackedVoxelCoord; // local brick x,y,z + voxel x,y,z or atlas coord
-	uint VisFaceXY;        // X | (Y << 16) in 1024x1024 VisFacesAtlas
-	uint FaceIndex;        // 0..5
-	uint BrickCoordPacked; // bx | (by << 8) | (bz << 16)
+	uint PackedVisFaceLocal;
+	uint BrickCoordPacked;
 };
+
+FLightingFaceItem PackLightingFaceItem(uint2 VisTexel, uint FaceIdx, uint3 LocalVoxel, uint3 BrickCoord)
+{
+	FLightingFaceItem Item;
+	Item.PackedVisFaceLocal = (VisTexel.x & 0x3FFu)
+		| ((VisTexel.y & 0x3FFu) << 10u)
+		| ((FaceIdx & 7u) << 20u)
+		| ((LocalVoxel.x & 7u) << 23u)
+		| ((LocalVoxel.y & 7u) << 26u)
+		| ((LocalVoxel.z & 7u) << 29u);
+	Item.BrickCoordPacked = (BrickCoord.x & 0xFFu) | ((BrickCoord.y & 0xFFu) << 8u) | ((BrickCoord.z & 0xFFu) << 16u);
+	return Item;
+}
+
+uint2 UnpackLightingFaceTexel(FLightingFaceItem Item)
+{
+	return uint2(Item.PackedVisFaceLocal & 0x3FFu, (Item.PackedVisFaceLocal >> 10u) & 0x3FFu);
+}
+
+uint UnpackLightingFaceIndex(FLightingFaceItem Item)
+{
+	return (Item.PackedVisFaceLocal >> 20u) & 7u;
+}
+
+uint3 UnpackLightingFaceLocalVoxel(FLightingFaceItem Item)
+{
+	return uint3(
+		(Item.PackedVisFaceLocal >> 23u) & 7u,
+		(Item.PackedVisFaceLocal >> 26u) & 7u,
+		(Item.PackedVisFaceLocal >> 29u) & 7u);
+}
+
+uint3 UnpackLightingFaceBrickCoord(FLightingFaceItem Item)
+{
+	return uint3(
+		Item.BrickCoordPacked & 0xFFu,
+		(Item.BrickCoordPacked >> 8u) & 0xFFu,
+		(Item.BrickCoordPacked >> 16u) & 0xFFu);
+}
+
+uint2 PackHalf3U2(float3 Val)
+{
+	float3 C = clamp(Val, -65000.0, 65000.0);
+	return uint2(
+		f32tof16(C.x) | (f32tof16(C.y) << 16u),
+		f32tof16(C.z));
+}
+
+float3 UnpackHalf3U2(uint2 Packed)
+{
+	return float3(
+		f16tof32(Packed.x & 0xFFFFu),
+		f16tof32(Packed.x >> 16u),
+		f16tof32(Packed.y & 0xFFFFu));
+}
+
+// Fast FP16 rational approximation of exp2(-x) for x >= 0 (0 SFU exp2, tighter anti-leak falloff at discontinuities, FP16 overflow-safe!)
+bhalf BrickGIFastExp2NegHalf(bhalf x)
+{
+	bhalf cx = min(max(x, bhalf(0.0)), bhalf(16.0));
+	bhalf y  = bhalf(1.0) + cx * (bhalf(0.3466) + bhalf(0.11) * cx);
+	return rcp(y * y);
+}
 
 // Pack/Unpack 32-bit RGBA8 (for Albedo)
 uint PackRGBA8(float4 c)
@@ -214,7 +281,30 @@ float3 UnpackNormalOct16(uint p)
 
 bhalf3 UnpackNormalOct16Half(uint p)
 {
-	return bhalf3(UnpackNormalOct16(p));
+	bhalf2 f = bhalf2(bhalf(p & 0xFFu), bhalf((p >> 8u) & 0xFFu)) * bhalf(2.0 / 255.0) - bhalf(1.0);
+	bhalf3 n = bhalf3(f.x, f.y, bhalf(1.0) - abs(f.x) - abs(f.y));
+	bhalf  t = saturate(-n.z);
+	n.xy += bhalf2(n.x >= bhalf(0.0) ? -t : t, n.y >= bhalf(0.0) ? -t : t);
+	return n * rsqrt(dot(n, n));
+}
+
+FTempVoxelFace PackTempVoxelFace(float3 Albedo, float3 Normal, float3 Emissive, bool bSolid, bool bObservable)
+{
+	FTempVoxelFace Out;
+	uint Emis16 = PackEmissiveRGBE16(Emissive);
+	Out.AlbedoEmisPacked  = PackAlbedoR5G6B5WithEmis16(Albedo, Emis16);
+	Out.NormalFlagsPacked = PackNormalOct16(Normal)
+		| (bSolid ? TEMP_FACE_SOLID_BIT : 0u)
+		| (bObservable ? TEMP_FACE_OBSERVABLE_BIT : 0u);
+	return Out;
+}
+
+FTempVoxelFace MakeEmptyTempVoxelFace(uint FaceIdx)
+{
+	FTempVoxelFace Out;
+	Out.AlbedoEmisPacked  = 0u;
+	Out.NormalFlagsPacked = PackNormalOct16(kFaceNormals[FaceIdx]);
+	return Out;
 }
 
 bhalf4 UnpackRGBA8Half(uint p)

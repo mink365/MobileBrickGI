@@ -76,43 +76,99 @@ void BrickPrepareCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	RWBrickGroupBitMask.InterlockedOr(ByteOffset, 1u << (BitIdx & 31u));
 }
 
-// Step B: Compact all valid visible faces into 8x8 pages & populate 32-bit BrickMappingAtlas + 64-bit BrickBitMask
+// Step B: Compact all valid visible faces into 8x8 pages & populate 16-bit BrickMappingAtlas + fused 64-bit Leaf VoxelBitMask!
+// Pack 4: Each [numthreads(4,4,4)] group owns 1 exact 4x4x4 SubBlock -> reduces RWBrickVoxelBitMask in LDS in the SAME pass
+// (eliminates BrickBuildBitMasksCS + 1 barrier + 3rd TempFaces read when HDDAOpt=1; 7 UAVs <= 8 ES3.1 limit!), reads each
+// 8-byte FTempVoxelFace ONCE into registers, and copies pre-packed Albedo/Normal bits directly with zero re-encoding!
+groupshared uint GsCompactSubMaskLo;
+groupshared uint GsCompactSubMaskHi;
+
 [numthreads(4, 4, 4)]
-void BrickVisFaceCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+void BrickVisFaceCompactCS(
+	uint3 DispatchThreadId : SV_DispatchThreadID,
+	uint  GroupIndex : SV_GroupIndex)
 {
-	uint BrickIdx = DispatchThreadId.z >> 3u;
-	if (BrickIdx >= NumDispatchBricks)
+	if (GroupIndex == 0u)
+	{
+		GsCompactSubMaskLo = 0u;
+		GsCompactSubMaskHi = 0u;
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	uint BrickIdx    = DispatchThreadId.z >> 3u;
+	bool bValidBrick = (BrickIdx < NumDispatchBricks);
+	uint3 LocalVoxel = uint3(DispatchThreadId.x, DispatchThreadId.y, DispatchThreadId.z & 7u);
+
+	FBrickGIDispatchBrickGPU Cmd;
+	Cmd.BrickCoord      = int3(0, 0, 0);
+	Cmd.AtlasBiasPacked = 0u;
+	Cmd.TriStart        = 0u;
+	Cmd.TriCount        = 0u;
+	Cmd.PageTableStart  = 0u;
+	Cmd.PageCount       = 0u;
+	uint2 AtlasBias     = uint2(0u, 0u);
+	uint3 AtlasVoxelCoord = uint3(0u, 0u, 0u);
+
+	FTempVoxelFace Faces[6];
+	uint FaceBit    = 0u;
+	uint ValidCount = 0u;
+	bool bAnySolid  = false;
+
+	if (bValidBrick)
+	{
+		Cmd = DispatchBricks[BrickIdx];
+		AtlasBias = uint2(Cmd.AtlasBiasPacked & 0xFFFFu, (Cmd.AtlasBiasPacked >> 16u) & 0xFFFFu);
+		AtlasVoxelCoord = uint3(
+			(AtlasBias.x << 3u) + LocalVoxel.x,
+			(AtlasBias.y << 3u) + LocalVoxel.y,
+			LocalVoxel.z);
+
+		uint VoxelFlat = LocalVoxel.x + (LocalVoxel.y << 3u) + (LocalVoxel.z << 6u);
+		uint BaseFace  = (BrickIdx * 512u + VoxelFlat) * 6u;
+
+		[unroll]
+		for (uint f = 0u; f < 6u; ++f)
+		{
+			FTempVoxelFace Face = TempBrickFaces[BaseFace + f];
+			Faces[f] = Face;
+			if ((Face.NormalFlagsPacked & TEMP_FACE_SOLID_BIT) != 0u)
+			{
+				bAnySolid = true;
+				if ((Face.NormalFlagsPacked & TEMP_FACE_OBSERVABLE_BIT) != 0u)
+				{
+					FaceBit |= (1u << f);
+					ValidCount += 1u;
+				}
+			}
+		}
+
+		if (bAnySolid)
+		{
+			uint3 InSub  = LocalVoxel & 3u;
+			uint  SubBit = InSub.x + (InSub.y << 2u) + (InSub.z << 4u);
+			if (SubBit < 32u)
+			{
+				InterlockedOr(GsCompactSubMaskLo, 1u << SubBit);
+			}
+			else
+			{
+				InterlockedOr(GsCompactSubMaskHi, 1u << (SubBit - 32u));
+			}
+		}
+	}
+
+	GroupMemoryBarrierWithGroupSync();
+
+	if (!bValidBrick)
 	{
 		return;
 	}
 
-	uint3 LocalVoxel = uint3(DispatchThreadId.x, DispatchThreadId.y, DispatchThreadId.z & 7u);
-	FBrickGIDispatchBrickGPU Cmd = DispatchBricks[BrickIdx];
-	uint2 AtlasBias = uint2(Cmd.AtlasBiasPacked & 0xFFFFu, (Cmd.AtlasBiasPacked >> 16u) & 0xFFFFu);
-	uint3 AtlasVoxelCoord = uint3(AtlasBias.x * BRICK_VOXEL_DIM + LocalVoxel.x,
-	                              AtlasBias.y * BRICK_VOXEL_DIM + LocalVoxel.y,
-	                              LocalVoxel.z);
-
-	uint VoxelFlat = LocalVoxel.x + (LocalVoxel.y << 3u) + (LocalVoxel.z << 6u);
-	uint BaseFace  = (BrickIdx * 512u + VoxelFlat) * 6u;
-
-	uint FaceBit = 0u;
-	uint ValidCount = 0u;
-	bool bAnySolid = false;
-
-	[unroll]
-	for (uint f = 0u; f < 6u; ++f)
+	if (GroupIndex == 0u)
 	{
-		FTempVoxelFace Face = TempBrickFaces[BaseFace + f];
-		if (Face.AlbedoOpacity.a > 0.5)
-		{
-			bAnySolid = true;
-			if (Face.EmissivePad.w > 0.5)
-			{
-				FaceBit |= (1u << f);
-				ValidCount += 1u;
-			}
-		}
+		uint3 SubCoord = LocalVoxel >> 2u;
+		uint  SubIdx   = SubCoord.x + (SubCoord.y << 1u) + (SubCoord.z << 2u);
+		RWBrickVoxelBitMask[uint2((AtlasBias.x << 3u) + SubIdx, AtlasBias.y)] = uint2(GsCompactSubMaskLo, GsCompactSubMaskHi);
 	}
 
 	if (!bAnySolid)
@@ -138,12 +194,12 @@ void BrickVisFaceCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 
 	// Allocate 2-slot-aligned contiguous slots inside a single 8x8 page so StartSlot>>1 fits 10 bits (up to 32 pages/brick)!
-	uint MaxPages   = min(Cmd.PageCount, 32u);
-	uint AllocSlots = (ValidCount + 1u) & ~1u; // 2, 2, 4, 4, 6, 6 -> StartSlot is always even (< 2048)
-	uint StartSlot  = 0u;
-	uint PageIndex  = 0u;
+	uint MaxPages    = min(Cmd.PageCount, 32u);
+	uint AllocSlots  = (ValidCount + 1u) & ~1u; // 2, 2, 4, 4, 6, 6 -> StartSlot is always even (< 2048)
+	uint StartSlot   = 0u;
+	uint PageIndex   = 0u;
 	uint InPageStart = 0u;
-	bool bAllocated = false;
+	bool bAllocated  = false;
 
 	[unroll]
 	for (uint attempt = 0u; attempt < 4u; ++attempt)
@@ -168,8 +224,8 @@ void BrickVisFaceCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		return;
 	}
 
-	uint PackedPage = BrickPageTable[Cmd.PageTableStart + PageIndex];
-	uint2 PageCoord = uint2(PackedPage & 0xFFFFu, (PackedPage >> 16u) & 0xFFFFu);
+	uint PackedPage  = BrickPageTable[Cmd.PageTableStart + PageIndex];
+	uint2 PageCoord  = uint2(PackedPage & 0xFFFFu, (PackedPage >> 16u) & 0xFFFFu);
 	uint2 PageBasePx = PageCoord * VISFACE_PAGE_DIM;
 
 	RWBrickMappingAtlas[AtlasVoxelCoord] = PackBrickMapping16(StartSlot, FaceBit);
@@ -180,12 +236,13 @@ void BrickVisFaceCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	{
 		if ((FaceBit & (1u << f2)) != 0u)
 		{
-			FTempVoxelFace Face = TempBrickFaces[BaseFace + f2];
+			FTempVoxelFace Face = Faces[f2];
 			uint2 Texel = PageBasePx + uint2(WriteIdx & 7u, WriteIdx >> 3u);
-			uint EmisRGBE16 = PackEmissiveRGBE16(Face.EmissivePad.rgb);
-			RWBrickVisFacesAlbedo[Texel]   = PackAlbedoR5G6B5WithEmis16(Face.AlbedoOpacity.rgb, EmisRGBE16);
-			RWBrickVisFacesNormal[Texel]   = PackNormalOct16(Face.NormalEmissive.xyz);
-			RWBrickVisFacesLighting[Texel] = Face.EmissivePad.rgb;
+			RWBrickVisFacesAlbedo[Texel]   = Face.AlbedoEmisPacked;
+			RWBrickVisFacesNormal[Texel]   = Face.NormalFlagsPacked & 0xFFFFu;
+			RWBrickVisFacesLighting[Texel] = ((Face.AlbedoEmisPacked >> 27u) != 0u)
+				? UnpackEmissiveRGBE16(Face.AlbedoEmisPacked)
+				: float3(0.0, 0.0, 0.0);
 			WriteIdx += 1u;
 		}
 	}
@@ -226,7 +283,7 @@ void BrickBuildBitMasksCS(
 		[unroll]
 		for (uint f = 0u; f < 6u; ++f)
 		{
-			if (TempBrickFaces[BaseFace + f].AlbedoOpacity.a > 0.5)
+			if ((TempBrickFaces[BaseFace + f].NormalFlagsPacked & TEMP_FACE_SOLID_BIT) != 0u)
 			{
 				bAnySolid = true;
 			}

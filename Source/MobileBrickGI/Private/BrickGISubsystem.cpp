@@ -1277,57 +1277,27 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		TArray<FBrickGITriangleGPU> BrickTris;
 		if (bUseHwVox)
 		{
-			// Spec 006: Zero CPU vertex copy! Fast AABB + spatial-grid overlap count for adaptive VisFace page budgeting.
+			// Pack 4: O(1) bounds-volume & LOD0 triangle-count page budgeting (ZERO CPU triangle caching / spatial-grid builds!)
 			const FBox BrickBox = GetGlobalBrickBounds(GlobalCoord).ExpandBy(5.0);
 			for (const auto& Pair : TrackedPrimitives)
 			{
 				UStaticMeshComponent* Comp = Pair.Key.Get();
-				if (!Comp || !Comp->IsVisible() || !Comp->GetStaticMesh() || !Pair.Value.WorldBounds.Intersect(BrickBox))
+				UStaticMesh* Mesh = Comp ? Comp->GetStaticMesh() : nullptr;
+				if (!Comp || !Comp->IsVisible() || !Mesh || !Pair.Value.WorldBounds.Intersect(BrickBox))
 				{
 					continue;
 				}
 				bHasGeometry = true;
-				if (const FBrickGICachedMeshTriangles* MeshTris = GetOrCacheMeshTriangles(Comp->GetStaticMesh()))
+				const FBox OverlapBox = Pair.Value.WorldBounds.Overlap(BrickBox);
+				const double MeshVol = FMath::Max(Pair.Value.WorldBounds.GetVolume(), 1.0);
+				const double OverlapRatio = FMath::Clamp(OverlapBox.GetVolume() / MeshVol, 0.05, 1.0);
+				const int32 MeshTris = (Mesh->GetRenderData() && !Mesh->GetRenderData()->LODResources.IsEmpty())
+					? Mesh->GetRenderData()->LODResources[0].GetNumTriangles()
+					: 128;
+				EstimatedOverlapTris += FMath::Max(16, FMath::RoundToInt(double(MeshTris) * OverlapRatio));
+				if (EstimatedOverlapTris >= 4096)
 				{
-					if (MeshTris->bHasSpatialGrid)
-					{
-						const FBox LocalBrickBoxD = BrickBox.TransformBy(Pair.Value.WorldTransform.Inverse());
-						const FVector3f LocalMin(LocalBrickBoxD.Min);
-						const FVector3f LocalMax(LocalBrickBoxD.Max);
-						if (MeshTris->LocalBounds.Intersect(FBox3f(LocalMin, LocalMax)))
-						{
-							constexpr int32 GD = FBrickGICachedMeshTriangles::GridDim;
-							const FVector3f Extent = (MeshTris->LocalBounds.Max - MeshTris->LocalBounds.Min).ComponentMax(FVector3f(1.0f));
-							const FVector3f InvCell = FVector3f(float(GD)) / Extent;
-							const FVector3f FMin = (LocalMin - MeshTris->LocalBounds.Min) * InvCell;
-							const FVector3f FMax = (LocalMax - MeshTris->LocalBounds.Min) * InvCell;
-							const int32 MinX = FMath::Clamp(FMath::FloorToInt(FMin.X), 0, GD - 1);
-							const int32 MinY = FMath::Clamp(FMath::FloorToInt(FMin.Y), 0, GD - 1);
-							const int32 MinZ = FMath::Clamp(FMath::FloorToInt(FMin.Z), 0, GD - 1);
-							const int32 MaxX = FMath::Clamp(FMath::FloorToInt(FMax.X), 0, GD - 1);
-							const int32 MaxY = FMath::Clamp(FMath::FloorToInt(FMax.Y), 0, GD - 1);
-							const int32 MaxZ = FMath::Clamp(FMath::FloorToInt(FMax.Z), 0, GD - 1);
-							for (int32 z = MinZ; z <= MaxZ && EstimatedOverlapTris < 4096; ++z)
-							{
-								for (int32 y = MinY; y <= MaxY && EstimatedOverlapTris < 4096; ++y)
-								{
-									const int32 RowBase = (z * GD + y) * GD;
-									for (int32 x = MinX; x <= MaxX && EstimatedOverlapTris < 4096; ++x)
-									{
-										EstimatedOverlapTris += MeshTris->SpatialCells[RowBase + x].Num();
-									}
-								}
-							}
-						}
-					}
-					else
-					{
-						EstimatedOverlapTris += MeshTris->Triangles.Num();
-					}
-				}
-				else
-				{
-					EstimatedOverlapTris += 256;
+					break;
 				}
 			}
 		}

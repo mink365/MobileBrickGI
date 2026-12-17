@@ -53,7 +53,7 @@ bool IsVoxelNonEmpty(uint BrickIdx, int3 CurBrickCoord, int3 LocalVoxel)
 	[unroll]
 	for (uint f = 0u; f < 6u; ++f)
 	{
-		if (TempBrickFacesIn[Base + f].AlbedoOpacity.a > 0.5)
+		if ((TempBrickFacesIn[Base + f].NormalFlagsPacked & TEMP_FACE_SOLID_BIT) != 0u)
 		{
 			return true;
 		}
@@ -74,6 +74,7 @@ void BrickFixHolesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	uint VoxelFlat  = uint(LocalVoxel.x) + (uint(LocalVoxel.y) << 3u) + (uint(LocalVoxel.z) << 6u);
 	uint BaseFace   = (BrickIdx * 512u + VoxelFlat) * 6u;
 
+	FTempVoxelFace SelfFaces[6];
 	bool bSelfSolid = false;
 	float3 SelfAlbedoSum = float3(0.0, 0.0, 0.0);
 	float3 SelfEmissiveSum = float3(0.0, 0.0, 0.0);
@@ -83,11 +84,12 @@ void BrickFixHolesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	for (uint f = 0u; f < 6u; ++f)
 	{
 		FTempVoxelFace Face = TempBrickFacesIn[BaseFace + f];
-		if (Face.AlbedoOpacity.a > 0.5)
+		SelfFaces[f] = Face;
+		if ((Face.NormalFlagsPacked & TEMP_FACE_SOLID_BIT) != 0u)
 		{
 			bSelfSolid = true;
-			SelfAlbedoSum   += Face.AlbedoOpacity.rgb;
-			SelfEmissiveSum += Face.EmissivePad.rgb;
+			SelfAlbedoSum   += float3(UnpackAlbedoR5G6B5Half(Face.AlbedoEmisPacked));
+			SelfEmissiveSum += UnpackEmissiveRGBE16(Face.AlbedoEmisPacked);
 			SelfCount       += 1.0;
 		}
 	}
@@ -97,11 +99,7 @@ void BrickFixHolesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		[unroll]
 		for (uint f = 0u; f < 6u; ++f)
 		{
-			FTempVoxelFace EmptyFace;
-			EmptyFace.AlbedoOpacity  = float4(0.0, 0.0, 0.0, 0.0);
-			EmptyFace.NormalEmissive = float4(kFaceNormals[f], 0.0);
-			EmptyFace.EmissivePad    = float4(0.0, 0.0, 0.0, 0.0);
-			RWTempBrickFacesOut[BaseFace + f] = EmptyFace;
+			RWTempBrickFacesOut[BaseFace + f] = MakeEmptyTempVoxelFace(f);
 		}
 		return;
 	}
@@ -110,25 +108,23 @@ void BrickFixHolesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	[unroll]
 	for (uint f = 0u; f < 6u; ++f)
 	{
-		FTempVoxelFace Face = TempBrickFacesIn[BaseFace + f];
+		FTempVoxelFace Face = SelfFaces[f];
 		// Check whether this face is observable (neighbor along face axis is empty, including across brick border!)
 		bool bNeighborSolid = IsVoxelNonEmpty(BrickIdx, CurBrickCoord, LocalVoxel + kFaceOffsets[f]);
 
 		if (bNeighborSolid)
 		{
-			// Interior occluded face -> mark non-observable (EmissivePad.w = 0) to save VisFacesAtlas space,
-			// but KEEP AlbedoOpacity.a = 1.0 (since bSelfSolid is true) so BrickBuildBitMasksCS and
-			// BrickVisFaceCompactCS still mark fully-enclosed solid voxels (e.g. floor-wall junctions) as SOLID!
-			Face.AlbedoOpacity.a = 1.0;
-			Face.EmissivePad.w   = 0.0;
+			// Interior occluded face -> mark non-observable to save VisFacesAtlas space,
+			// but KEEP SOLID bit so BrickVisFaceCompactCS marks enclosed voxels as SOLID!
+			Face.NormalFlagsPacked = (Face.NormalFlagsPacked | TEMP_FACE_SOLID_BIT) & ~TEMP_FACE_OBSERVABLE_BIT;
 			RWTempBrickFacesOut[BaseFace + f] = Face;
 			continue;
 		}
 
-		if (Face.AlbedoOpacity.a > 0.5)
+		if ((Face.NormalFlagsPacked & TEMP_FACE_SOLID_BIT) != 0u)
 		{
 			// Already valid visible face
-			Face.EmissivePad.w = 1.0;
+			Face.NormalFlagsPacked |= TEMP_FACE_OBSERVABLE_BIT;
 			RWTempBrickFacesOut[BaseFace + f] = Face;
 			continue;
 		}
@@ -154,11 +150,11 @@ void BrickFixHolesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 				if (any(NC < 0) || any(NC >= int3(8, 8, 8))) continue;
 				uint NFlat = uint(NC.x) + (uint(NC.y) << 3u) + (uint(NC.z) << 6u);
 				FTempVoxelFace NFace = TempBrickFacesIn[(BrickIdx * 512u + NFlat) * 6u + f];
-				if (NFace.AlbedoOpacity.a > 0.5)
+				if ((NFace.NormalFlagsPacked & TEMP_FACE_SOLID_BIT) != 0u)
 				{
-					NeighborAlbedo   += NFace.AlbedoOpacity.rgb;
-					NeighborNormal   += NFace.NormalEmissive.xyz;
-					NeighborEmissive += NFace.EmissivePad.rgb;
+					NeighborAlbedo   += float3(UnpackAlbedoR5G6B5Half(NFace.AlbedoEmisPacked));
+					NeighborNormal   += UnpackNormalOct16(NFace.NormalFlagsPacked & 0xFFFFu);
+					NeighborEmissive += UnpackEmissiveRGBE16(NFace.AlbedoEmisPacked);
 					NeighborCount    += 1.0;
 				}
 			}
@@ -167,17 +163,23 @@ void BrickFixHolesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		if (NeighborCount > 0.0)
 		{
 			float InvN = 1.0 / NeighborCount;
-			Face.AlbedoOpacity  = float4(NeighborAlbedo * InvN, 1.0);
-			Face.NormalEmissive = float4(normalize(NeighborNormal + kFaceNormals[f] * 0.01), 0.0);
-			Face.EmissivePad    = float4(NeighborEmissive * InvN, 1.0);
+			Face = PackTempVoxelFace(
+				NeighborAlbedo * InvN,
+				normalize(NeighborNormal + kFaceNormals[f] * 0.01),
+				NeighborEmissive * InvN,
+				true,
+				true);
 		}
 		else
 		{
 			// Step 2: FixedHolesBySelf (SIGGRAPH 2024 p.23: average albedo + face orientation normal -> zero light leaking)
 			float InvS = 1.0 / max(SelfCount, 1.0);
-			Face.AlbedoOpacity  = float4(SelfAlbedoSum * InvS, 1.0);
-			Face.NormalEmissive = float4(kFaceNormals[f], 0.0);
-			Face.EmissivePad    = float4(SelfEmissiveSum * InvS, 1.0);
+			Face = PackTempVoxelFace(
+				SelfAlbedoSum * InvS,
+				kFaceNormals[f],
+				SelfEmissiveSum * InvS,
+				true,
+				true);
 		}
 		RWTempBrickFacesOut[BaseFace + f] = Face;
 	}

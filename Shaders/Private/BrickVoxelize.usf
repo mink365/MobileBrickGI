@@ -156,15 +156,16 @@ void BrickVoxelizeTrianglesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		if (FaceWeightSum[f] > 1e-4)
 		{
 			float InvW = 1.0 / FaceWeightSum[f];
-			OutFace.AlbedoOpacity  = float4(FaceAlbedoSum[f] * InvW, 1.0);
-			OutFace.NormalEmissive = float4(normalize(FaceNormalSum[f]), 0.0);
-			OutFace.EmissivePad    = float4(FaceEmissiveSum[f] * InvW, 1.0);
+			OutFace = PackTempVoxelFace(
+				FaceAlbedoSum[f] * InvW,
+				normalize(FaceNormalSum[f]),
+				FaceEmissiveSum[f] * InvW,
+				true,
+				true);
 		}
 		else
 		{
-			OutFace.AlbedoOpacity  = float4(0.0, 0.0, 0.0, 0.0);
-			OutFace.NormalEmissive = float4(kFaceNormals[f], 0.0);
-			OutFace.EmissivePad    = float4(0.0, 0.0, 0.0, 0.0);
+			OutFace = MakeEmptyTempVoxelFace(f);
 		}
 		RWTempBrickFaces[BaseFaceOut + f] = OutFace;
 	}
@@ -215,15 +216,11 @@ void BrickVoxelResolveCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		float NLenSq = dot(Norm, Norm);
 		Norm = (NLenSq > 1e-4) ? (Norm * rsqrt(NLenSq)) : kFaceNormals[f];
 
-		OutFace.AlbedoOpacity  = float4(saturate(Albedo), 1.0);
-		OutFace.NormalEmissive = float4(Norm, 0.0);
-		OutFace.EmissivePad    = float4(Emissive, 1.0);
+		OutFace = PackTempVoxelFace(saturate(Albedo), Norm, Emissive, true, true);
 	}
 	else
 	{
-		OutFace.AlbedoOpacity  = float4(0.0, 0.0, 0.0, 0.0);
-		OutFace.NormalEmissive = float4(kFaceNormals[f], 0.0);
-		OutFace.EmissivePad    = float4(0.0, 0.0, 0.0, 0.0);
+		OutFace = MakeEmptyTempVoxelFace(f);
 	}
 
 	RWTempBrickFaces[FaceFlat] = OutFace;
