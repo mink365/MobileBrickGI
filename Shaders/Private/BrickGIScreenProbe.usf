@@ -109,6 +109,7 @@ float4x4 ClipToPrevClip;        // Pack 4: Direct current-clip -> prev-clip repr
 float4x4 WorldToClip;
 float4x4 WorldToPrevClip;
 float4   ViewRectMinSize;       // xy = ViewRect.Min, zw = ViewRect.Size
+float4   PixelToNDCScaleBias;   // Pack 5: xy = (2/W, -2/H), zw = ((1-2*MinX)/W - 1, 1 - (1-2*MinY)/H) -> 1 FMA, 0 divs!
 float4   BufferSizeAndInvSize;  // xy = Texture extent, zw = 1 / extent
 float4   InvDeviceZToWorldZTransform;
 float3   CameraWorldPosCm;
@@ -119,6 +120,7 @@ uint     HasGBufferC;
 uint     HasScreenTrace;        // Spec 007/008: 1=Desktop current SceneColor, 2=Mobile TBDR PrevSceneColor
 uint     ScreenTraceQuality;    // Spec 011: 0=8-step 4.8m mobile fast, 1=16-step 10m + 2-step binary refinement
 uint     UseCompactTraceList;   // Spec 007: 1=compact DispatchIndirect over active (~25%) probes only
+uint     UseDirectTraceIndirect;// Pack 5: 1=GenReproj writes directly to PersistentTraceIndirectArgs[0..2] (0 Clear, 0 SetupPass!)
 uint     FrameIndex;
 uint     QuarterRate;
 uint     DebugViewMode;
@@ -241,6 +243,12 @@ float2 PixelPosToNDC(uint2 PixelPos)
 {
 	float2 ViewUV = (float2(PixelPos) + 0.5 - ViewRectMinSize.xy) / ViewRectMinSize.zw;
 	return float2(ViewUV.x * 2.0 - 1.0, 1.0 - ViewUV.y * 2.0);
+}
+
+// Pack 5: Zero-division 1-FMA pixel -> NDC transform
+float2 PixelPosToNDCFast(uint2 PixelPos)
+{
+	return float2(PixelPos) * PixelToNDCScaleBias.xy + PixelToNDCScaleBias.zw;
 }
 
 float3 ReconstructCamRelPosFromNDC(float2 NDC, float DeviceZ)
@@ -379,16 +387,17 @@ float3 DecodeSceneWorldNormal(uint2 PixelPos, float DeviceZ, float3 WorldPos)
 float3 DecodeSceneWorldNormalCamRel(uint2 PixelPos, float3 RelPos)
 {
 #if BRICKGI_NORMAL_DECODE_MODE == 1
-	float3 N = GBufferATex.Load(int3(PixelPos, 0)).rgb * 2.0 - 1.0;
-	float lenSq = dot(N, N);
-	return (lenSq > 1e-4) ? (N * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
+	bhalf3 N = bhalf3(GBufferATex.Load(int3(PixelPos, 0)).rgb) * bhalf(2.0) - bhalf(1.0);
+	bhalf lenSq = dot(N, N);
+	return float3((lenSq > bhalf(1e-4)) ? (N * rsqrt(lenSq)) : bhalf3(0.0, 0.0, 1.0));
 #elif BRICKGI_NORMAL_DECODE_MODE == 2
-	float2 Oct = GBufferATex.Load(int3(PixelPos, 0)).rg * 2.0 - 1.0;
-	float3 N = float3(Oct.x, Oct.y, 1.0 - abs(Oct.x) - abs(Oct.y));
-	float t = saturate(-N.z);
-	N.xy += float2(N.x >= 0.0 ? -t : t, N.y >= 0.0 ? -t : t);
-	float lenSq = dot(N, N);
-	return (lenSq > 1e-4) ? (N * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
+	// Pack 5: Native FP16 Mobile Deferred octahedral GBufferA decode (2x ALU throughput, 0.5x registers!)
+	bhalf2 Oct = bhalf2(GBufferATex.Load(int3(PixelPos, 0)).rg) * bhalf(2.0) - bhalf(1.0);
+	bhalf3 N = bhalf3(Oct.x, Oct.y, bhalf(1.0) - abs(Oct.x) - abs(Oct.y));
+	bhalf t = saturate(-N.z);
+	N.xy += bhalf2(N.x >= bhalf(0.0) ? -t : t, N.y >= bhalf(0.0) ? -t : t);
+	bhalf lenSq = dot(N, N);
+	return float3((lenSq > bhalf(1e-4)) ? (N * rsqrt(lenSq)) : bhalf3(0.0, 0.0, 1.0));
 #else
 	if (NormalDecodeMode == 1u)
 	{
@@ -406,6 +415,24 @@ float3 DecodeSceneWorldNormalCamRel(uint2 PixelPos, float3 RelPos)
 		if (lenSq > 1e-4) return N * rsqrt(lenSq);
 	}
 	return DecodeSceneWorldNormalFromDepthCamRel(PixelPos, RelPos);
+#endif
+}
+
+bhalf3 DecodeSceneWorldNormalCamRelHalf(uint2 PixelPos, float3 RelPos)
+{
+#if BRICKGI_NORMAL_DECODE_MODE == 1
+	bhalf3 N = bhalf3(GBufferATex.Load(int3(PixelPos, 0)).rgb) * bhalf(2.0) - bhalf(1.0);
+	bhalf lenSq = dot(N, N);
+	return (lenSq > bhalf(1e-4)) ? (N * rsqrt(lenSq)) : bhalf3(0.0, 0.0, 1.0);
+#elif BRICKGI_NORMAL_DECODE_MODE == 2
+	bhalf2 Oct = bhalf2(GBufferATex.Load(int3(PixelPos, 0)).rg) * bhalf(2.0) - bhalf(1.0);
+	bhalf3 N = bhalf3(Oct.x, Oct.y, bhalf(1.0) - abs(Oct.x) - abs(Oct.y));
+	bhalf t = saturate(-N.z);
+	N.xy += bhalf2(N.x >= bhalf(0.0) ? -t : t, N.y >= bhalf(0.0) ? -t : t);
+	bhalf lenSq = dot(N, N);
+	return (lenSq > bhalf(1e-4)) ? (N * rsqrt(lenSq)) : bhalf3(0.0, 0.0, 1.0);
+#else
+	return bhalf3(DecodeSceneWorldNormalCamRel(PixelPos, RelPos));
 #endif
 }
 
@@ -441,15 +468,21 @@ float3 ReadSceneAlbedo(uint2 PixelPos)
 }
 
 // Uniform hemisphere sampling (p(w) = 1 / (2*PI)) for unbiased zero-firefly L1 SH projection
-float3 SampleUniformHemisphere(float2 Xi, float3 N)
+float3 SampleUniformHemisphereWithBasis(float2 Xi, float3 N, float3 Tangent, float3 Bitangent)
 {
 	float CosTheta = saturate(Xi.x);
 	float SinTheta = sqrt(max(0.0, 1.0 - CosTheta * CosTheta));
 	float Phi = 6.2831853 * Xi.y;
-	float3 Up = (abs(N.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
-	float3 Tangent = normalize(cross(Up, N));
-	float3 Bitangent = cross(N, Tangent);
-	return normalize(Tangent * (cos(Phi) * SinTheta) + Bitangent * (sin(Phi) * SinTheta) + N * CosTheta);
+	float SinPhi, CosPhi;
+	sincos(Phi, SinPhi, CosPhi);
+	return Tangent * (CosPhi * SinTheta) + Bitangent * (SinPhi * SinTheta) + N * CosTheta;
+}
+
+float3 SampleUniformHemisphere(float2 Xi, float3 N)
+{
+	float3 Tangent, Bitangent;
+	BrickGIBuildTangentBasis(N, Tangent, Bitangent);
+	return SampleUniformHemisphereWithBasis(Xi, N, Tangent, Bitangent);
 }
 
 // Geomerics energy-conserving non-linear L1 SH irradiance reconstruction (zero negative ringing;
@@ -802,6 +835,12 @@ void GenerateAndReprojectScreenProbesCS(
 	{
 		GsGenTraceCount = 0u;
 		GsGenTraceBase  = 0u;
+		// Pack 5: Populate indirect dispatch Y=1, Z=1 once per frame when writing directly to PersistentTraceIndirectArgs!
+		if (UseDirectTraceIndirect != 0u && DispatchThreadId.x == 0u && DispatchThreadId.y == 0u)
+		{
+			RWActiveTraceCounter[1] = 1u;
+			RWActiveTraceCounter[2] = 1u;
+		}
 	}
 	GroupMemoryBarrierWithGroupSync();
 
@@ -831,7 +870,7 @@ void GenerateAndReprojectScreenProbesCS(
 		else
 		{
 			float  LinearDepth = ConvertDeviceZToLinear(DeviceZ);
-			float2 NDC         = PixelPosToNDC(PixelPos);
+			float2 NDC         = PixelPosToNDCFast(PixelPos);
 			float3 RelPos      = ReconstructCamRelPosFromNDC(NDC, DeviceZ);
 			float3 WorldNorm   = DecodeSceneWorldNormalCamRel(PixelPos, RelPos);
 
@@ -1404,8 +1443,7 @@ void TraceScreenProbesHDDACS(
 	uint  GroupIndex : SV_GroupIndex)
 {
 #if BRICKGI_TRACE_FAST_PATH
-	uint ActiveCount = min(ActiveTraceCounterSRV[0], MaxActiveTraceProbes);
-	if (GroupId.x >= ActiveCount)
+	if (GroupId.x >= MaxActiveTraceProbes)
 	{
 		return;
 	}
@@ -1523,11 +1561,14 @@ void TraceScreenProbesHDDACS(
 	float2 TemporalShift = BrickGIR2Sequence(FrameIndex + (ProbeHash & 63u));
 	float2 Jitter = frac(SpatialShift + TemporalShift);
 	float2 Xi = (float2(GroupThreadId.xy) + Jitter) * float2(1.0 / 8.0, 1.0 / float(BRICKGI_PROBE_THREADS_Y));
+	// Pack 5: Uniform tangent basis hoisted once for all 32/64 probe rays + hardware sincos()
+	float3 RayTangent, RayBitangent;
+	BrickGIBuildTangentBasis(WorldNorm, RayTangent, RayBitangent);
 #if BRICKGI_L1_SH || BRICKGI_OCTA || BRICKGI_UNIFORM
 	// Uniform (equal solid angle) hemisphere sampling: unbiased stratified estimate of L(w).
-	float3 RayDir = SampleUniformHemisphere(Xi, WorldNorm);
+	float3 RayDir = SampleUniformHemisphereWithBasis(Xi, WorldNorm, RayTangent, RayBitangent);
 #else
-	float3 RayDir = SampleCosineHemisphere(Xi, WorldNorm);
+	float3 RayDir = SampleCosineHemisphereWithBasis(Xi, WorldNorm, RayTangent, RayBitangent);
 #endif
 
 	// Spec 007/008: 8-step quadratic Extended-Range Screen-Space Trace (0.1m..4.8m):
@@ -1557,6 +1598,7 @@ void TraceScreenProbesHDDACS(
 		float  HitDist   = 0.0;
 		float  ScreenMaxDist = clamp(VoxelSizeCm * 19.0, 360.0, 480.0);
 
+		// Pack 5: keep [unroll] on 8-step fast-path ScreenTrace (A19 Pro Medium A/B proved [unroll] beats [loop] by ~0.015 ms on Config H)
 		[unroll]
 		for (uint st = 0u; st < 8u; ++st)
 		{
@@ -2558,6 +2600,12 @@ void FilterAndMipmapScreenProbesCS(
 	uint2 Local      = GroupThreadId.xy;
 	bool  bInBounds  = all(ProbeCoord < ProbeGridSize);
 
+	// Pack 5: Reset PersistentTraceIndirectArgs[0] = 0 for next frame (eliminates ClearBuffer + SetupIndirectArgsCS!)
+	if (ProbeCoord.x == 0u && ProbeCoord.y == 0u)
+	{
+		RWTraceIndirectArgs[0] = 0u;
+	}
+
 	uint2 CenterGeo = uint2(0u, 0u);
 #if BRICKGI_L1_SH
 	bhalf4 OutSH_Y      = bhalf4(0.0, 0.0, 0.0, 0.0);
@@ -2718,12 +2766,26 @@ void FilterAndMipmapScreenProbesCS(
 
 // ============================================================================
 // Pass 5+6 Fused: IntegrateScreenProbesCS + TemporalDenoise (2 UAVs: R11G11B10F + R16F)
-// Direct L1-cached probe loads + FP16 rational plane weights + 1-barrier GsCurGI variance clamp!
+// Pack 5: 9-thread 3x3 LDS probe preload + pre-unpack (-28.4x ProbeGeo/Irr/SH loads & rsqrt!)
+// + zero-div PixelToNDCScaleBias + native FP16 normal decode & temporal blend!
 // ============================================================================
-groupshared bhalf3 GsCurGI[8][8];
+#define BRICKGI_INTEGRATE_LDS_CACHE (!BRICKGI_OCTA && !BRICKGI_DEBUG_VIEW)
 
-bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, float LinearDepth, float3 RelPos, float3 WorldNorm)
+groupshared bhalf3 GsCurGI[8][8];
+#if BRICKGI_INTEGRATE_LDS_CACHE
+groupshared float3 GsProbeRelPos[9];
+groupshared bhalf4 GsProbeNormValid[9]; // xyz = PNormH, w = bValid ? 1.0 : 0.0
+#if BRICKGI_L1_SH
+groupshared bhalf4 GsProbeSH_Y[9];
+groupshared bhalf2 GsProbeSH_Chroma[9];
+#else
+groupshared bhalf3 GsProbeIrr[9];
+#endif
+#endif
+
+bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, int2 GroupCenterProbe, float LinearDepth, float3 RelPos, bhalf3 WorldNormH)
 {
+	float3 WorldNorm = float3(WorldNormH);
 #if BRICKGI_DEBUG_VIEW
 	// Debug view 2 / 5: Direct Voxel 6-Face Lighting / Normal visualization
 	if (DebugViewMode == 2u || DebugViewMode == 5u)
@@ -3034,7 +3096,7 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 	if (DebugViewMode != 6u)
 #endif
 	{
-		// Pack 4: 2x2 Bilinear 4-probe footprint + single 64-bit ProbeGeoTex load (-50% geo fetches) + rational FP16 weights!
+		// Pack 5: 3x3 LDS preloaded + pre-unpacked probes (-28.4x texture loads & rsqrt) + hoisted PixelPlaneD!
 		int2   BaseProbe      = int2(floor(ProbeCoordF));
 		bhalf2 FracP          = bhalf2(saturate(ProbeCoordF - float2(BaseProbe)));
 		bhalf4 SHAccum_Y      = bhalf4(0.0, 0.0, 0.0, 0.0);
@@ -3044,8 +3106,11 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 		uint2  HomeTile   = min(LocalFullPx >> SCREEN_PROBE_TILE_SHIFT, ProbeGridSize - 1u);
 		bhalf  HomeGeoW   = bhalf(0.0);
 #endif
-		bhalf3 WorldNormH = bhalf3(WorldNorm);
-		int2   MaxProbe   = int2(ProbeGridSize) - 1;
+		int2   MaxProbe    = int2(ProbeGridSize) - 1;
+		float  PixelPlaneD = dot(RelPos, WorldNorm);
+#if BRICKGI_INTEGRATE_LDS_CACHE
+		int2   BaseSlot    = clamp(BaseProbe - (GroupCenterProbe - int2(1, 1)), int2(0, 0), int2(1, 1));
+#endif
 
 		[unroll]
 		for (int dy = 0; dy <= 1; ++dy)
@@ -3053,6 +3118,31 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 			[unroll]
 			for (int dx = 0; dx <= 1; ++dx)
 			{
+				bhalf BilinW = ((dx == 0) ? (bhalf(1.0) - FracP.x) : FracP.x) * ((dy == 0) ? (bhalf(1.0) - FracP.y) : FracP.y);
+#if BRICKGI_INTEGRATE_LDS_CACHE
+				uint   Slot = uint((BaseSlot.y + dy) * 3 + (BaseSlot.x + dx));
+				bhalf4 NV   = GsProbeNormValid[Slot];
+				if (NV.w == bhalf(0.0))
+				{
+					continue;
+				}
+				float PlaneDist = abs(PixelPlaneD - dot(GsProbeRelPos[Slot], WorldNorm));
+				bhalf PlaneW    = BrickGIFastExp2NegHalf(bhalf(PlaneDist * InvPlaneScale));
+				bhalf NormDot   = saturate(dot(WorldNormH, NV.xyz));
+				bhalf NormW     = NormDot * NormDot;
+				bhalf GeoW      = PlaneW * NormW;
+#if BRICKGI_ADAPTIVE_PROBES
+				if (Slot == 4u)
+				{
+					HomeGeoW = GeoW;
+				}
+#endif
+				bhalf W = (BilinW + bhalf(0.005)) * GeoW;
+				W = (W > bhalf(1e-4)) ? W : bhalf(0.0);
+				SHAccum_Y      += GsProbeSH_Y[Slot] * W;
+				SHAccum_Chroma += GsProbeSH_Chroma[Slot] * W;
+				WeightSum      += W;
+#else
 				int2  PC  = clamp(BaseProbe + int2(dx, dy), int2(0, 0), MaxProbe);
 				uint2 Geo = ProbeGeoTex.Load(int3(PC, 0));
 				if (!IsProbeGeoValid(Geo))
@@ -3062,8 +3152,7 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 				float3 PRel; bhalf3 PNormH;
 				UnpackProbeGeo(Geo, PRel, PNormH);
 
-				bhalf BilinW    = ((dx == 0) ? (bhalf(1.0) - FracP.x) : FracP.x) * ((dy == 0) ? (bhalf(1.0) - FracP.y) : FracP.y);
-				float PlaneDist = abs(dot(RelPos - PRel, WorldNorm));
+				float PlaneDist = abs(PixelPlaneD - dot(PRel, WorldNorm));
 				bhalf PlaneW    = BrickGIFastExp2NegHalf(bhalf(PlaneDist * InvPlaneScale));
 				bhalf NormDot   = saturate(dot(WorldNormH, PNormH));
 				bhalf NormW     = NormDot * NormDot;
@@ -3082,6 +3171,7 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 					SHAccum_Chroma += bhalf2(ProbeSH_ChromaTex.Load(int3(PC, 0))) * W;
 					WeightSum += W;
 				}
+#endif
 			}
 		}
 
@@ -3102,7 +3192,7 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 				{
 					float3 PRel; bhalf3 PNormH;
 					UnpackProbeGeo(Geo, PRel, PNormH);
-					float PlaneDist = abs(dot(RelPos - PRel, WorldNorm));
+					float PlaneDist = abs(PixelPlaneD - dot(PRel, WorldNorm));
 					bhalf PlaneW    = BrickGIFastExp2NegHalf(bhalf(PlaneDist * InvPlaneScale));
 					bhalf NormDot   = saturate(dot(WorldNormH, PNormH));
 					uint  PackedPx  = AdaptiveProbeScreenPosSRV[AdaptIdx];
@@ -3124,6 +3214,26 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 		[branch]
 		if (WeightSum < bhalf(1e-3))
 		{
+#if BRICKGI_INTEGRATE_LDS_CACHE
+			const uint RescueSlots[4] = { 3u, 5u, 1u, 7u };
+			[unroll]
+			for (int r = 0; r < 4; ++r)
+			{
+				uint   Slot = RescueSlots[r];
+				bhalf4 NV   = GsProbeNormValid[Slot];
+				if (NV.w != bhalf(0.0))
+				{
+					float PlaneDist = abs(PixelPlaneD - dot(GsProbeRelPos[Slot], WorldNorm));
+					bhalf PlaneW    = BrickGIFastExp2NegHalf(bhalf(PlaneDist * InvPlaneScale));
+					bhalf NormDot   = saturate(dot(WorldNormH, NV.xyz));
+					bhalf W         = PlaneW * NormDot * NormDot;
+					W = (W > bhalf(1e-4)) ? W : bhalf(0.0);
+					SHAccum_Y      += GsProbeSH_Y[Slot] * W;
+					SHAccum_Chroma += GsProbeSH_Chroma[Slot] * W;
+					WeightSum      += W;
+				}
+			}
+#else
 			const int2 RescueOff[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
 			[unroll]
 			for (int r = 0; r < 4; ++r)
@@ -3134,7 +3244,7 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 				{
 					float3 PRel; bhalf3 PNormH;
 					UnpackProbeGeo(Geo, PRel, PNormH);
-					float PlaneDist = abs(dot(RelPos - PRel, WorldNorm));
+					float PlaneDist = abs(PixelPlaneD - dot(PRel, WorldNorm));
 					bhalf PlaneW    = BrickGIFastExp2NegHalf(bhalf(PlaneDist * InvPlaneScale));
 					bhalf NormDot   = saturate(dot(WorldNormH, PNormH));
 					bhalf W         = PlaneW * NormDot * NormDot;
@@ -3146,6 +3256,7 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 					}
 				}
 			}
+#endif
 		}
 
 		bhalf3 FinalIrr;
@@ -3176,17 +3287,20 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 #endif
 
 #if (!BRICKGI_L1_SH && !BRICKGI_OCTA) || BRICKGI_DEBUG_VIEW
-	// Pack 4: 2x2 Bilinear 4-probe footprint + single 64-bit ProbeGeoTex load (-50% geo fetches) + rational FP16 weights!
-	int2   BaseProbe  = int2(floor(ProbeCoordF));
-	bhalf2 FracP      = bhalf2(saturate(ProbeCoordF - float2(BaseProbe)));
-	bhalf3 IrrAccum   = bhalf3(0.0, 0.0, 0.0);
-	bhalf  WeightSum  = bhalf(0.0);
+	// Pack 5: 3x3 LDS preloaded + pre-unpacked probes (-28.4x texture loads & rsqrt) + hoisted PixelPlaneD!
+	int2   BaseProbe   = int2(floor(ProbeCoordF));
+	bhalf2 FracP       = bhalf2(saturate(ProbeCoordF - float2(BaseProbe)));
+	bhalf3 IrrAccum    = bhalf3(0.0, 0.0, 0.0);
+	bhalf  WeightSum   = bhalf(0.0);
 #if BRICKGI_ADAPTIVE_PROBES
-	uint2  HomeTile   = min(LocalFullPx >> SCREEN_PROBE_TILE_SHIFT, ProbeGridSize - 1u);
-	bhalf  HomeGeoW   = bhalf(0.0);
+	uint2  HomeTile    = min(LocalFullPx >> SCREEN_PROBE_TILE_SHIFT, ProbeGridSize - 1u);
+	bhalf  HomeGeoW    = bhalf(0.0);
 #endif
-	bhalf3 WorldNormH = bhalf3(WorldNorm);
-	int2   MaxProbe   = int2(ProbeGridSize) - 1;
+	int2   MaxProbe    = int2(ProbeGridSize) - 1;
+	float  PixelPlaneD = dot(RelPos, WorldNorm);
+#if BRICKGI_INTEGRATE_LDS_CACHE
+	int2   BaseSlot    = clamp(BaseProbe - (GroupCenterProbe - int2(1, 1)), int2(0, 0), int2(1, 1));
+#endif
 
 	[unroll]
 	for (int dy = 0; dy <= 1; ++dy)
@@ -3194,6 +3308,31 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 		[unroll]
 		for (int dx = 0; dx <= 1; ++dx)
 		{
+			bhalf BilinW = ((dx == 0) ? (bhalf(1.0) - FracP.x) : FracP.x) * ((dy == 0) ? (bhalf(1.0) - FracP.y) : FracP.y);
+#if BRICKGI_INTEGRATE_LDS_CACHE
+			uint   Slot = uint((BaseSlot.y + dy) * 3 + (BaseSlot.x + dx));
+			bhalf4 NV   = GsProbeNormValid[Slot];
+			if (NV.w == bhalf(0.0))
+			{
+				continue;
+			}
+			float PlaneDist = abs(PixelPlaneD - dot(GsProbeRelPos[Slot], WorldNorm));
+			bhalf PlaneW    = BrickGIFastExp2NegHalf(bhalf(PlaneDist * InvPlaneScale));
+			bhalf nd        = saturate(dot(WorldNormH, NV.xyz));
+			bhalf nd2       = nd * nd;
+			bhalf NormW     = nd2 * nd2 * nd2;
+			bhalf GeoW      = PlaneW * NormW;
+#if BRICKGI_ADAPTIVE_PROBES
+			if (Slot == 4u)
+			{
+				HomeGeoW = GeoW;
+			}
+#endif
+			bhalf W = (BilinW + bhalf(0.005)) * GeoW;
+			W = (W > bhalf(1e-4)) ? W : bhalf(0.0);
+			IrrAccum  += GsProbeIrr[Slot] * W;
+			WeightSum += W;
+#else
 			int2  PC  = clamp(BaseProbe + int2(dx, dy), int2(0, 0), MaxProbe);
 			uint2 Geo = ProbeGeoTex.Load(int3(PC, 0));
 			if (!IsProbeGeoValid(Geo))
@@ -3203,8 +3342,7 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 			float3 PRel; bhalf3 PNormH;
 			UnpackProbeGeo(Geo, PRel, PNormH);
 
-			bhalf BilinW    = ((dx == 0) ? (bhalf(1.0) - FracP.x) : FracP.x) * ((dy == 0) ? (bhalf(1.0) - FracP.y) : FracP.y);
-			float PlaneDist = abs(dot(RelPos - PRel, WorldNorm));
+			float PlaneDist = abs(PixelPlaneD - dot(PRel, WorldNorm));
 			bhalf PlaneW    = BrickGIFastExp2NegHalf(bhalf(PlaneDist * InvPlaneScale));
 			bhalf nd        = saturate(dot(WorldNormH, PNormH));
 			bhalf nd2       = nd * nd;
@@ -3223,6 +3361,7 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 				IrrAccum  += bhalf3(ProbeIrradianceTex.Load(int3(PC, 0))) * W;
 				WeightSum += W;
 			}
+#endif
 		}
 	}
 
@@ -3243,7 +3382,7 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 			{
 				float3 PRel; bhalf3 PNormH;
 				UnpackProbeGeo(Geo, PRel, PNormH);
-				float PlaneDist = abs(dot(RelPos - PRel, WorldNorm));
+				float PlaneDist = abs(PixelPlaneD - dot(PRel, WorldNorm));
 				bhalf PlaneW    = BrickGIFastExp2NegHalf(bhalf(PlaneDist * InvPlaneScale));
 				bhalf nd        = saturate(dot(WorldNormH, PNormH));
 				bhalf nd2       = nd * nd;
@@ -3265,6 +3404,26 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 	[branch]
 	if (WeightSum < bhalf(1e-3))
 	{
+#if BRICKGI_INTEGRATE_LDS_CACHE
+		const uint RescueSlots[4] = { 3u, 5u, 1u, 7u };
+		[unroll]
+		for (int r = 0; r < 4; ++r)
+		{
+			uint   Slot = RescueSlots[r];
+			bhalf4 NV   = GsProbeNormValid[Slot];
+			if (NV.w != bhalf(0.0))
+			{
+				float PlaneDist = abs(PixelPlaneD - dot(GsProbeRelPos[Slot], WorldNorm));
+				bhalf PlaneW    = BrickGIFastExp2NegHalf(bhalf(PlaneDist * InvPlaneScale));
+				bhalf nd        = saturate(dot(WorldNormH, NV.xyz));
+				bhalf nd2       = nd * nd;
+				bhalf W         = PlaneW * (nd2 * nd2 * nd2);
+				W = (W > bhalf(1e-4)) ? W : bhalf(0.0);
+				IrrAccum  += GsProbeIrr[Slot] * W;
+				WeightSum += W;
+			}
+		}
+#else
 		const int2 RescueOff[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
 		[unroll]
 		for (int r = 0; r < 4; ++r)
@@ -3275,7 +3434,7 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 			{
 				float3 PRel; bhalf3 PNormH;
 				UnpackProbeGeo(Geo, PRel, PNormH);
-				float PlaneDist = abs(dot(RelPos - PRel, WorldNorm));
+				float PlaneDist = abs(PixelPlaneD - dot(PRel, WorldNorm));
 				bhalf PlaneW    = BrickGIFastExp2NegHalf(bhalf(PlaneDist * InvPlaneScale));
 				bhalf nd        = saturate(dot(WorldNormH, PNormH));
 				bhalf nd2       = nd * nd;
@@ -3287,6 +3446,7 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 				}
 			}
 		}
+#endif
 	}
 
 	[branch]
@@ -3314,8 +3474,48 @@ bhalf3 EvaluateScreenProbeGI(uint2 GIPx, uint2 LocalFullPx, uint2 PixelPos, floa
 [numthreads(8, 8, 1)]
 void IntegrateScreenProbesCS(
 	uint3 DispatchThreadId : SV_DispatchThreadID,
-	uint3 GroupThreadId : SV_GroupThreadID)
+	uint3 GroupId : SV_GroupID,
+	uint3 GroupThreadId : SV_GroupThreadID,
+	uint  GroupIndex : SV_GroupIndex)
 {
+	int2 GroupCenterProbe = int2(GroupId.xy >> (1u - HalfResShift));
+
+#if BRICKGI_INTEGRATE_LDS_CACHE
+	// Pack 5: First 9 threads cooperatively preload & unpack the exact 3x3 probe neighborhood (252B-288B LDS)!
+	if (GroupIndex < 9u)
+	{
+		uint ly = (GroupIndex >= 6u) ? 2u : ((GroupIndex >= 3u) ? 1u : 0u);
+		uint lx = GroupIndex - ly * 3u;
+		int2 PC = clamp(GroupCenterProbe + int2(int(lx) - 1, int(ly) - 1), int2(0, 0), int2(ProbeGridSize) - 1);
+		uint2 Geo = ProbeGeoTex.Load(int3(PC, 0));
+		if (IsProbeGeoValid(Geo))
+		{
+			float3 PRel; bhalf3 PNormH;
+			UnpackProbeGeo(Geo, PRel, PNormH);
+			GsProbeRelPos[GroupIndex]    = PRel;
+			GsProbeNormValid[GroupIndex] = bhalf4(PNormH, bhalf(1.0));
+#if BRICKGI_L1_SH
+			GsProbeSH_Y[GroupIndex]      = bhalf4(ProbeSH_YTex.Load(int3(PC, 0)));
+			GsProbeSH_Chroma[GroupIndex] = bhalf2(ProbeSH_ChromaTex.Load(int3(PC, 0)));
+#else
+			GsProbeIrr[GroupIndex]       = bhalf3(ProbeIrradianceTex.Load(int3(PC, 0)));
+#endif
+		}
+		else
+		{
+			GsProbeRelPos[GroupIndex]    = float3(0.0, 0.0, 0.0);
+			GsProbeNormValid[GroupIndex] = bhalf4(0.0, 0.0, 1.0, 0.0);
+#if BRICKGI_L1_SH
+			GsProbeSH_Y[GroupIndex]      = bhalf4(0.0, 0.0, 0.0, 0.0);
+			GsProbeSH_Chroma[GroupIndex] = bhalf2(0.0, 0.0);
+#else
+			GsProbeIrr[GroupIndex]       = bhalf3(0.0, 0.0, 0.0);
+#endif
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+#endif
+
 	uint2 GIPx          = DispatchThreadId.xy;
 	bool  bInBounds     = all(GIPx < GIMapSize);
 	uint2 ViewSize      = uint2(ViewRectMinSize.zw);
@@ -3329,11 +3529,11 @@ void IntegrateScreenProbesCS(
 
 	if (bValidSurface)
 	{
-		ClampedDepth     = min(ConvertDeviceZToLinear(DeviceZ), 65000.0);
-		float2 NDC       = PixelPosToNDC(PixelPos);
-		float3 RelPos    = ReconstructCamRelPosFromNDC(NDC, DeviceZ);
-		float3 WorldNorm = DecodeSceneWorldNormalCamRel(PixelPos, RelPos);
-		CurGI            = EvaluateScreenProbeGI(GIPx, LocalFullPx, PixelPos, ClampedDepth, RelPos, WorldNorm);
+		ClampedDepth       = min(ConvertDeviceZToLinear(DeviceZ), 65000.0);
+		float2 NDC         = PixelPosToNDCFast(PixelPos);
+		float3 RelPos      = ReconstructCamRelPosFromNDC(NDC, DeviceZ);
+		bhalf3 WorldNormH  = DecodeSceneWorldNormalCamRelHalf(PixelPos, RelPos);
+		CurGI              = EvaluateScreenProbeGI(GIPx, LocalFullPx, PixelPos, GroupCenterProbe, ClampedDepth, RelPos, WorldNormH);
 	}
 
 	GsCurGI[GroupThreadId.x][GroupThreadId.y] = CurGI;
@@ -3355,8 +3555,8 @@ void IntegrateScreenProbesCS(
 		return;
 	}
 
-	// Pack 4: Direct ClipToPrevClip reprojection from (NDC, DeviceZ) -> ZERO float3 WorldPos held across Evaluate & barrier!
-	float2 PostNDC  = PixelPosToNDC(PixelPos);
+	// Pack 5: Zero-div 1-FMA PixelPosToNDCFast + ClipToPrevClip (ZERO float3 WorldPos held across Evaluate & barrier!)
+	float2 PostNDC  = PixelPosToNDCFast(PixelPos);
 	float4 PrevClip = mul(float4(PostNDC, DeviceZ, 1.0), ClipToPrevClip);
 	bhalf3 FinalGI  = CurGI;
 
@@ -3396,12 +3596,13 @@ void IntegrateScreenProbesCS(
 				bhalf3 StdDev      = sqrt(max(M2 * InvCount - Mean * Mean, bhalf3(0.0, 0.0, 0.0)));
 				bhalf3 Margin      = max(StdDev * bhalf(2.0), Mean * bhalf(0.35) + bhalf(0.03));
 				bhalf3 ClampedHist = clamp(PrevColor, max(Mean - Margin, bhalf3(0.0, 0.0, 0.0)), Mean + Margin);
-				// Variance-safe Dynamic GI Reactivity: preserves smooth temporal integration under 32-ray mobile probes
-				float CurLum   = dot(float3(CurGI),       float3(0.2126, 0.7152, 0.0722));
-				float PrevLum  = dot(float3(ClampedHist), float3(0.2126, 0.7152, 0.0722));
-				float PxDiff   = abs(CurLum - PrevLum) * rcp(max(max(CurLum, PrevLum), 0.05));
-				float EffAlpha = lerp(saturate(TemporalAlpha), 0.30, smoothstep(0.45, 1.05, PxDiff));
-				FinalGI = lerp(ClampedHist, CurGI, bhalf(EffAlpha));
+				// Pack 5: Native FP16 temporal reactivity blend (zero FP16->FP32->FP16 round-trips!)
+				const bhalf3 LumW = bhalf3(0.2126, 0.7152, 0.0722);
+				bhalf CurLum   = dot(CurGI,       LumW);
+				bhalf PrevLum  = dot(ClampedHist, LumW);
+				bhalf PxDiff   = abs(CurLum - PrevLum) * rcp(max(max(CurLum, PrevLum), bhalf(0.05)));
+				bhalf EffAlpha = lerp(bhalf(saturate(TemporalAlpha)), bhalf(0.30), smoothstep(bhalf(0.45), bhalf(1.05), PxDiff));
+				FinalGI = lerp(ClampedHist, CurGI, EffAlpha);
 			}
 		}
 	}

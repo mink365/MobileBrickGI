@@ -55,17 +55,18 @@ void BrickPrepareCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		RWBrickPageTableTex[uint2((AtlasBias.x << 5u) + p, AtlasBias.y)] = CompactPage;
 	}
 
-	// Clear this brick's 64-bit VoxelGroup mask (legacy only) & 8x64-bit VoxelRT leaf masks before refilling
+	// Clear legacy 64-bit VoxelGroup mask & VoxelBitMask ONLY when HDDAOpt=0;
+	// Pack 5: in production (HDDAOpt=1), BrickVisFaceCompactCS unconditionally overwrites all 8 RWBrickVoxelBitMask sub-blocks!
 	if (WriteLegacyMasks != 0u)
 	{
 		RWBrickBitMask[uint2(AtlasBias.x, AtlasBias.y * 2u)]      = 0u;
 		RWBrickBitMask[uint2(AtlasBias.x, AtlasBias.y * 2u + 1u)] = 0u;
-	}
-	[unroll]
-	for (uint sb = 0u; sb < 8u; ++sb)
-	{
-		uint SubX = (AtlasBias.x << 3u) + sb;
-		RWBrickVoxelBitMask[uint2(SubX, AtlasBias.y)] = uint2(0u, 0u);
+		[unroll]
+		for (uint sb = 0u; sb < 8u; ++sb)
+		{
+			uint SubX = (AtlasBias.x << 3u) + sb;
+			RWBrickVoxelBitMask[uint2(SubX, AtlasBias.y)] = uint2(0u, 0u);
+		}
 	}
 
 	// Set bit in 64-bit BrickGroupBitMask ByteAddressBuffer

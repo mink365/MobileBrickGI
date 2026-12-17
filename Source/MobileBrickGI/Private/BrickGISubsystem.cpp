@@ -167,6 +167,10 @@ TAutoConsoleVariable<int32> CVarBrickGIQualityTier(
 	TEXT("r.BrickGI.QualityTier"), -1,
 	TEXT("Spec 011 one-switch scalability preset: -1=Manual CVars (default), 0=Mobile Low/Mid 60FPS, 1=Mobile High/Flagship, 2=PC/Ultra (+10m ScreenTrace + SpecularGI)."), ECVF_Default);
 
+TAutoConsoleVariable<int32> CVarBrickGIPoolPreset(
+	TEXT("r.BrickGI.PoolPreset"), 0,
+	TEXT("Pack 5 scalable GPU pool VRAM preset: 0=Standard (4096 bricks, 1024x1024 VisFaces = 15.56 MB core), 1=Mobile Low (2048 bricks, 1024x512 VisFaces = 8.31 MB core, saves -7.25 MB VRAM)."), ECVF_RenderThreadSafe);
+
 void UBrickGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
@@ -218,8 +222,12 @@ TStatId UBrickGISubsystem::GetStatId() const
 
 void UBrickGISubsystem::ResetBrickScene()
 {
-	BrickAllocator.Reset();
-	VisFacesAllocator.Reset();
+	const int32 PoolPreset = FMath::Clamp(CVarBrickGIPoolPreset.GetValueOnGameThread(), 0, 1);
+	LastPoolPreset = PoolPreset;
+	const int32 AtlasBricksY = (PoolPreset == 1) ? (BrickGIConstants::MappingAtlasBricksY / 2) : BrickGIConstants::MappingAtlasBricksY;
+	const int32 VisPagesY    = (PoolPreset == 1) ? (BrickGIConstants::VisFacePagesPerAxis / 2) : BrickGIConstants::VisFacePagesPerAxis;
+	BrickAllocator.Reset(AtlasBricksY);
+	VisFacesAllocator.Reset(VisPagesY);
 	BricksTable.Empty();
 	ActiveBrickKeys.Empty();
 	CandidateBricks.Empty();
@@ -966,12 +974,15 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 
 	const float CurrentVoxelSize = FMath::Max(10.0f, CVarBrickGIVoxelSizeCm.GetValueOnGameThread());
 	const bool bUseHwVox = (CVarBrickGIHwVoxelize.GetValueOnGameThread() != 0);
+	const int32 CurrentPoolPreset = FMath::Clamp(CVarBrickGIPoolPreset.GetValueOnGameThread(), 0, 1);
 	if (!FMath::IsNearlyEqual(CurrentVoxelSize, LastVoxelSizeCm) ||
 		bUseHwVox != bLastHwVoxelize ||
+		CurrentPoolPreset != LastPoolPreset ||
 		CVarBrickGIForceReset.GetValueOnGameThread() != 0)
 	{
 		LastVoxelSizeCm = CurrentVoxelSize;
 		bLastHwVoxelize = bUseHwVox;
+		LastPoolPreset = CurrentPoolPreset;
 		CVarBrickGIForceReset->Set(0, ECVF_SetByCode);
 		ResetBrickScene();
 	}

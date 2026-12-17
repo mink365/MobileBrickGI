@@ -14,10 +14,12 @@ public:
 		Reset();
 	}
 
-	void Reset()
+	void Reset(int32 InAtlasBricksY = BrickGIConstants::MappingAtlasBricksY)
 	{
-		FreeSlots.Reset(BrickGIConstants::MaxActiveBricks);
-		for (int32 y = BrickGIConstants::MappingAtlasBricksY - 1; y >= 0; --y)
+		AtlasBricksY = FMath::Clamp(InAtlasBricksY, 1, BrickGIConstants::MappingAtlasBricksY);
+		MaxBricks = BrickGIConstants::MappingAtlasBricksX * AtlasBricksY;
+		FreeSlots.Reset(MaxBricks);
+		for (int32 y = AtlasBricksY - 1; y >= 0; --y)
 		{
 			for (int32 x = BrickGIConstants::MappingAtlasBricksX - 1; x >= 0; --x)
 			{
@@ -44,10 +46,13 @@ public:
 		}
 	}
 
-	int32 GetAllocatedCount() const { return BrickGIConstants::MaxActiveBricks - FreeSlots.Num(); }
+	int32 GetAllocatedCount() const { return MaxBricks - FreeSlots.Num(); }
 	int32 GetFreeCount() const { return FreeSlots.Num(); }
+	int32 GetCapacity() const { return MaxBricks; }
 
 private:
+	int32 AtlasBricksY = BrickGIConstants::MappingAtlasBricksY;
+	int32 MaxBricks = BrickGIConstants::MaxActiveBricks;
 	TArray<FIntPoint> FreeSlots;
 };
 
@@ -62,10 +67,12 @@ public:
 		Reset();
 	}
 
-	void Reset()
+	void Reset(int32 InPagesY = BrickGIConstants::VisFacePagesPerAxis)
 	{
-		FreePages.Reset(BrickGIConstants::MaxVisFacePages);
-		for (int32 y = BrickGIConstants::VisFacePagesPerAxis - 1; y >= 0; --y)
+		PagesY = FMath::Clamp(InPagesY, 1, BrickGIConstants::VisFacePagesPerAxis);
+		MaxPages = BrickGIConstants::VisFacePagesPerAxis * PagesY;
+		FreePages.Reset(MaxPages);
+		for (int32 y = PagesY - 1; y >= 0; --y)
 		{
 			for (int32 x = BrickGIConstants::VisFacePagesPerAxis - 1; x >= 0; --x)
 			{
@@ -96,10 +103,13 @@ public:
 		}
 	}
 
-	int32 GetAllocatedCount() const { return BrickGIConstants::MaxVisFacePages - FreePages.Num(); }
+	int32 GetAllocatedCount() const { return MaxPages - FreePages.Num(); }
 	int32 GetFreeCount() const { return FreePages.Num(); }
+	int32 GetCapacity() const { return MaxPages; }
 
 private:
+	int32 PagesY = BrickGIConstants::VisFacePagesPerAxis;
+	int32 MaxPages = BrickGIConstants::MaxVisFacePages;
 	TArray<uint32> FreePages;
 };
 

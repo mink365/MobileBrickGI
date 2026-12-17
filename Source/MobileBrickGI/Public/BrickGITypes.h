@@ -173,3 +173,4 @@ extern TAutoConsoleVariable<int32> CVarBrickGISpecularGI;
 extern TAutoConsoleVariable<float> CVarBrickGISpecularIntensity;
 extern TAutoConsoleVariable<float> CVarBrickGISpecularMaxRoughness;
 extern TAutoConsoleVariable<int32> CVarBrickGIQualityTier;
+extern TAutoConsoleVariable<int32> CVarBrickGIPoolPreset;

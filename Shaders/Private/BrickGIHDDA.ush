@@ -171,22 +171,23 @@ void AdvanceHDDACellShift(
 {
 	uint3  NextBoundU = ((VoxelU >> CellShift) + StepPos) << CellShift;
 	float3 TMax       = (float3(NextBoundU) - OriginV) * InvDir;
+	float  TMin       = min(TMax.x, min(TMax.y, TMax.z));
+	T = max(T + 0.005, TMin + 0.002);
+	OutStepAxis = (TMax.x <= TMax.y && TMax.x <= TMax.z) ? 0u : ((TMax.y <= TMax.z) ? 1u : 2u);
+}
 
-	if (TMax.x <= TMax.y && TMax.x <= TMax.z)
-	{
-		T = max(T + 0.005, TMax.x + 0.002);
-		OutStepAxis = 0u;
-	}
-	else if (TMax.y <= TMax.z)
-	{
-		T = max(T + 0.005, TMax.y + 0.002);
-		OutStepAxis = 1u;
-	}
-	else
-	{
-		T = max(T + 0.005, TMax.z + 0.002);
-		OutStepAxis = 2u;
-	}
+// Pack 5: Axis-free 2-fmin cell advance for AnyHit shadow rays (zero OutStepAxis register/select overhead!)
+void AdvanceHDDACellShiftNoAxis(
+	uint3  VoxelU,
+	float3 OriginV,
+	float3 InvDir,
+	uint3  StepPos,
+	uint   CellShift,
+	inout float T)
+{
+	uint3  NextBoundU = ((VoxelU >> CellShift) + StepPos) << CellShift;
+	float3 TMax       = (float3(NextBoundU) - OriginV) * InvDir;
+	T = max(T + 0.005, min(TMax.x, min(TMax.y, TMax.z)) + 0.002);
 }
 
 FBrickGIHit TraceBrickHDDA(
@@ -543,7 +544,6 @@ bool TraceBrickHDDA_AnyHit(
 	}
 
 	float T = tEnter + 0.002;
-	uint DummyAxis = 0u;
 
 #if BRICKGI_VOXELRT_HDDA
 	uint3 StepPos = uint3(
@@ -647,10 +647,11 @@ bool TraceBrickHDDA_AnyHit(
 			}
 		}
 
-		AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, StepShift, T, DummyAxis);
+		AdvanceHDDACellShiftNoAxis(VoxelU, OriginV, InvDir, StepPos, StepShift, T);
 	}
 	return false;
 #else
+	uint DummyAxis = 0u;
 	[loop]
 	for (uint Step = 0u; Step < MaxSteps && T < tExit; ++Step)
 	{

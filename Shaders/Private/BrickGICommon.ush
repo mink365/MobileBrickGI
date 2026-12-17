@@ -466,15 +466,26 @@ float2 BrickGIR2Sequence(uint Index)
 	return frac(float2(0.7548776662466927, 0.5698402909980532) * float(Index & 1023u));
 }
 
-float3 SampleCosineHemisphere(float2 Xi, float3 N)
+void BrickGIBuildTangentBasis(float3 N, out float3 Tangent, out float3 Bitangent)
+{
+	float3 Up = (abs(N.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+	Tangent   = normalize(cross(Up, N));
+	Bitangent = cross(N, Tangent);
+}
+
+float3 SampleCosineHemisphereWithBasis(float2 Xi, float3 N, float3 Tangent, float3 Bitangent)
 {
 	float Phi = 6.28318530718 * Xi.x;
+	float SinPhi, CosPhi;
+	sincos(Phi, SinPhi, CosPhi);
 	float CosTheta = sqrt(saturate(1.0 - Xi.y));
 	float SinTheta = sqrt(saturate(Xi.y));
+	return Tangent * (CosPhi * SinTheta) + Bitangent * (SinPhi * SinTheta) + N * CosTheta;
+}
 
-	float3 H = float3(cos(Phi) * SinTheta, sin(Phi) * SinTheta, CosTheta);
-	float3 Up = abs(N.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
-	float3 Tangent = normalize(cross(Up, N));
-	float3 Bitangent = cross(N, Tangent);
-	return normalize(Tangent * H.x + Bitangent * H.y + N * H.z);
+float3 SampleCosineHemisphere(float2 Xi, float3 N)
+{
+	float3 Tangent, Bitangent;
+	BrickGIBuildTangentBasis(N, Tangent, Bitangent);
+	return SampleCosineHemisphereWithBasis(Xi, N, Tangent, Bitangent);
 }

@@ -88,6 +88,7 @@ private:
 	bool bPendingFullReset = true;
 	bool bLastHwVoxelize = false;
 	int32 LastQualityTier = -1;
+	int32 LastPoolPreset = 0;
 	uint64 FrameCounter = 0;
 	float LastVoxelSizeCm = 50.0f;
 

@@ -69,6 +69,7 @@ struct FBrickGIGPUPool
 	TRefCountPtr<IPooledRenderTarget> BrickVisFacesNormal;      // 1024x1024 R16_UINT        (2 MB, Oct8-8 -> saves -2.000 MB!)
 	TRefCountPtr<IPooledRenderTarget> BrickVisFacesLighting;    // 1024x1024 FloatR11G11B10  (4 MB)
 	TRefCountPtr<FRDGPooledBuffer>    ZeroUintBuffer;           // 4-byte persistent zero SRV (avoids per-frame clear pass)
+	TRefCountPtr<FRDGPooledBuffer>    PersistentTraceIndirectArgs; // Pack 5: 12B persistent DispatchIndirect args (0 Clear, 0 SetupPass!)
 
 	// Per-view isolated temporal history (prevents Editor thumbnails / secondary views from wiping main viewport history!)
 	TMap<const void*, FBrickGIViewHistory> ViewHistories;
@@ -78,6 +79,7 @@ struct FBrickGIGPUPool
 	FBrickGIMemoryStats MemoryStats;
 	bool bInitialized = false;
 	bool bHasLegacyHDDA = false;
+	int32 LastPoolPreset = 0;
 
 	void ReleaseAllHistories()
 	{
@@ -101,9 +103,11 @@ struct FBrickGIGPUPool
 		BrickVisFacesNormal.SafeRelease();
 		BrickVisFacesLighting.SafeRelease();
 		ZeroUintBuffer.SafeRelease();
+		PersistentTraceIndirectArgs.SafeRelease();
 		ReleaseAllHistories();
 		bInitialized = false;
 		bHasLegacyHDDA = false;
+		LastPoolPreset = 0;
 	}
 };
 
@@ -218,9 +222,10 @@ private:
 		FRDGTextureRef VisFacesNormal = nullptr;
 		FRDGTextureRef VisFacesLighting = nullptr;
 		FRDGBufferRef  ZeroUintBuffer = nullptr;
+		FRDGBufferRef  PersistentTraceIndirectArgs = nullptr;
 	};
 
-	FPoolRDGTextures AcquirePoolTextures(FRDGBuilder& GraphBuilder, bool bForceClear, bool bNeedLegacyHDDA);
+	FPoolRDGTextures AcquirePoolTextures(FRDGBuilder& GraphBuilder, bool bForceClear, bool bNeedLegacyHDDA, int32 PoolPreset);
 
 	mutable FCriticalSection DataLock;
 	TMap<const UWorld*, TSharedPtr<FBrickGIFrameUpload>> WorldUploads;

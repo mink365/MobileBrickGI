@@ -1,6 +1,10 @@
 #include "/Engine/Public/Platform.ush"
 #include "BrickGIHDDA.ush"
 
+#ifndef BRICKGI_DIRECT_WRITE_ATLAS
+#define BRICKGI_DIRECT_WRITE_ATLAS 0
+#endif
+
 // ============================================================================
 // BrickDirectLighting.usf (SIGGRAPH 2024 p.16-17):
 // 1. BrickCompactLightingFacesCS: Compacts all valid visible faces of k bricks
@@ -29,6 +33,7 @@ RWStructuredBuffer<FLightingFaceItem> RWLightingFaces;
 RWBuffer<uint>    RWLightingFaceCounter;
 RWBuffer<uint>    RWIndirectDispatchArgs;
 RWStructuredBuffer<uint2> RWLightingDirectOut;
+RWTexture2D<float3>       RWBrickVisFacesLightingOut;
 
 float4x4 WorldToClip;
 float4   ViewRectMinSize;
@@ -43,40 +48,58 @@ uint     NumLightingBricks;
 uint     MaxLightingFaces;
 uint     NumLights;
 
-groupshared uint GsGroupFaceTotal;
-groupshared uint GsGroupBaseIdx;
+groupshared uint  GsGroupFaceTotal;
+groupshared uint  GsGroupBaseIdx;
+groupshared uint2 GsSubMask;
+groupshared uint  GsAtlasBiasPacked;
+groupshared int3  GsBrickCoord;
 
 [numthreads(4, 4, 4)]
 void BrickCompactLightingFacesCS(
 	uint3 DispatchThreadId : SV_DispatchThreadID,
 	uint  GroupIndex : SV_GroupIndex)
 {
+	uint  BrickIdx   = DispatchThreadId.z >> 3u;
+	uint3 LocalVoxel = uint3(DispatchThreadId.x, DispatchThreadId.y, DispatchThreadId.z & 7u);
+
 	if (GroupIndex == 0u)
 	{
-		GsGroupFaceTotal = 0u;
-		GsGroupBaseIdx   = 0u;
+		GsGroupFaceTotal  = 0u;
+		GsGroupBaseIdx    = 0u;
+		GsSubMask         = uint2(0u, 0u);
+		GsAtlasBiasPacked = 0u;
+		GsBrickCoord      = int3(0, 0, 0);
+		if (BrickIdx < NumLightingBricks)
+		{
+			FBrickGIDispatchBrickGPU Cmd = LightingBricks[BrickIdx];
+			GsBrickCoord      = Cmd.BrickCoord;
+			GsAtlasBiasPacked = Cmd.AtlasBiasPacked;
+			uint2 AtlasBias   = uint2(Cmd.AtlasBiasPacked & 0xFFFFu, (Cmd.AtlasBiasPacked >> 16u) & 0xFFFFu);
+			uint3 SubCoord    = LocalVoxel >> 2u;
+			uint  SubIdx      = SubCoord.x + (SubCoord.y << 1u) + (SubCoord.z << 2u);
+			// Pack 5: Single 8B BrickVoxelBitMask load skips 85-92% of 4 MB 3D BrickMappingAtlas reads!
+			GsSubMask         = BrickVoxelBitMask.Load(int3((AtlasBias.x << 3u) + SubIdx, AtlasBias.y, 0));
+		}
 	}
 	GroupMemoryBarrierWithGroupSync();
 
-	uint  BrickIdx    = DispatchThreadId.z >> 3u;
-	uint3 LocalVoxel  = uint3(DispatchThreadId.x, DispatchThreadId.y, DispatchThreadId.z & 7u);
+	uint2 SubMask = GsSubMask;
+	if (!AnyBit64(SubMask))
+	{
+		return;
+	}
+
 	uint  PackedMap   = 0u;
 	uint  FaceBit     = 0u;
 	uint  NumFaces    = 0u;
 	uint  LocalOffset = 0u;
-	FBrickGIDispatchBrickGPU Cmd;
-	Cmd.BrickCoord      = int3(0, 0, 0);
-	Cmd.AtlasBiasPacked = 0u;
-	Cmd.TriStart        = 0u;
-	Cmd.TriCount        = 0u;
-	Cmd.PageTableStart  = 0u;
-	Cmd.PageCount       = 0u;
-	uint2 AtlasBias     = uint2(0u, 0u);
+	uint  BiasPacked  = GsAtlasBiasPacked;
+	uint2 AtlasBias   = uint2(BiasPacked & 0xFFFFu, (BiasPacked >> 16u) & 0xFFFFu);
 
-	if (BrickIdx < NumLightingBricks)
+	uint3 InSub  = LocalVoxel & 3u;
+	uint  SubBit = InSub.x + (InSub.y << 2u) + (InSub.z << 4u);
+	if (TestBit64(SubMask, SubBit))
 	{
-		Cmd = LightingBricks[BrickIdx];
-		AtlasBias = uint2(Cmd.AtlasBiasPacked & 0xFFFFu, (Cmd.AtlasBiasPacked >> 16u) & 0xFFFFu);
 		uint3 AtlasVoxel = uint3((AtlasBias.x << 3u) + LocalVoxel.x,
 		                         (AtlasBias.y << 3u) + LocalVoxel.y,
 		                         LocalVoxel.z);
@@ -115,7 +138,7 @@ void BrickCompactLightingFacesCS(
 	uint  InPageBase  = BaseSlot & 63u;
 	uint  CompactPage = BrickPageTableTex.Load(int3((AtlasBias.x << 5u) + PageIdx, AtlasBias.y, 0));
 	uint2 PageBasePx  = uint2((CompactPage & 0x7Fu) << 3u, ((CompactPage >> 7u) & 0x7Fu) << 3u);
-	uint3 BrickCoordU = uint3(Cmd.BrickCoord);
+	uint3 BrickCoordU = uint3(GsBrickCoord);
 
 	uint WriteCursor = 0u;
 	[unroll]
@@ -316,5 +339,9 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 	}
 
+#if BRICKGI_DIRECT_WRITE_ATLAS
+	RWBrickVisFacesLightingOut[Texel] = OutDirect;
+#else
 	RWLightingDirectOut[Idx] = PackHalf3U2(OutDirect);
+#endif
 }
