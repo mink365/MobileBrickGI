@@ -85,7 +85,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickPageTableTex)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint2>, RWBrickVoxelBitMask)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickGroupBitMask)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWByteAddressBuffer, RWBrickGroupBitMask)
 		SHADER_PARAMETER(uint32, NumDispatchBricks)
 		SHADER_PARAMETER(uint32, WriteLegacyMasks)
 	END_SHADER_PARAMETER_STRUCT()
@@ -145,7 +145,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint32>, RWBrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint2>, RWBrickVoxelBitMask)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickGroupBitMask)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWByteAddressBuffer, RWBrickGroupBitMask)
 		SHADER_PARAMETER(uint32, NumClearBricks)
 		SHADER_PARAMETER(uint32, WriteLegacyMasks)
 	END_SHADER_PARAMETER_STRUCT()
@@ -175,8 +175,8 @@ public:
 	SHADER_USE_PARAMETER_STRUCT(FBrickReprojectGroupMaskCS, FGlobalShader);
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, SrcBrickGroupBitMask)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, DstBrickGroupBitMask)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(ByteAddressBuffer, SrcBrickGroupBitMask)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWByteAddressBuffer, DstBrickGroupBitMask)
 		SHADER_PARAMETER(FIntVector3, BrickShift)
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -231,7 +231,7 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FLightingFaceItem>, LightingFacesSRV)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint32>, LightingFaceCounterSRV)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FBrickGILightGPU>, SceneLights)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickGroupBitMask)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(ByteAddressBuffer, BrickGroupBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint2>, BrickVoxelBitMask)
@@ -278,7 +278,7 @@ public:
 		RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FLightingFaceItem>, LightingFacesSRV)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint32>, LightingFaceCounterSRV)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickGroupBitMask)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(ByteAddressBuffer, BrickGroupBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint2>, BrickVoxelBitMask)
@@ -347,6 +347,7 @@ public:
 		SHADER_PARAMETER(FMatrix44f, ClipToWorld)
 		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
 		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
+		SHADER_PARAMETER(FVector3f, CameraWorldPosCm)
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
 		SHADER_PARAMETER(uint32, NormalDecodeMode)
 		SHADER_PARAMETER(uint32, FrameIndex)
@@ -372,6 +373,7 @@ public:
 		SHADER_PARAMETER(FMatrix44f, ClipToWorld)
 		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
 		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
+		SHADER_PARAMETER(FVector3f, CameraWorldPosCm)
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
 		SHADER_PARAMETER(uint32, NormalDecodeMode)
 	END_SHADER_PARAMETER_STRUCT()
@@ -399,6 +401,7 @@ public:
 		SHADER_PARAMETER(FMatrix44f, ClipToWorld)
 		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
 		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
+		SHADER_PARAMETER(FVector3f, CameraWorldPosCm)
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
 		SHADER_PARAMETER(uint32, MaxAdaptiveProbes)
 		SHADER_PARAMETER(uint32, NormalDecodeMode)
@@ -423,15 +426,6 @@ public:
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
 };
 
-// Spec 007/008: Compact active-probe trace item (64 bytes YCoCg, eliminates ~75% idle QuarterRate probe ThreadGroups)
-struct FActiveTraceProbeItemGPU
-{
-	FUintVector4 CoordAndMeta;
-	FVector4f    PrevIrr;
-	FVector4f    PrevSH_Y;
-	FVector4f    PrevSH_Chroma;
-};
-
 class FGenerateAndReprojectScreenProbesCS : public FGlobalShader
 {
 public:
@@ -439,7 +433,8 @@ public:
 	SHADER_USE_PARAMETER_STRUCT(FGenerateAndReprojectScreenProbesCS, FGlobalShader);
 
 	class FUseL1SHDim : SHADER_PERMUTATION_BOOL("BRICKGI_L1_SH");
-	using FPermutationDomain = TShaderPermutationDomain<FUseL1SHDim>;
+	class FNormalDecodeModeDim : SHADER_PERMUTATION_INT("BRICKGI_NORMAL_DECODE_MODE", 3);
+	using FPermutationDomain = TShaderPermutationDomain<FUseL1SHDim, FNormalDecodeModeDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
@@ -454,12 +449,14 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWProbeIrradiance)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeSH_Y)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float2>, RWProbeSH_Chroma)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FActiveTraceProbeItemGPU>, RWActiveTraceItems)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FUintVector4>, RWActiveTraceItems)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint32>, RWActiveTraceCounter)
 		SHADER_PARAMETER(FMatrix44f, ClipToWorld)
 		SHADER_PARAMETER(FMatrix44f, WorldToPrevClip)
 		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
 		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
+		SHADER_PARAMETER(FVector3f, CameraWorldPosCm)
+		SHADER_PARAMETER(FVector3f, PrevCameraWorldPosCm)
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
 		SHADER_PARAMETER(uint32, NormalDecodeMode)
 		SHADER_PARAMETER(uint32, FrameIndex)
@@ -498,10 +495,12 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWProbeIrradiance)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWProbeSH_Y)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float2>, RWProbeSH_Chroma)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FActiveTraceProbeItemGPU>, RWActiveTraceItems)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FUintVector4>, RWActiveTraceItems)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint32>, RWActiveTraceCounter)
 		SHADER_PARAMETER(FMatrix44f, WorldToPrevClip)
 		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
+		SHADER_PARAMETER(FVector3f, CameraWorldPosCm)
+		SHADER_PARAMETER(FVector3f, PrevCameraWorldPosCm)
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
 		SHADER_PARAMETER(FIntPoint, ProbeAtlasGridSize)
 		SHADER_PARAMETER(uint32, MaxAdaptiveProbes)
@@ -544,7 +543,8 @@ public:
 	class FUseOctaSHConvDim : SHADER_PERMUTATION_BOOL("BRICKGI_OCTA_SH_CONV");
 	class FUseUniformDim : SHADER_PERMUTATION_BOOL("BRICKGI_UNIFORM");
 	class FUseHalfRaysDim : SHADER_PERMUTATION_BOOL("BRICKGI_HALF_RAYS");
-	using FPermutationDomain = TShaderPermutationDomain<FUseVoxelRTHDDADim, FUseL1SHDim, FUseOctaDim, FUseOctaSHConvDim, FUseUniformDim, FUseHalfRaysDim>;
+	class FUseTraceFastPathDim : SHADER_PERMUTATION_BOOL("BRICKGI_TRACE_FAST_PATH");
+	using FPermutationDomain = TShaderPermutationDomain<FUseVoxelRTHDDADim, FUseL1SHDim, FUseOctaDim, FUseOctaSHConvDim, FUseUniformDim, FUseHalfRaysDim, FUseTraceFastPathDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
@@ -555,14 +555,14 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeSHReproj_YTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float2>, ProbeSHReproj_ChromaTex)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, AdaptiveProbeCountSRV)
-		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FActiveTraceProbeItemGPU>, ActiveTraceItemsSRV)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FUintVector4>, ActiveTraceItemsSRV)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint32>, ActiveTraceCounterSRV)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, SceneColorTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, GBufferCTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, PrevIndirectHistoryTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, PrevIndirectHistoryDepthTex)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickGroupBitMask)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(ByteAddressBuffer, BrickGroupBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint2>, BrickVoxelBitMask)
@@ -610,15 +610,18 @@ public:
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
 		FPermutationDomain Perm(Parameters.PermutationId);
-		const bool bL1SH = Perm.Get<FUseL1SHDim>();
-		const bool bOcta = Perm.Get<FUseOctaDim>();
+		const bool bVoxelRT  = Perm.Get<FUseVoxelRTHDDADim>();
+		const bool bL1SH     = Perm.Get<FUseL1SHDim>();
+		const bool bOcta     = Perm.Get<FUseOctaDim>();
 		const bool bOctaSHConv = Perm.Get<FUseOctaSHConvDim>();
-		const bool bUniform = Perm.Get<FUseUniformDim>();
+		const bool bUniform  = Perm.Get<FUseUniformDim>();
 		const bool bHalfRays = Perm.Get<FUseHalfRaysDim>();
+		const bool bFastPath = Perm.Get<FUseTraceFastPathDim>();
 		if (bL1SH && bOcta) return false;
 		if (bOctaSHConv && !bOcta) return false;
 		if (bUniform && (bL1SH || bOcta)) return false;
 		if (bHalfRays && (bOcta || bUniform)) return false;
+		if (bFastPath && (!bVoxelRT || bOcta || bUniform)) return false;
 		return true;
 	}
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -653,6 +656,8 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWOctaReproj)
 		SHADER_PARAMETER(FMatrix44f, WorldToPrevClip)
 		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
+		SHADER_PARAMETER(FVector3f, CameraWorldPosCm)
+		SHADER_PARAMETER(FVector3f, PrevCameraWorldPosCm)
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
 		SHADER_PARAMETER(FIntPoint, ProbeAtlasGridSize)
 		SHADER_PARAMETER(uint32, MaxAdaptiveProbes)
@@ -796,7 +801,8 @@ public:
 	class FUseOctaStochasticDim : SHADER_PERMUTATION_BOOL("BRICKGI_OCTA_STOCHASTIC");
 	class FUseAdaptiveProbesDim : SHADER_PERMUTATION_BOOL("BRICKGI_ADAPTIVE_PROBES");
 	class FUseDebugViewDim : SHADER_PERMUTATION_BOOL("BRICKGI_DEBUG_VIEW");
-	using FPermutationDomain = TShaderPermutationDomain<FUseL1SHDim, FUseOctaDim, FUseOctaStochasticDim, FUseAdaptiveProbesDim, FUseDebugViewDim>;
+	class FNormalDecodeModeDim : SHADER_PERMUTATION_INT("BRICKGI_NORMAL_DECODE_MODE", 3);
+	using FPermutationDomain = TShaderPermutationDomain<FUseL1SHDim, FUseOctaDim, FUseOctaStochasticDim, FUseAdaptiveProbesDim, FUseDebugViewDim, FNormalDecodeModeDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
@@ -828,6 +834,7 @@ public:
 		SHADER_PARAMETER(FMatrix44f, WorldToPrevClip)
 		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
 		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
+		SHADER_PARAMETER(FVector3f, CameraWorldPosCm)
 		SHADER_PARAMETER(FIntPoint, ProbeGridSize)
 		SHADER_PARAMETER(FIntPoint, ProbeAtlasGridSize)
 		SHADER_PARAMETER(FIntPoint, GIMapSize)
@@ -858,8 +865,11 @@ public:
 		const bool bL1SH = Perm.Get<FUseL1SHDim>();
 		const bool bOcta = Perm.Get<FUseOctaDim>();
 		const bool bOctaStoch = Perm.Get<FUseOctaStochasticDim>();
+		const bool bDebugView = Perm.Get<FUseDebugViewDim>();
+		const int32 NormMode = Perm.Get<FNormalDecodeModeDim>();
 		if (bL1SH && bOcta) return false;
 		if (bOctaStoch && !bOcta) return false;
+		if (bDebugView && NormMode != 0) return false;
 		return true;
 	}
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -888,7 +898,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, PrevIndirectHistoryTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, PrevSpecularHistoryTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, PrevIndirectHistoryDepthTex)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickGroupBitMask)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(ByteAddressBuffer, BrickGroupBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint2>, BrickVoxelBitMask)

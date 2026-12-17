@@ -144,10 +144,10 @@ float3 OctDecode(float2 uv)
 	return normalize(n);
 }
 
-// Spec 008: 20-bit shared-exponent HDR RGBE Emissive (R5G5B5E5, range [2^-14..65536], 0 = no emissive)
-// Packed into the 8 unused alpha bits of VisFacesAlbedo + 12 unused upper bits of Oct10-10 VisFacesNormal!
-// Retires the entire 4.000 MB 1024x1024 VisFacesEmissiveAtlas with ZERO Albedo/Normal precision loss!
-uint PackEmissiveRGBE20(float3 Emis)
+// Pack 3 (P1-1): 16-bit shared-exponent HDR RGBE Emissive (R4G4B3E5, range [2^-14..65536], 0 = no emissive)
+// packed into upper 16 bits of VisFacesAlbedo + gamma-2 (sqrt) R5G6B5 Albedo in lower 16 bits,
+// shrinking VisFacesNormalAtlas from PF_R32_UINT (4 MB) -> PF_R16_UINT Oct8-8 (2 MB, -2.000 MB VRAM)!
+uint PackEmissiveRGBE16(float3 Emis)
 {
 	float MaxC = max(Emis.r, max(Emis.g, Emis.b));
 	if (MaxC <= 1e-4)
@@ -156,50 +156,65 @@ uint PackEmissiveRGBE20(float3 Emis)
 	}
 	int Exp = clamp(int(ceil(log2(MaxC))) + 15, 1, 31);
 	float Scale = exp2(float(15 - Exp));
-	uint3 Q = uint3(saturate(Emis * Scale) * 31.0 + 0.5);
-	return (uint(Exp) << 15u) | (Q.b << 10u) | (Q.g << 5u) | Q.r;
+	float3 Norm = saturate(Emis * Scale);
+	uint R = uint(Norm.r * 15.0 + 0.5);
+	uint G = uint(Norm.g * 15.0 + 0.5);
+	uint B = uint(Norm.b * 7.0  + 0.5);
+	return (uint(Exp) << 11u) | (B << 8u) | (G << 4u) | R;
 }
 
-float3 UnpackEmissiveRGBE20(uint PackedAlbedo, uint PackedNormal)
+float3 UnpackEmissiveRGBE16(uint PackedAlbedo)
 {
-	uint RGBE = ((PackedAlbedo >> 24u) << 12u) | (PackedNormal >> 20u);
-	uint Exp  = (RGBE >> 15u) & 31u;
+	uint RGBE = PackedAlbedo >> 16u;
+	uint Exp  = (RGBE >> 11u) & 31u;
 	if (Exp == 0u)
 	{
 		return float3(0.0, 0.0, 0.0);
 	}
-	float Scale = exp2(float(int(Exp) - 15)) * (1.0 / 31.0);
-	float3 M = float3(
-		float( RGBE         & 31u),
-		float((RGBE >> 5u)  & 31u),
-		float((RGBE >> 10u) & 31u));
-	return M * Scale;
+	float Scale = exp2(float(int(Exp) - 15));
+	return float3(
+		float( RGBE        & 15u) * (1.0 / 15.0),
+		float((RGBE >> 4u) & 15u) * (1.0 / 15.0),
+		float((RGBE >> 8u) & 7u)  * (1.0 / 7.0)) * Scale;
 }
 
-uint PackAlbedoWithEmisHi(float3 Albedo, uint EmisRGBE20)
+uint PackAlbedoR5G6B5WithEmis16(float3 Albedo, uint EmisRGBE16)
 {
-	uint3 Q = uint3(saturate(Albedo) * 255.0 + 0.5);
-	return Q.r | (Q.g << 8u) | (Q.b << 16u) | (((EmisRGBE20 >> 12u) & 0xFFu) << 24u);
+	// Gamma-2 (sqrt) quantization preserves >2x finer dark-albedo resolution (e.g. 0.05 -> 0.001 error)
+	float3 G = sqrt(saturate(Albedo));
+	uint R  = uint(G.r * 31.0 + 0.5);
+	uint Gn = uint(G.g * 63.0 + 0.5);
+	uint B  = uint(G.b * 31.0 + 0.5);
+	return (R & 0x1Fu) | ((Gn & 0x3Fu) << 5u) | ((B & 0x1Fu) << 11u) | ((EmisRGBE16 & 0xFFFFu) << 16u);
 }
 
-uint PackNormalOct20WithEmisLo(float3 Normal, uint EmisRGBE20)
+bhalf3 UnpackAlbedoR5G6B5Half(uint PackedAlbedo)
+{
+	bhalf3 G = bhalf3(
+		bhalf( PackedAlbedo         & 0x1Fu) * bhalf(1.0 / 31.0),
+		bhalf((PackedAlbedo >> 5u)  & 0x3Fu) * bhalf(1.0 / 63.0),
+		bhalf((PackedAlbedo >> 11u) & 0x1Fu) * bhalf(1.0 / 31.0));
+	return G * G;
+}
+
+// Pack/Unpack unit normal in PF_R16_UINT (Oct8-8: 0.7 deg max error, 2.000 MB atlas, 2x read bandwidth)
+uint PackNormalOct16(float3 Normal)
 {
 	float3 nn = normalize(Normal + float3(1e-6, 0.0, 0.0));
 	float2 oct = OctEncode(nn);
-	uint2 q = uint2(saturate(oct) * 1023.0 + 0.5);
-	return (q.x & 0x3FFu) | ((q.y & 0x3FFu) << 10u) | ((EmisRGBE20 & 0xFFFu) << 20u);
+	uint2 q = uint2(saturate(oct) * 255.0 + 0.5);
+	return (q.x & 0xFFu) | ((q.y & 0xFFu) << 8u);
 }
 
-// Pack/Unpack unit normal in R32_UINT (Spec 008: 10+10-bit Octahedral in bits [0..19], 4x finer than old 8-8-8!)
-uint PackNormalU32(float3 n)
+float3 UnpackNormalOct16(uint p)
 {
-	return PackNormalOct20WithEmisLo(n, 0u);
-}
-
-float3 UnpackNormalU32(uint p)
-{
-	float2 oct = float2(float(p & 0x3FFu), float((p >> 10u) & 0x3FFu)) * (1.0 / 1023.0);
+	float2 oct = float2(float(p & 0xFFu), float((p >> 8u) & 0xFFu)) * (1.0 / 255.0);
 	return OctDecode(oct);
+}
+
+bhalf3 UnpackNormalOct16Half(uint p)
+{
+	return bhalf3(UnpackNormalOct16(p));
 }
 
 bhalf4 UnpackRGBA8Half(uint p)
@@ -210,11 +225,6 @@ bhalf4 UnpackRGBA8Half(uint p)
 		bhalf((p >> 16u)& 0xFFu),
 		bhalf((p >> 24u)& 0xFFu)
 	) * bhalf(1.0 / 255.0);
-}
-
-bhalf3 UnpackNormalU32Half(uint p)
-{
-	return bhalf3(UnpackNormalU32(p));
 }
 
 // Spec 010: 16-bit BrickMappingAtlas (PF_R16_UINT, 4.000 MB -> saves 4.000 MB VRAM vs 8 MB R32_UINT!):

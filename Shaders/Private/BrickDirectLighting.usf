@@ -13,7 +13,7 @@ StructuredBuffer<FBrickGIDispatchBrickGPU> LightingBricks;
 Texture3D<uint>   BrickMappingAtlas;
 Texture2D<uint>   BrickPageTableTex;
 Texture3D<float>  BrickOpacityAtlas;
-Texture2D<uint>   BrickGroupBitMask;
+ByteAddressBuffer BrickGroupBitMask;
 Texture3D<uint>   BrickTexture;
 Texture2D<uint>   BrickBitMask;
 Texture2D<uint2>  BrickVoxelBitMask;
@@ -43,32 +43,66 @@ uint     NumLightingBricks;
 uint     MaxLightingFaces;
 uint     NumLights;
 
+groupshared uint GsGroupFaceTotal;
+groupshared uint GsGroupBaseIdx;
+
 [numthreads(4, 4, 4)]
-void BrickCompactLightingFacesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+void BrickCompactLightingFacesCS(
+	uint3 DispatchThreadId : SV_DispatchThreadID,
+	uint  GroupIndex : SV_GroupIndex)
 {
-	uint BrickIdx = DispatchThreadId.z >> 3u;
-	if (BrickIdx >= NumLightingBricks)
+	if (GroupIndex == 0u)
+	{
+		GsGroupFaceTotal = 0u;
+		GsGroupBaseIdx   = 0u;
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	uint  BrickIdx    = DispatchThreadId.z >> 3u;
+	uint3 LocalVoxel  = uint3(DispatchThreadId.x, DispatchThreadId.y, DispatchThreadId.z & 7u);
+	uint  PackedMap   = 0u;
+	uint  FaceBit     = 0u;
+	uint  NumFaces    = 0u;
+	uint  LocalOffset = 0u;
+	FBrickGIDispatchBrickGPU Cmd;
+	Cmd.BrickCoord      = int3(0, 0, 0);
+	Cmd.AtlasBiasPacked = 0u;
+	Cmd.TriStart        = 0u;
+	Cmd.TriCount        = 0u;
+	Cmd.PageTableStart  = 0u;
+	Cmd.PageCount       = 0u;
+	uint2 AtlasBias     = uint2(0u, 0u);
+
+	if (BrickIdx < NumLightingBricks)
+	{
+		Cmd = LightingBricks[BrickIdx];
+		AtlasBias = uint2(Cmd.AtlasBiasPacked & 0xFFFFu, (Cmd.AtlasBiasPacked >> 16u) & 0xFFFFu);
+		uint3 AtlasVoxel = uint3((AtlasBias.x << 3u) + LocalVoxel.x,
+		                         (AtlasBias.y << 3u) + LocalVoxel.y,
+		                         LocalVoxel.z);
+		PackedMap = BrickMappingAtlas.Load(int4(AtlasVoxel, 0));
+		FaceBit   = PackedMap & 0x3Fu;
+		if (FaceBit != 0u)
+		{
+			NumFaces = countbits(FaceBit);
+			InterlockedAdd(GsGroupFaceTotal, NumFaces, LocalOffset);
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	// Single global atomic per non-empty 4x4x4 sub-block (~20x less atomic contention!)
+	if (GroupIndex == 0u && GsGroupFaceTotal > 0u)
+	{
+		InterlockedAdd(RWLightingFaceCounter[0], GsGroupFaceTotal, GsGroupBaseIdx);
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	if (NumFaces == 0u)
 	{
 		return;
 	}
 
-	uint3 LocalVoxel = uint3(DispatchThreadId.x, DispatchThreadId.y, DispatchThreadId.z & 7u);
-	FBrickGIDispatchBrickGPU Cmd = LightingBricks[BrickIdx];
-	uint2 AtlasBias = uint2(Cmd.AtlasBiasPacked & 0xFFFFu, (Cmd.AtlasBiasPacked >> 16u) & 0xFFFFu);
-	uint3 AtlasVoxel = uint3(AtlasBias.x * BRICK_VOXEL_DIM + LocalVoxel.x,
-	                         AtlasBias.y * BRICK_VOXEL_DIM + LocalVoxel.y,
-	                         LocalVoxel.z);
-
-	uint PackedMap = BrickMappingAtlas.Load(int4(AtlasVoxel, 0));
-	uint FaceBit = PackedMap & 0x3Fu;
-	if (FaceBit == 0u)
-	{
-		return;
-	}
-
-	uint NumFaces = countbits(FaceBit);
-	uint BaseIdx = 0u;
-	InterlockedAdd(RWLightingFaceCounter[0], NumFaces, BaseIdx);
+	uint BaseIdx = GsGroupBaseIdx + LocalOffset;
 	if (BaseIdx + NumFaces > MaxLightingFaces)
 	{
 		return;
@@ -137,9 +171,9 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	uint PackedAlbedo = BrickVisFacesAlbedo.Load(int3(Texel, 0));
 	uint PackedNormal = BrickVisFacesNormal.Load(int3(Texel, 0));
-	bhalf3 Albedo   = UnpackRGBA8Half(PackedAlbedo).rgb;
-	bhalf3 Normal   = UnpackNormalU32Half(PackedNormal);
-	bhalf3 Emissive = bhalf3(UnpackEmissiveRGBE20(PackedAlbedo, PackedNormal));
+	bhalf3 Albedo   = UnpackAlbedoR5G6B5Half(PackedAlbedo);
+	bhalf3 Normal   = UnpackNormalOct16Half(PackedNormal);
+	bhalf3 Emissive = bhalf3(UnpackEmissiveRGBE16(PackedAlbedo));
 	bhalf3 FaceDir  = bhalf3(kFaceNormals[Item.FaceIndex]);
 
 	// Offset ray start outward along face axis to avoid self-intersection inside the voxel (SIGGRAPH 2024 p.19)
@@ -225,7 +259,7 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			: RayOrigin;
 		bool bOccluded = TraceBrickHDDA_AnyHit(
 			ShadowOrigin, L, MaxDist,
-			WorldOriginCm, VoxelSizeCm, 64u,
+			WorldOriginCm, VoxelSizeCm, 48u,
 			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas);
 		float Visibility = bOccluded ? 0.0 : 1.0;
 
@@ -239,72 +273,46 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	if (HasSceneColorDirect != 0u)
 	{
-		// Project voxel face + 4 tangent corners onto pre-GI SceneColor/SceneDepth (exact UE CSM/VSM direct lighting + emissive):
-		// rescues coarse-voxel overhang self-shadowing on sunlit balustrades, pillars, and arches while strictly preserving
-		// occlusion & thin-wall isolation via camera-facing + linear-depth validation.
+		// Single-tap center projection onto pre-GI SceneColor/SceneDepth (5x fewer full-res loads + lower VGPRs):
+		// rescues coarse-voxel overhang self-shadowing while strictly preserving occlusion via depth + roughness validation.
 		float3 FaceCenterPos = VoxelCenterCm + float3(FaceDir) * (VoxelSizeCm * 0.45);
 		float3 ToCam = CameraWorldPosCm - FaceCenterPos;
 		float  CamDistSq = dot(ToCam, ToCam);
 		if (CamDistSq > 100.0 && dot(float3(FaceDir), ToCam * rsqrt(CamDistSq)) > 0.02)
 		{
-			float3 AxisU = (Item.FaceIndex < 2u) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
-			float3 AxisV = (Item.FaceIndex < 4u) ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
-			float  SubOff = VoxelSizeCm * 0.28;
-			const float2 TapOffs[5] = {
-				float2( 0.0,  0.0),
-				float2(-1.0, -1.0), float2( 1.0, -1.0),
-				float2(-1.0,  1.0), float2( 1.0,  1.0)
-			};
-
-			float3 ScreenRadSum = float3(0.0, 0.0, 0.0);
-			float  ScreenHitCnt = 0.0;
-			float  InvPreExp = 1.0 / max(PreExposure, 1e-4);
-			float  DepthTol  = VoxelSizeCm * 1.15;
-
-			[unroll]
-			for (uint t = 0u; t < 5u; ++t)
+			float4 ClipPos = mul(float4(FaceCenterPos, 1.0), WorldToClip);
+			if (ClipPos.w > 10.0)
 			{
-				float3 SampleWorld = FaceCenterPos + (AxisU * TapOffs[t].x + AxisV * TapOffs[t].y) * SubOff;
-				float4 ClipPos = mul(float4(SampleWorld, 1.0), WorldToClip);
-				if (ClipPos.w > 10.0)
+				float  InvW = rcp(ClipPos.w);
+				float2 UV   = float2((ClipPos.x * InvW) * 0.5 + 0.5, 0.5 - (ClipPos.y * InvW) * 0.5);
+				if (all(UV > 0.005) && all(UV < 0.995))
 				{
-					float2 NDC = ClipPos.xy / ClipPos.w;
-					float2 UV  = float2(NDC.x * 0.5 + 0.5, 0.5 - NDC.y * 0.5);
-					if (all(UV > 0.005) && all(UV < 0.995))
+					uint2 LocalPx = uint2(UV * ViewRectMinSize.zw);
+					uint2 Px      = uint2(ViewRectMinSize.xy) + min(LocalPx, uint2(ViewRectMinSize.zw) - 1u);
+					float DevZ    = SceneDepthTex.Load(int3(Px, 0)).r;
+					if (DevZ > 1e-6)
 					{
-						uint2 LocalPx = uint2(UV * ViewRectMinSize.zw);
-						uint2 Px = uint2(ViewRectMinSize.xy) + min(LocalPx, uint2(ViewRectMinSize.zw) - 1u);
-						float DevZ = SceneDepthTex.Load(int3(Px, 0)).r;
-						if (DevZ > 1e-6)
+						float ScreenLinZ = DevZ * InvDeviceZToWorldZTransform.x + InvDeviceZToWorldZTransform.y +
+						                   1.0 / (DevZ * InvDeviceZToWorldZTransform.z - InvDeviceZToWorldZTransform.w);
+						if (abs(ClipPos.w - ScreenLinZ) < VoxelSizeCm * 1.15)
 						{
-							float ScreenLinZ = DevZ * InvDeviceZToWorldZTransform.x + InvDeviceZToWorldZTransform.y +
-							                   1.0 / (DevZ * InvDeviceZToWorldZTransform.z - InvDeviceZToWorldZTransform.w);
-							if (abs(ClipPos.w - ScreenLinZ) < DepthTol)
+							// Spec 008 Glossy Roughness Guard: suppress smooth metal/mirror specular spikes
+							float DiffuseW = 1.0;
+							if (HasGBufferB != 0u)
 							{
-								// Spec 008 Glossy Roughness Guard: suppress view-dependent specular highlights on
-								// smooth metals/mirrors/water (Roughness < 0.25) from flashing into diffuse voxels!
-								float DiffuseW = 1.0;
-								if (HasGBufferB != 0u)
-								{
-									float Roughness = GBufferBTex.Load(int3(Px, 0)).b;
-									DiffuseW = smoothstep(0.10, 0.32, Roughness);
-								}
-								if (DiffuseW > 0.05)
-								{
-									float3 Col = max(SceneColorTex.Load(int3(Px, 0)).rgb * InvPreExp, float3(0.0, 0.0, 0.0));
-									ScreenRadSum += min(Col, float3(40.0, 40.0, 40.0) * InvPreExp) * DiffuseW;
-									ScreenHitCnt += DiffuseW;
-								}
+								float Roughness = GBufferBTex.Load(int3(Px, 0)).b;
+								DiffuseW = smoothstep(0.10, 0.32, Roughness);
+							}
+							if (DiffuseW > 0.05)
+							{
+								float  InvPreExp = 1.0 / max(PreExposure, 1e-4);
+								float3 Col       = max(SceneColorTex.Load(int3(Px, 0)).rgb * InvPreExp, float3(0.0, 0.0, 0.0));
+								float3 SafeCol   = min(Col, float3(40.0, 40.0, 40.0) * InvPreExp);
+								OutDirect = max(OutDirect, SafeCol * DiffuseW);
 							}
 						}
 					}
 				}
-			}
-
-			if (ScreenHitCnt >= 1.0)
-			{
-				float3 AvgScreenRad = ScreenRadSum / ScreenHitCnt;
-				OutDirect = max(OutDirect, AvgScreenRad);
 			}
 		}
 	}

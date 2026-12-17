@@ -59,16 +59,16 @@ struct FBrickGIViewHistory
  */
 struct FBrickGIGPUPool
 {
-	// 9 Core BrickGI Textures (SIGGRAPH 2024 p.32)
-	TRefCountPtr<IPooledRenderTarget> BrickGroupBitMask;        // 32x64x8   R32_UINT        (64 KB)
-	TRefCountPtr<IPooledRenderTarget> BrickTexture;             // 128x128x32 R16G16_UINT    (2 MB)
-	TRefCountPtr<IPooledRenderTarget> BrickBitMask;             // 64x128    R32_UINT        (32 KB)
-	TRefCountPtr<IPooledRenderTarget> BrickVoxelBitMask;        // 512x128   R32_UINT        (256 KB - VoxelRT 4x4x4 leaf masks)
+	// 9 Core BrickGI Textures/Buffers (SIGGRAPH 2024 p.32 + Pack 3 optimizations)
+	TRefCountPtr<FRDGPooledBuffer>    BrickGroupBitMask;        // 64 KB ByteAddressBuffer (32x32x8 x uint64 -> single Load2!)
+	TRefCountPtr<IPooledRenderTarget> BrickTexture;             // 128x128x32 R16_UINT       (1 MB)
+	TRefCountPtr<IPooledRenderTarget> BrickBitMask;             // 64x128    R32_UINT        (32 KB, legacy A/B)
+	TRefCountPtr<IPooledRenderTarget> BrickVoxelBitMask;        // 512x64    R32G32_UINT     (256 KB - VoxelRT 4x4x4 leaf masks)
 	TRefCountPtr<IPooledRenderTarget> BrickOpacityAtlas;        // 512x512x8 R8              (2 MB - legacy baseline A/B)
 	TRefCountPtr<IPooledRenderTarget> BrickMappingAtlas;        // 512x512x8 R16_UINT        (4 MB - Spec 010!)
 	TRefCountPtr<IPooledRenderTarget> BrickPageTableTex;        // 2048x64   R16_UINT        (256 KB, 32 pages/brick)
-	TRefCountPtr<IPooledRenderTarget> BrickVisFacesAlbedo;      // 1024x1024 R32_UINT        (4 MB, RGB8 + EmisHi8)
-	TRefCountPtr<IPooledRenderTarget> BrickVisFacesNormal;      // 1024x1024 R32_UINT        (4 MB, Oct10-10 + EmisLo12)
+	TRefCountPtr<IPooledRenderTarget> BrickVisFacesAlbedo;      // 1024x1024 R32_UINT        (4 MB, sqrt-R5G6B5 + EmisRGBE16)
+	TRefCountPtr<IPooledRenderTarget> BrickVisFacesNormal;      // 1024x1024 R16_UINT        (2 MB, Oct8-8 -> saves -2.000 MB!)
 	TRefCountPtr<IPooledRenderTarget> BrickVisFacesLighting;    // 1024x1024 FloatR11G11B10  (4 MB)
 	TRefCountPtr<FRDGPooledBuffer>    ZeroUintBuffer;           // 4-byte persistent zero SRV (avoids per-frame clear pass)
 
@@ -211,7 +211,7 @@ private:
 
 	struct FPoolRDGTextures
 	{
-		FRDGTextureRef BrickGroupBitMask = nullptr;
+		FRDGBufferRef  BrickGroupBitMask = nullptr;
 		FRDGTextureRef BrickTexture = nullptr;
 		FRDGTextureRef BrickBitMask = nullptr;
 		FRDGTextureRef BrickVoxelBitMask = nullptr;

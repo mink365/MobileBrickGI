@@ -9,8 +9,8 @@
 
 Texture3D<uint>    SrcBrickTexture;
 RWTexture3D<uint>  DstBrickTexture;
-Texture2D<uint>    SrcBrickGroupBitMask;
-RWTexture2D<uint>  DstBrickGroupBitMask;
+ByteAddressBuffer   SrcBrickGroupBitMask;
+RWByteAddressBuffer DstBrickGroupBitMask;
 int3 BrickShift;
 
 [numthreads(4, 4, 4)]
@@ -42,15 +42,12 @@ void BrickReprojectGroupMaskCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	int3 GroupShift = BrickShift >> 2;
 	int3 OldGroup   = int3(DispatchThreadId) + GroupShift;
-	uint Lo = 0u;
-	uint Hi = 0u;
+	uint2 Mask = uint2(0u, 0u);
 	if (all(OldGroup >= 0) && all(OldGroup < int3(WORLD_GROUPS_XY, WORLD_GROUPS_XY, WORLD_GROUPS_Z)))
 	{
-		uint OldBaseY = (uint(OldGroup.z) * (WORLD_GROUPS_XY * 2u)) + uint(OldGroup.y) * 2u;
-		Lo = SrcBrickGroupBitMask.Load(int3(OldGroup.x, OldBaseY,      0));
-		Hi = SrcBrickGroupBitMask.Load(int3(OldGroup.x, OldBaseY + 1u, 0));
+		uint OldByteOffset = (uint(OldGroup.x) + (uint(OldGroup.y) << 5u) + (uint(OldGroup.z) << 10u)) << 3u;
+		Mask = SrcBrickGroupBitMask.Load2(OldByteOffset);
 	}
-	uint DstBaseY = (DispatchThreadId.z * (WORLD_GROUPS_XY * 2u)) + DispatchThreadId.y * 2u;
-	DstBrickGroupBitMask[uint2(DispatchThreadId.x, DstBaseY     )] = Lo;
-	DstBrickGroupBitMask[uint2(DispatchThreadId.x, DstBaseY + 1u)] = Hi;
+	uint DstByteOffset = (DispatchThreadId.x + (DispatchThreadId.y << 5u) + (DispatchThreadId.z << 10u)) << 3u;
+	DstBrickGroupBitMask.Store2(DstByteOffset, Mask);
 }

@@ -28,7 +28,7 @@ Texture2D<float3> PrevIndirectHistoryTex;
 Texture2D<float3> PrevSpecularHistoryTex;
 Texture2D<float>  PrevIndirectHistoryDepthTex;
 
-Texture2D<uint>   BrickGroupBitMask;
+ByteAddressBuffer BrickGroupBitMask;
 Texture3D<uint>   BrickTexture;
 Texture2D<uint>   BrickBitMask;
 Texture2D<uint2>  BrickVoxelBitMask;
