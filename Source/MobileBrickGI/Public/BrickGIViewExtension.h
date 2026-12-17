@@ -23,6 +23,7 @@ struct FBrickGIViewHistory
 	bool bHasValidHistory = false;
 	bool bLastL1SH = false;
 	bool bLastOcta = false;
+	bool bLastNeuralProbe = false;
 	bool bLastAdaptiveProbes = false;
 	bool bLastSpecularGI = false;
 
@@ -30,6 +31,8 @@ struct FBrickGIViewHistory
 	TRefCountPtr<IPooledRenderTarget> PrevProbeIrradiance;
 	TRefCountPtr<IPooledRenderTarget> PrevProbeSH_Y;
 	TRefCountPtr<IPooledRenderTarget> PrevProbeSH_Chroma;
+	TRefCountPtr<IPooledRenderTarget> PrevProbeLatent;
+	TRefCountPtr<IPooledRenderTarget> PrevProbeLatentAux;
 	TRefCountPtr<IPooledRenderTarget> PrevOcta;
 	TRefCountPtr<IPooledRenderTarget> PrevIndirectHistory;
 	TRefCountPtr<IPooledRenderTarget> PrevIndirectHistoryDepth;
@@ -42,6 +45,8 @@ struct FBrickGIViewHistory
 		PrevProbeIrradiance.SafeRelease();
 		PrevProbeSH_Y.SafeRelease();
 		PrevProbeSH_Chroma.SafeRelease();
+		PrevProbeLatent.SafeRelease();
+		PrevProbeLatentAux.SafeRelease();
 		PrevOcta.SafeRelease();
 		PrevIndirectHistory.SafeRelease();
 		PrevIndirectHistoryDepth.SafeRelease();
@@ -70,6 +75,7 @@ struct FBrickGIGPUPool
 	TRefCountPtr<IPooledRenderTarget> BrickVisFacesLighting;    // 1024x1024 FloatR11G11B10  (4 MB)
 	TRefCountPtr<FRDGPooledBuffer>    ZeroUintBuffer;           // 4-byte persistent zero SRV (avoids per-frame clear pass)
 	TRefCountPtr<FRDGPooledBuffer>    PersistentTraceIndirectArgs; // Pack 5: 12B persistent DispatchIndirect args (0 Clear, 0 SetupPass!)
+	TRefCountPtr<FRDGPooledBuffer>    PersistentNeuralTraceCounter; // Spec 012 Fast-Path: 4B persistent active probe counter (0 Clear, 0 SetupPass for 32/16/8-Ray!)
 
 	// Per-view isolated temporal history (prevents Editor thumbnails / secondary views from wiping main viewport history!)
 	TMap<const void*, FBrickGIViewHistory> ViewHistories;
@@ -104,6 +110,7 @@ struct FBrickGIGPUPool
 		BrickVisFacesLighting.SafeRelease();
 		ZeroUintBuffer.SafeRelease();
 		PersistentTraceIndirectArgs.SafeRelease();
+		PersistentNeuralTraceCounter.SafeRelease();
 		ReleaseAllHistories();
 		bInitialized = false;
 		bHasLegacyHDDA = false;
@@ -223,6 +230,7 @@ private:
 		FRDGTextureRef VisFacesLighting = nullptr;
 		FRDGBufferRef  ZeroUintBuffer = nullptr;
 		FRDGBufferRef  PersistentTraceIndirectArgs = nullptr;
+		FRDGBufferRef  PersistentNeuralTraceCounter = nullptr;
 	};
 
 	FPoolRDGTextures AcquirePoolTextures(FRDGBuilder& GraphBuilder, bool bForceClear, bool bNeedLegacyHDDA, int32 PoolPreset);

@@ -31,3 +31,9 @@ IMPLEMENT_GLOBAL_SHADER(FIntegrateScreenProbesCS,     "/Plugin/MobileBrickGI/Pri
 IMPLEMENT_GLOBAL_SHADER(FTraceBrickGISpecularCS,      "/Plugin/MobileBrickGI/Private/BrickGISpecular.usf",      "TraceBrickGISpecularCS",      SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBrickGICompositeVS,          "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "BrickGICompositeVS",          SF_Vertex);
 IMPLEMENT_GLOBAL_SHADER(FBrickGICompositePS,          "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "BrickGICompositePS",          SF_Pixel);
+IMPLEMENT_GLOBAL_SHADER(FGenerateAndReprojectNeuralProbesCS, "/Plugin/MobileBrickGI/Private/BrickGINeuralScreenProbe.usf", "GenerateAndReprojectNeuralProbesCS", SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FSetupNeuralTraceIndirectArgsCS,     "/Plugin/MobileBrickGI/Private/BrickGINeuralScreenProbe.usf", "SetupNeuralTraceIndirectArgsCS",     SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FTraceNeuralScreenProbesCS,          "/Plugin/MobileBrickGI/Private/BrickGINeuralScreenProbe.usf", "TraceNeuralScreenProbesCS",          SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FNeuralKPCNFilterAndMipmapCS,        "/Plugin/MobileBrickGI/Private/BrickGINeuralScreenProbe.usf", "NeuralKPCNFilterAndMipmapCS",        SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FIntegrateNeuralScreenProbesCS,      "/Plugin/MobileBrickGI/Private/BrickGINeuralScreenProbe.usf", "IntegrateNeuralScreenProbesCS",      SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FTraceNeuralMirrorSpecCS,            "/Plugin/MobileBrickGI/Private/BrickGINeuralScreenProbe.usf", "TraceNeuralMirrorSpecCS",            SF_Compute);

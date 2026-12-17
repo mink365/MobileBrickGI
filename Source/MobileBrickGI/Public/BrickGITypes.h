@@ -68,6 +68,15 @@ struct FBrickGIClearBrickGPU
 	uint32 AtlasBiasPacked;
 };
 
+// Spec 012: Compact 48-byte packed 20xFP16 reprojected neural latent history for active traced probes
+struct FBrickGIActiveTraceLatentGPU
+{
+	FUintVector4 w0;
+	FUintVector4 w1;
+	FUintVector4 w2;
+};
+static_assert(sizeof(FBrickGIActiveTraceLatentGPU) == 48, "FBrickGIActiveTraceLatentGPU must be 48 bytes");
+
 struct FBrickGIReprojectParams
 {
 	bool bNeedsReprojection = false;
@@ -174,3 +183,8 @@ extern TAutoConsoleVariable<float> CVarBrickGISpecularIntensity;
 extern TAutoConsoleVariable<float> CVarBrickGISpecularMaxRoughness;
 extern TAutoConsoleVariable<int32> CVarBrickGIQualityTier;
 extern TAutoConsoleVariable<int32> CVarBrickGIPoolPreset;
+extern TAutoConsoleVariable<int32> CVarBrickGINeuralProbe;
+extern TAutoConsoleVariable<int32> CVarBrickGIProbeRayCount;
+extern TAutoConsoleVariable<int32> CVarBrickGINeuralKPCN;
+extern TAutoConsoleVariable<int32> CVarBrickGINeuralSpecular;
+extern TAutoConsoleVariable<float> CVarBrickGINeuralMirrorMaxRoughness;

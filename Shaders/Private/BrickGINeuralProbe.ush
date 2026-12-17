@@ -1,0 +1,303 @@
+#pragma once
+
+// ============================================================================
+// MobileBrickGI Spec 012: Neural Directional Latent Probe Encoding & Micro-KPCN
+//   - 17D rotation-equivariant world-space spherical radiance latent:
+//       z0 = (Y_0,  Y_1x,  Y_1y,  Y_1z)   [Luminance L0 + L1]
+//       z1 = (Y_20, Y_21,  Y_22,  Y_23)   [Luminance L2 modes 0..3]
+//       z2 = (Co_0, Co_1x, Co_1y, Co_1z)  [Directional Red-Cyan Chroma L0 + L1]
+//       z3 = (Cg_0, Cg_1x, Cg_1y, Cg_1z)  [Directional Green-Magenta Chroma L0 + L1]
+//       aux = (Y_24, M2_Y, TempDelta, HistAge) [5th L2 + 2nd moment + KPCN stats]
+//   - Model A: Neural Temporal Gate MLP (6 -> 8 -> 3)
+//   - Model B: Probe-Space Micro-KPCN Spatial Filter MLP (8 -> 8 -> 2)
+//   - Model C: SO(3)-Invariant Neural Directional & Specular Decoder MLP (8 -> 12 -> 12 -> 2)
+// ============================================================================
+
+#include "BrickGINeuralWeights.ush"
+
+#define BRICKGI_SH0      0.28209479
+#define BRICKGI_SH1      0.48860251
+#define BRICKGI_SH2_XY   1.09254843
+#define BRICKGI_SH2_YZ   1.09254843
+#define BRICKGI_SH2_Z2   0.31539157
+#define BRICKGI_SH2_XZ   1.09254843
+#define BRICKGI_SH2_X2Y2 0.54627422
+#define BRICKGI_INV_SQRT_PI 0.56418958
+#define BRICKGI_PI_TIMES_SH0 0.88622693
+
+struct FBrickGINeuralLatent
+{
+	bhalf4 z0;
+	bhalf4 z1;
+	bhalf4 z2;
+	bhalf4 z3;
+	bhalf4 aux;
+};
+
+// Matches C++ FBrickGIActiveTraceLatentGPU (48 bytes = 3 x uint4; packs 20 x FP16 into 10 uints)
+struct FBrickGIActiveTraceLatentGPU
+{
+	uint4 w0; // z0.xy, z0.zw, z1.xy, z1.zw
+	uint4 w1; // z2.xy, z2.zw, z3.xy, z3.zw
+	uint4 w2; // aux.xy, aux.zw, pad, pad
+};
+
+FBrickGINeuralLatent ZeroNeuralLatent()
+{
+	FBrickGINeuralLatent L;
+	L.z0  = bhalf4(0.0, 0.0, 0.0, 0.0);
+	L.z1  = bhalf4(0.0, 0.0, 0.0, 0.0);
+	L.z2  = bhalf4(0.0, 0.0, 0.0, 0.0);
+	L.z3  = bhalf4(0.0, 0.0, 0.0, 0.0);
+	L.aux = bhalf4(0.0, 0.0, 0.0, 0.0);
+	return L;
+}
+
+uint NeuralPackH2(bhalf2 v)
+{
+	return (f32tof16(float(v.x)) & 0xFFFFu) | ((f32tof16(float(v.y)) & 0xFFFFu) << 16u);
+}
+
+bhalf2 NeuralUnpackH2(uint p)
+{
+	return bhalf2(f16tof32(p & 0xFFFFu), f16tof32(p >> 16u));
+}
+
+FBrickGIActiveTraceLatentGPU PackActiveTraceLatent(FBrickGINeuralLatent L)
+{
+	FBrickGIActiveTraceLatentGPU P;
+	P.w0 = uint4(NeuralPackH2(L.z0.xy), NeuralPackH2(L.z0.zw), NeuralPackH2(L.z1.xy), NeuralPackH2(L.z1.zw));
+	P.w1 = uint4(NeuralPackH2(L.z2.xy), NeuralPackH2(L.z2.zw), NeuralPackH2(L.z3.xy), NeuralPackH2(L.z3.zw));
+	P.w2 = uint4(NeuralPackH2(L.aux.xy), NeuralPackH2(L.aux.zw), 0u, 0u);
+	return P;
+}
+
+FBrickGINeuralLatent UnpackActiveTraceLatent(FBrickGIActiveTraceLatentGPU P)
+{
+	FBrickGINeuralLatent L;
+	L.z0  = bhalf4(NeuralUnpackH2(P.w0.x), NeuralUnpackH2(P.w0.y));
+	L.z1  = bhalf4(NeuralUnpackH2(P.w0.z), NeuralUnpackH2(P.w0.w));
+	L.z2  = bhalf4(NeuralUnpackH2(P.w1.x), NeuralUnpackH2(P.w1.y));
+	L.z3  = bhalf4(NeuralUnpackH2(P.w1.z), NeuralUnpackH2(P.w1.w));
+	L.aux = bhalf4(NeuralUnpackH2(P.w2.x), NeuralUnpackH2(P.w2.y));
+	return L;
+}
+
+// Cache-line-aligned 2x2 quad load/store in single Texture2D<float4> (ProbeGridSize * 2) + Aux (ProbeGridSize)
+FBrickGINeuralLatent LoadProbeLatent(Texture2D<float4> LatentTex, Texture2D<float4> AuxTex, int2 ProbeCoord)
+{
+	int2 Q = ProbeCoord << 1;
+	FBrickGINeuralLatent L;
+	L.z0  = bhalf4(LatentTex.Load(int3(Q + int2(0, 0), 0)));
+	L.z1  = bhalf4(LatentTex.Load(int3(Q + int2(1, 0), 0)));
+	L.z2  = bhalf4(LatentTex.Load(int3(Q + int2(0, 1), 0)));
+	L.z3  = bhalf4(LatentTex.Load(int3(Q + int2(1, 1), 0)));
+	L.aux = bhalf4(AuxTex.Load(int3(ProbeCoord, 0)));
+	return L;
+}
+
+void StoreProbeLatent(RWTexture2D<float4> RWLatent, RWTexture2D<float4> RWAux, uint2 ProbeCoord, FBrickGINeuralLatent L)
+{
+	uint2 Q = ProbeCoord << 1u;
+	RWLatent[Q + uint2(0u, 0u)] = float4(L.z0);
+	RWLatent[Q + uint2(1u, 0u)] = float4(L.z1);
+	RWLatent[Q + uint2(0u, 1u)] = float4(L.z2);
+	RWLatent[Q + uint2(1u, 1u)] = float4(L.z3);
+	RWAux[ProbeCoord]           = float4(L.aux);
+}
+
+void NeuralEvalSH9(float3 d, out float4 b0, out float4 b1, out float b8)
+{
+	b0 = float4(BRICKGI_SH0, BRICKGI_SH1 * d.x, BRICKGI_SH1 * d.y, BRICKGI_SH1 * d.z);
+	b1 = float4(
+		BRICKGI_SH2_XY * d.x * d.y,
+		BRICKGI_SH2_YZ * d.y * d.z,
+		BRICKGI_SH2_Z2 * (3.0 * d.z * d.z - 1.0),
+		BRICKGI_SH2_XZ * d.x * d.z);
+	b8 = BRICKGI_SH2_X2Y2 * (d.x * d.x - d.y * d.y);
+}
+
+bhalf NeuralLeakyReLU(bhalf x)
+{
+	return (x > bhalf(0.0)) ? x : (bhalf(0.1) * x);
+}
+
+bhalf4 NeuralLeakyReLU4(bhalf4 x)
+{
+	return max(x, x * bhalf(0.1));
+}
+
+bhalf NeuralSigmoid(bhalf x)
+{
+	bhalf c = clamp(x, bhalf(-10.0), bhalf(10.0));
+	return rcp(bhalf(1.0) + exp2(-c * bhalf(1.442695)));
+}
+
+bhalf NeuralSoftplusAlg(bhalf x)
+{
+	return bhalf(0.5) * (x + sqrt(x * x + bhalf(0.25)));
+}
+
+// ============================================================================
+// Model A: Neural Temporal Gate MLP (6 -> 8 -> 3, 83 FP16 params)
+// Returns: (AlphaL0 in [0.12, 0.96], AlphaDir in [0.08, 0.92], FireflyFactor in [1.6, 6.0])
+// ============================================================================
+bhalf3 EvalNeuralTemporalGate(bhalf4 t0123, bhalf4 t4500)
+{
+	bhalf4 h0 = bhalf4(
+		dot(kNeuralTempW1[0],  t0123) + dot(kNeuralTempW1[1],  t4500),
+		dot(kNeuralTempW1[2],  t0123) + dot(kNeuralTempW1[3],  t4500),
+		dot(kNeuralTempW1[4],  t0123) + dot(kNeuralTempW1[5],  t4500),
+		dot(kNeuralTempW1[6],  t0123) + dot(kNeuralTempW1[7],  t4500)) + kNeuralTempB1[0];
+	bhalf4 h1 = bhalf4(
+		dot(kNeuralTempW1[8],  t0123) + dot(kNeuralTempW1[9],  t4500),
+		dot(kNeuralTempW1[10], t0123) + dot(kNeuralTempW1[11], t4500),
+		dot(kNeuralTempW1[12], t0123) + dot(kNeuralTempW1[13], t4500),
+		dot(kNeuralTempW1[14], t0123) + dot(kNeuralTempW1[15], t4500)) + kNeuralTempB1[1];
+	h0 = NeuralLeakyReLU4(h0);
+	h1 = NeuralLeakyReLU4(h1);
+
+	bhalf o0 = dot(kNeuralTempW2[0], h0) + dot(kNeuralTempW2[1], h1) + kNeuralTempB2[0].x;
+	bhalf o1 = dot(kNeuralTempW2[2], h0) + dot(kNeuralTempW2[3], h1) + kNeuralTempB2[0].y;
+	bhalf o2 = dot(kNeuralTempW2[4], h0) + dot(kNeuralTempW2[5], h1) + kNeuralTempB2[0].z;
+
+	return bhalf3(
+		bhalf(0.12) + bhalf(0.84) * NeuralSigmoid(o0),
+		bhalf(0.08) + bhalf(0.84) * NeuralSigmoid(o1),
+		bhalf(1.60) + bhalf(4.40) * NeuralSigmoid(o2));
+}
+
+// ============================================================================
+// Model B: Probe-Space Micro-KPCN Spatial Filter MLP (8 -> 8 -> 2, 90 FP16 params)
+// Returns: (LogW_L0, LogW_Dir) clamped to [-10, 1.5]
+// ============================================================================
+bhalf2 EvalNeuralKPCNWeights(bhalf4 g0123, bhalf4 g4567)
+{
+	bhalf4 h0 = bhalf4(
+		dot(kNeuralKPCNW1[0],  g0123) + dot(kNeuralKPCNW1[1],  g4567),
+		dot(kNeuralKPCNW1[2],  g0123) + dot(kNeuralKPCNW1[3],  g4567),
+		dot(kNeuralKPCNW1[4],  g0123) + dot(kNeuralKPCNW1[5],  g4567),
+		dot(kNeuralKPCNW1[6],  g0123) + dot(kNeuralKPCNW1[7],  g4567)) + kNeuralKPCNB1[0];
+	bhalf4 h1 = bhalf4(
+		dot(kNeuralKPCNW1[8],  g0123) + dot(kNeuralKPCNW1[9],  g4567),
+		dot(kNeuralKPCNW1[10], g0123) + dot(kNeuralKPCNW1[11], g4567),
+		dot(kNeuralKPCNW1[12], g0123) + dot(kNeuralKPCNW1[13], g4567),
+		dot(kNeuralKPCNW1[14], g0123) + dot(kNeuralKPCNW1[15], g4567)) + kNeuralKPCNB1[1];
+	h0 = NeuralLeakyReLU4(h0);
+	h1 = NeuralLeakyReLU4(h1);
+
+	bhalf o0 = dot(kNeuralKPCNW2[0], h0) + dot(kNeuralKPCNW2[1], h1) + kNeuralKPCNB2[0].x;
+	bhalf o1 = dot(kNeuralKPCNW2[2], h0) + dot(kNeuralKPCNW2[3], h1) + kNeuralKPCNB2[0].y;
+	return clamp(bhalf2(o0, o1), bhalf2(-10.0, -10.0), bhalf2(1.5, 1.5));
+}
+
+// ============================================================================
+// Model C: SO(3)-Invariant Neural Directional & Specular Decoder (8 -> 12 -> 12 -> 2)
+// Decodes both non-negative high-order Diffuse Irradiance (bIsDiffuse=true, Roughness=1.0)
+// and Roughness-adaptive Glossy Specular Radiance (bIsDiffuse=false, Roughness in [0.05..0.95]).
+// ============================================================================
+bhalf3 EvalNeuralLatentRadiance(FBrickGINeuralLatent L, bhalf3 SurfaceNorm, bhalf3 QueryDir, bhalf Roughness, bool bIsDiffuse)
+{
+	float c0 = max(float(L.z0.x), 0.0);
+	if (c0 <= 1e-5)
+	{
+		return bhalf3(0.0, 0.0, 0.0);
+	}
+
+	float  InvC0 = rcp(c0);
+	float3 Wq    = float3(QueryDir);
+	float4 bw0, bw1;
+	float  bw8;
+	NeuralEvalSH9(Wq, bw0, bw1, bw8);
+
+	float3 L1Vec = float3(L.z0.yzw) * InvC0;
+	float  L1Len = sqrt(max(dot(L1Vec, L1Vec), 0.0));
+	float3 L1N   = (L1Len > 1e-4) ? (L1Vec * rcp(L1Len)) : float3(0.0, 0.0, 0.0);
+	float4 L2Vec = float4(L.z1) * InvC0;
+	float  L2_4  = float(L.aux.x) * InvC0;
+	float  L2Len = sqrt(max(dot(L2Vec, L2Vec) + L2_4 * L2_4, 0.0));
+
+	bhalf f0 = bhalf(clamp(dot(L1Vec, bw0.yzw), -4.0, 4.0));
+	bhalf f1 = bhalf(clamp(dot(L2Vec, bw1) + L2_4 * bw8, -4.0, 4.0));
+	bhalf f2 = bhalf(min(L1Len, 3.0));
+	bhalf f3 = bhalf(min(L2Len, 4.0));
+	bhalf f4 = bhalf(clamp(dot(L1N, Wq), -1.0, 1.0));
+	bhalf f5 = Roughness;
+	bhalf f6 = Roughness * Roughness;
+	bhalf f7 = saturate(dot(SurfaceNorm, QueryDir));
+
+	bhalf4 in0 = bhalf4(f0, f1, f2, f3);
+	bhalf4 in1 = bhalf4(f4, f5, f6, f7);
+
+	// Layer 1: 8 -> 12
+	bhalf4 h1_0 = NeuralLeakyReLU4(bhalf4(
+		dot(kNeuralDecW1[0],  in0) + dot(kNeuralDecW1[1],  in1),
+		dot(kNeuralDecW1[2],  in0) + dot(kNeuralDecW1[3],  in1),
+		dot(kNeuralDecW1[4],  in0) + dot(kNeuralDecW1[5],  in1),
+		dot(kNeuralDecW1[6],  in0) + dot(kNeuralDecW1[7],  in1)) + kNeuralDecB1[0]);
+	bhalf4 h1_1 = NeuralLeakyReLU4(bhalf4(
+		dot(kNeuralDecW1[8],  in0) + dot(kNeuralDecW1[9],  in1),
+		dot(kNeuralDecW1[10], in0) + dot(kNeuralDecW1[11], in1),
+		dot(kNeuralDecW1[12], in0) + dot(kNeuralDecW1[13], in1),
+		dot(kNeuralDecW1[14], in0) + dot(kNeuralDecW1[15], in1)) + kNeuralDecB1[1]);
+	bhalf4 h1_2 = NeuralLeakyReLU4(bhalf4(
+		dot(kNeuralDecW1[16], in0) + dot(kNeuralDecW1[17], in1),
+		dot(kNeuralDecW1[18], in0) + dot(kNeuralDecW1[19], in1),
+		dot(kNeuralDecW1[20], in0) + dot(kNeuralDecW1[21], in1),
+		dot(kNeuralDecW1[22], in0) + dot(kNeuralDecW1[23], in1)) + kNeuralDecB1[2]);
+
+	// Layer 2: 12 -> 12
+	bhalf4 h2_0 = NeuralLeakyReLU4(bhalf4(
+		dot(kNeuralDecW2[0],  h1_0) + dot(kNeuralDecW2[1],  h1_1) + dot(kNeuralDecW2[2],  h1_2),
+		dot(kNeuralDecW2[3],  h1_0) + dot(kNeuralDecW2[4],  h1_1) + dot(kNeuralDecW2[5],  h1_2),
+		dot(kNeuralDecW2[6],  h1_0) + dot(kNeuralDecW2[7],  h1_1) + dot(kNeuralDecW2[8],  h1_2),
+		dot(kNeuralDecW2[9],  h1_0) + dot(kNeuralDecW2[10], h1_1) + dot(kNeuralDecW2[11], h1_2)) + kNeuralDecB2[0]);
+	bhalf4 h2_1 = NeuralLeakyReLU4(bhalf4(
+		dot(kNeuralDecW2[12], h1_0) + dot(kNeuralDecW2[13], h1_1) + dot(kNeuralDecW2[14], h1_2),
+		dot(kNeuralDecW2[15], h1_0) + dot(kNeuralDecW2[16], h1_1) + dot(kNeuralDecW2[17], h1_2),
+		dot(kNeuralDecW2[18], h1_0) + dot(kNeuralDecW2[19], h1_1) + dot(kNeuralDecW2[20], h1_2),
+		dot(kNeuralDecW2[21], h1_0) + dot(kNeuralDecW2[22], h1_1) + dot(kNeuralDecW2[23], h1_2)) + kNeuralDecB2[1]);
+	bhalf4 h2_2 = NeuralLeakyReLU4(bhalf4(
+		dot(kNeuralDecW2[24], h1_0) + dot(kNeuralDecW2[25], h1_1) + dot(kNeuralDecW2[26], h1_2),
+		dot(kNeuralDecW2[27], h1_0) + dot(kNeuralDecW2[28], h1_1) + dot(kNeuralDecW2[29], h1_2),
+		dot(kNeuralDecW2[30], h1_0) + dot(kNeuralDecW2[31], h1_1) + dot(kNeuralDecW2[32], h1_2),
+		dot(kNeuralDecW2[33], h1_0) + dot(kNeuralDecW2[34], h1_1) + dot(kNeuralDecW2[35], h1_2)) + kNeuralDecB2[2]);
+
+	// Layer 3: 12 -> 2
+	bhalf o0 = dot(kNeuralDecW3[0], h2_0) + dot(kNeuralDecW3[1], h2_1) + dot(kNeuralDecW3[2], h2_2) + kNeuralDecB3[0].x;
+	bhalf o1 = dot(kNeuralDecW3[3], h2_0) + dot(kNeuralDecW3[4], h2_1) + dot(kNeuralDecW3[5], h2_2) + kNeuralDecB3[0].y;
+
+	// Analytical L2 SH residual anchor (exact 2.0 on uniform upper hemisphere, non-negative via algebraic softplus)
+	bhalf shL1     = f0 * bhalf(1.0 / BRICKGI_SH0);
+	bhalf shL2     = f1 * bhalf(1.0 / BRICKGI_SH0);
+	bhalf shAnchor = bIsDiffuse
+		? (bhalf(1.0) + bhalf(0.66667) * shL1 + bhalf(0.25) * shL2)
+		: (bhalf(1.0) + bhalf(0.65)    * shL1 + bhalf(0.35) * shL2);
+	bhalf GainY      = NeuralSoftplusAlg(shAnchor + o0);
+	bhalf ChromaGain = bhalf(0.20) + bhalf(2.30) * NeuralSigmoid(o1);
+
+	float ScaleBase = bIsDiffuse ? (c0 * BRICKGI_PI_TIMES_SH0) : (c0 * BRICKGI_SH0);
+	float OutY      = ScaleBase * float(GainY);
+
+	// Directional YCoCg chroma reconstruction with gamut-safe clamping (zero negative RGB ringing!)
+	float CScale = bIsDiffuse ? 3.14159265 : 1.0;
+	float CoRaw  = (float(L.z2.x) * bw0.x + float(ChromaGain) * dot(float3(L.z2.yzw), bw0.yzw)) * CScale;
+	float CgRaw  = (float(L.z3.x) * bw0.x + float(ChromaGain) * dot(float3(L.z3.yzw), bw0.yzw)) * CScale;
+
+	// Gamut guard: in YCoCg, R = Y + Co - Cg >= 0, G = Y + Cg >= 0, B = Y - Co - Cg >= 0
+	// => |Co| + |Cg| <= Y ensures strictly non-negative saturated RGB without hue clipping!
+	float MaxChroma = OutY * 0.98;
+	float ChromaMag = abs(CoRaw) + abs(CgRaw);
+	if (ChromaMag > MaxChroma && ChromaMag > 1e-5)
+	{
+		float k = MaxChroma / ChromaMag;
+		CoRaw *= k;
+		CgRaw *= k;
+	}
+
+	float Tmp = OutY - CgRaw;
+	return bhalf3(
+		max(Tmp + CoRaw, 0.0),
+		max(OutY + CgRaw, 0.0),
+		max(Tmp - CoRaw, 0.0));
+}

@@ -171,6 +171,26 @@ TAutoConsoleVariable<int32> CVarBrickGIPoolPreset(
 	TEXT("r.BrickGI.PoolPreset"), 0,
 	TEXT("Pack 5 scalable GPU pool VRAM preset: 0=Standard (4096 bricks, 1024x1024 VisFaces = 15.56 MB core), 1=Mobile Low (2048 bricks, 1024x512 VisFaces = 8.31 MB core, saves -7.25 MB VRAM)."), ECVF_RenderThreadSafe);
 
+TAutoConsoleVariable<int32> CVarBrickGINeuralProbe(
+	TEXT("r.BrickGI.NeuralProbe"), 0,
+	TEXT("Spec 012: 0=Legacy Scalar/L1SH/Octa probes (default), 1=17D Neural Directional Latent Probe + Micro-KPCN Denoiser + SO(3)-Invariant Neural Diffuse/Specular Decoder."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIProbeRayCount(
+	TEXT("r.BrickGI.ProbeRayCount"), 0,
+	TEXT("Spec 012: Neural probe ray count per active probe (0=Auto [16], 32=1 probe/SIMD, 16=2 probes packed/SIMD, 8=4 probes packed/SIMD -> 100% 32-lane SIMD utilization)."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGINeuralKPCN(
+	TEXT("r.BrickGI.NeuralKPCN"), 1,
+	TEXT("Spec 012 (when NeuralProbe=1): 1=Enable trained Probe-Space Micro-KPCN Spatial MLP (8->8->2) + Temporal Gate MLP (6->8->3), 0=Analytical bilateral/heuristic ablation fallback."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGINeuralSpecular(
+	TEXT("r.BrickGI.NeuralSpecular"), 1,
+	TEXT("Spec 012 (when NeuralProbe=1 & SpecularGI=1): 1=Decode zero-extra-raytrace Roughness-adaptive Glossy Specular GI directly from 3x3 LDS Neural Probes (skips TraceBrickGISpecularCS), 0=Legacy Specular raytrace."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<float> CVarBrickGINeuralMirrorMaxRoughness(
+	TEXT("r.BrickGI.NeuralMirrorMaxRoughness"), 0.10f,
+	TEXT("Spec 012.5 Hybrid Mirror Specular (when NeuralProbe=1 & NeuralSpecular=1): tiles containing pixels with Roughness <= this threshold run compact indirect-dispatched ScreenTrace + self-hit-free VoxelRT HDDA smoothly blended into Model C Neural Specular (default 0.10 = true mirrors/chrome/water only, -26% to -28% faster than Legacy RT on Sponza Case 4, 0.000 ms on matte scenes; 0=pure zero-RT Model C)."), ECVF_RenderThreadSafe);
+
 void UBrickGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);

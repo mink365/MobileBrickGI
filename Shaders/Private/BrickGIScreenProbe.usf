@@ -3646,6 +3646,28 @@ float3 DecodeGBufferNormalSimple(uint2 PixelPos)
 	return (lenSq > 1e-4) ? (N * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
 }
 
+#if BRICKGI_HALF_RES && BRICKGI_COMPOSITE_FAST_PATH
+float2 ComputeHalfResBilateralUV(uint2 LocalPx, float DeviceZ)
+{
+	float  FullDepth    = min(ConvertDeviceZToLinear(DeviceZ), 65000.0);
+	float  InvFullDepth = rcp(max(FullDepth, 10.0));
+	float2 HalfCoordF   = float2(LocalPx) * 0.5;
+	int2   BaseH        = int2(floor(HalfCoordF));
+	bhalf2 Frac         = bhalf2(HalfCoordF - float2(BaseH));
+	float4 D4 = PrevIndirectHistoryDepthTex.GatherRed(LinearClampSampler, (float2(BaseH) + 1.0) * InvGIMapSize);
+	bhalf4 RelD      = bhalf4(clamp((FullDepth - D4) * InvFullDepth, -2.0, 2.0));
+	bhalf4 DepthW    = rcp(bhalf4(1.0, 1.0, 1.0, 1.0) + (RelD * RelD) * bhalf(1000.0));
+	bhalf4 ValidW    = bhalf4(D4.w > 0.0 ? 1.0 : 0.0, D4.z > 0.0 ? 1.0 : 0.0, D4.x > 0.0 ? 1.0 : 0.0, D4.y > 0.0 ? 1.0 : 0.0);
+	bhalf  OneMinusX = bhalf(1.0) - Frac.x;
+	bhalf  OneMinusY = bhalf(1.0) - Frac.y;
+	bhalf4 SpatialW  = bhalf4(OneMinusX * OneMinusY, Frac.x * OneMinusY, OneMinusX * Frac.y, Frac.x * Frac.y) + bhalf(1e-4);
+	bhalf4 W         = ValidW * SpatialW * DepthW.wzxy;
+	bhalf  WSum      = (W.x + W.y) + (W.z + W.w);
+	bhalf2 BiUV      = (WSum > bhalf(1e-4)) ? (bhalf2(W.y + W.w, W.z + W.w) * rcp(WSum)) : Frac;
+	return (float2(BaseH) + 0.5 + float2(BiUV)) * InvGIMapSize;
+}
+#endif
+
 #if BRICKGI_HALF_RES
 bhalf3 SampleHalfResIndirectGI(uint2 LocalPx, float DeviceZ)
 {
@@ -3657,32 +3679,16 @@ bhalf3 SampleHalfResIndirectGI(uint2 LocalPx, float DeviceZ)
 	}
 #endif
 
+#if BRICKGI_COMPOSITE_FAST_PATH
+	// Branchless 1-Tap Bilateral-UV-Shift Hardware Bilinear Upsample
+	return bhalf3(PrevIndirectHistoryTex.SampleLevel(LinearClampSampler, ComputeHalfResBilateralUV(LocalPx, DeviceZ), 0));
+#else
 	float  FullDepth    = min(ConvertDeviceZToLinear(DeviceZ), 65000.0);
 	float  InvFullDepth = rcp(max(FullDepth, 10.0));
 	float2 HalfCoordF   = float2(LocalPx) * 0.5;
 	int2   BaseH        = int2(floor(HalfCoordF));
 	bhalf2 Frac         = bhalf2(HalfCoordF - float2(BaseH));
-
-	// Single GatherRed fetches 2x2 half-res depths: w=(0,0), z=(1,0), x=(0,1), y=(1,1)
 	float4 D4 = PrevIndirectHistoryDepthTex.GatherRed(LinearClampSampler, (float2(BaseH) + 1.0) * InvGIMapSize);
-#if BRICKGI_COMPOSITE_FAST_PATH
-	// Branchless 1-Tap Bilateral-UV-Shift Hardware Bilinear Upsample:
-	// Zero dynamic branches, zero warp divergence, zero 4-tap Load register bloat on Apple A19 Pro!
-	bhalf4 RelD      = bhalf4(clamp((FullDepth - D4) * InvFullDepth, -2.0, 2.0));
-	bhalf4 DepthW    = rcp(bhalf4(1.0, 1.0, 1.0, 1.0) + (RelD * RelD) * bhalf(1000.0));
-	bhalf4 ValidW    = bhalf4(D4.w > 0.0 ? 1.0 : 0.0, D4.z > 0.0 ? 1.0 : 0.0, D4.x > 0.0 ? 1.0 : 0.0, D4.y > 0.0 ? 1.0 : 0.0);
-	bhalf  OneMinusX = bhalf(1.0) - Frac.x;
-	bhalf  OneMinusY = bhalf(1.0) - Frac.y;
-	bhalf4 SpatialW  = bhalf4(OneMinusX * OneMinusY, Frac.x * OneMinusY, OneMinusX * Frac.y, Frac.x * Frac.y) + bhalf(1e-4);
-	// Reorder DepthW from GatherRed (x=01, y=11, z=10, w=00) -> (H00, H10, H01, H11)
-	bhalf4 W         = ValidW * SpatialW * DepthW.wzxy;
-	bhalf  WSum      = (W.x + W.y) + (W.z + W.w);
-	bhalf2 BiUV      = (WSum > bhalf(1e-4))
-		? (bhalf2(W.y + W.w, W.z + W.w) * rcp(WSum))
-		: Frac;
-	return bhalf3(PrevIndirectHistoryTex.SampleLevel(
-		LinearClampSampler, (float2(BaseH) + 0.5 + float2(BiUV)) * InvGIMapSize, 0));
-#else
 	// Exact 4-tap Load depth-bilateral upsample fallback (r.BrickGI.CompositeFastPath 0)
 	int2   MaxH = int2(GIMapSize) - 1;
 	int2 H00 = clamp(BaseH + int2(0, 0), int2(0, 0), MaxH);
@@ -3796,7 +3802,8 @@ bhalf4 BrickGICompositePS(
 	bhalf3 IndirectIrradiance = bhalf3(PrevIndirectHistoryTex.Load(int3(LocalPx, 0)));
 #endif
 	bhalf3 BaseColor = (HasGBufferC != 0u) ? bhalf3(GBufferCTex.Load(int3(PixelPos, 0)).rgb) : bhalf3(0.65, 0.65, 0.65);
-	return bhalf4(bhalf3(float3(BaseColor * IndirectIrradiance) * PreExposureOverPi), bhalf(0.0));
+	bhalf  Metallic  = (HasGBufferB != 0u) ? bhalf(GBufferBTex.Load(int3(PixelPos, 0)).r) : bhalf(0.0);
+	return bhalf4(bhalf3(float3(BaseColor * (bhalf(1.0) - Metallic) * IndirectIrradiance) * PreExposureOverPi), bhalf(0.0));
 }
 #else
 float4 BrickGICompositePS(
@@ -3836,7 +3843,11 @@ float4 BrickGICompositePS(
 #endif
 
 	bhalf3 IndirectIrradiance;
-#if BRICKGI_HALF_RES
+#if BRICKGI_HALF_RES && BRICKGI_COMPOSITE_FAST_PATH && BRICKGI_SPECULAR_GI
+	// Spec 012: Compute single GatherRed depth-bilateral UV once and share between Diffuse & Specular GI!
+	float2 SharedHalfUV = ComputeHalfResBilateralUV(LocalPx, DeviceZ);
+	IndirectIrradiance  = bhalf3(PrevIndirectHistoryTex.SampleLevel(LinearClampSampler, SharedHalfUV, 0));
+#elif BRICKGI_HALF_RES
 	IndirectIrradiance = SampleHalfResIndirectGI(LocalPx, DeviceZ);
 #else
 	IndirectIrradiance = bhalf3(PrevIndirectHistoryTex.Load(int3(LocalPx, 0)));
@@ -3880,12 +3891,17 @@ float4 BrickGICompositePS(
 		float3 EnvBRDF   = BrickGIEnvBRDFApprox(F0, Roughness, NoV);
 		float  RoughFade = 1.0 - smoothstep(SpecularMaxRoughness * 0.55, SpecularMaxRoughness, Roughness);
 		float  GrazingAO = lerp(saturate(NoV * 2.5 + 0.15), 1.0, Metallic);
+#if BRICKGI_HALF_RES && BRICKGI_COMPOSITE_FAST_PATH
+		float3 SpecRad   = float3(SpecularHistoryTex.SampleLevel(LinearClampSampler, SharedHalfUV, 0));
+#else
 		float3 SpecRad   = float3(SampleHalfResSpecularGI(LocalPx, DeviceZ));
+#endif
 		IndirectOut += EnvBRDF * SpecRad * (SpecularIntensity * RoughFade * GrazingAO * PreExposure);
 	}
 	return float4(IndirectOut, 0.0);
 #else
-	return float4(float3(BaseColor) * float3(IndirectIrradiance) * PreExposureOverPi, 0.0);
+	float Metallic = (HasGBufferB != 0u) ? GBufferBTex.Load(int3(PixelPos, 0)).r : 0.0;
+	return float4(float3(BaseColor) * (1.0 - Metallic) * float3(IndirectIrradiance) * PreExposureOverPi, 0.0);
 #endif
 }
 #endif
