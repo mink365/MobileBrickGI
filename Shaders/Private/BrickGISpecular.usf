@@ -63,6 +63,7 @@ float3   WorldOriginCm;
 float    VoxelSizeCm;
 float3   SkyAmbientColor;
 float    SkyIntensity;
+float    SpecularSkyScale;
 
 float SpecConvertDeviceZToLinear(float DeviceZ)
 {
@@ -320,11 +321,11 @@ void TraceBrickGISpecularCS(
 				{
 					// Roughness-driven cubemap mip so mirror/glossy metals get crisp sky reflections!
 					float SpecMip = lerp(0.0, SkyLightCubemapMip, saturate(Roughness));
-					RayRad = TextureCubeSampleLevel(SkyLightCubemap, SkyLightCubemapSampler, RayDir, SpecMip).rgb * View.SkyLightColor.rgb * SkyIntensity;
+					RayRad = TextureCubeSampleLevel(SkyLightCubemap, SkyLightCubemapSampler, RayDir, SpecMip).rgb * View.SkyLightColor.rgb * (SkyIntensity * SpecularSkyScale);
 				}
 				else
 				{
-					RayRad = SkyAmbientColor * SkyIntensity;
+					RayRad = SkyAmbientColor * (SkyIntensity * SpecularSkyScale);
 				}
 			}
 		}

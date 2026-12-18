@@ -124,6 +124,13 @@ FBrickGIViewExtension::~FBrickGIViewExtension()
 	FMobileTileCompositeHooks::PreLightingComputeDelegate.Unbind();
 	FMobileTileCompositeHooks::InLightingCompositeDelegate.Unbind();
 #endif
+	for (FPageCursorReadbackSlot& Slot : PageCursorReadbacks)
+	{
+		Slot.Readback.Reset();
+		Slot.Meta.Reset();
+		Slot.World = nullptr;
+		Slot.bInFlight = false;
+	}
 	GPUPool.ReleaseAll();
 }
 
@@ -157,6 +164,7 @@ void FBrickGIViewExtension::UnregisterWorldUpload(const UWorld* World)
 	WorldUploads.Remove(World);
 	PendingWorldMutations.Remove(World);
 	PendingHwVoxRetryBricks.Remove(World);
+	PendingPageReclaims.Remove(World);
 	if (WorldUploads.IsEmpty())
 	{
 		ActiveUpload.Reset();
@@ -170,6 +178,58 @@ void FBrickGIViewExtension::ConsumeHwVoxRetryBricks(const UWorld* World, TArray<
 	{
 		OutGlobalBricks.Append(*Found);
 		Found->Reset();
+	}
+}
+
+void FBrickGIViewExtension::ConsumeCompletedPageReclaims(const UWorld* World, TArray<FBrickPageReclaimResult>& OutResults)
+{
+	FScopeLock Lock(&DataLock);
+	if (TArray<FBrickPageReclaimResult>* Found = PendingPageReclaims.Find(World))
+	{
+		OutResults.Append(*Found);
+		Found->Reset();
+	}
+}
+
+void FBrickGIViewExtension::PollPageCursorReadbacks()
+{
+	for (FPageCursorReadbackSlot& Slot : PageCursorReadbacks)
+	{
+		if (Slot.bInFlight && Slot.Readback && Slot.Readback->IsReady())
+		{
+			const uint32 NumEntries = uint32(Slot.Meta.Num());
+			const uint32 NumBytes = NumEntries * sizeof(uint32);
+			if (NumBytes > 0u)
+			{
+				const uint32* Data = static_cast<const uint32*>(Slot.Readback->Lock(NumBytes));
+				if (Data && Slot.World)
+				{
+					FScopeLock Lock(&DataLock);
+					if (WorldUploads.Contains(Slot.World))
+					{
+						TArray<FBrickPageReclaimResult>& OutList = PendingPageReclaims.FindOrAdd(Slot.World);
+						for (uint32 idx = 0u; idx < NumEntries; ++idx)
+						{
+							const FBrickPageReclaimMeta& M = Slot.Meta[idx];
+							const uint32 UsedPages = FMath::Clamp(FMath::DivideAndRoundUp(Data[idx], 64u), 1u, FMath::Max(M.AllocatedPages, 1u));
+							if (UsedPages < M.AllocatedPages)
+							{
+								FBrickPageReclaimResult Res;
+								Res.GlobalCoord   = M.GlobalCoord;
+								Res.AllocationGen = M.AllocationGen;
+								Res.UsedPages     = UsedPages;
+								Res.ResetGen      = M.ResetGen;
+								OutList.Add(Res);
+							}
+						}
+					}
+				}
+				Slot.Readback->Unlock();
+			}
+			Slot.Meta.Reset();
+			Slot.World = nullptr;
+			Slot.bInFlight = false;
+		}
 	}
 }
 
@@ -686,6 +746,10 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 
 	const FVector3f SkyCol(Upload->SkyAmbientColor.R, Upload->SkyAmbientColor.G, Upload->SkyAmbientColor.B);
 	const float SkyIntensity = CVarBrickGISkyIntensity.GetValueOnRenderThread();
+	const float SpecularSkyScale = FMath::Max(0.0f, CVarBrickGISpecularSkyScale.GetValueOnRenderThread());
+
+	// Pack 6 P0-3: Non-blocking poll of any completed GPU PageCursor readbacks
+	PollPageCursorReadbacks();
 
 	// ========================================================================
 	// STAGE 1: BRICKLIZER (FIFO queue drain: ZERO dropped bricks even during GT>RT hitches!)
@@ -780,8 +844,14 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			FRDGBufferRef PageCursorBuf = GraphBuilder.CreateBuffer(
 				FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), NumBricks), TEXT("BrickGI.PageCursor"));
 
+			// Pack 6 P0-4: Per-subblock 64-bit TempBrickSolidMask (64 B/brick) lets Resolve/FixHoles/VisFaceCompact skip ~85-90% empty voxels!
+			const bool bUseTempSolidMask = bRunHwVox && !bNeedLegacyHDDA;
+			FRDGBufferRef TempBrickSolidMaskBuf = nullptr;
 			if (bRunHwVox)
 			{
+				TempBrickSolidMaskBuf = GraphBuilder.CreateBuffer(
+					FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector2), FMath::Max(NumBricks * 8u, 1u)),
+					TEXT("BrickGI.TempBrickSolidMask"));
 				TArray<FIntVector3> FallbackGlobalBricks;
 				AddBrickHwVoxelizationPass(
 					GraphBuilder,
@@ -791,6 +861,8 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 					Mut->WorldOriginCm,
 					Mut->VoxelSizeCm,
 					TempFacesA,
+					TempBrickSolidMaskBuf,
+					bUseTempSolidMask,
 					&FallbackGlobalBricks);
 				if (ViewWorld && !FallbackGlobalBricks.IsEmpty())
 				{
@@ -804,6 +876,11 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			}
 			else
 			{
+				const FUintVector2 ZeroMask(0u, 0u);
+				TempBrickSolidMaskBuf = CreateStructuredBuffer(
+					GraphBuilder, TEXT("BrickGI.DummySolidMask"),
+					sizeof(FUintVector2), 1u, &ZeroMask, sizeof(FUintVector2));
+
 				FRDGBufferRef TriBuf = CreateStructuredBuffer(
 					GraphBuilder, TEXT("BrickGI.VoxelizerTriangles"),
 					sizeof(FBrickGITriangleGPU), Mut->VoxelizerTriangles.Num(),
@@ -826,10 +903,12 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				auto* Params = GraphBuilder.AllocParameters<FBrickFixHolesCS::FParameters>();
 				Params->DispatchBricks = GraphBuilder.CreateSRV(DispatchBuf);
 				Params->TempBrickFacesIn = GraphBuilder.CreateSRV(TempFacesA);
+				Params->TempBrickSolidMask = GraphBuilder.CreateSRV(TempBrickSolidMaskBuf);
 				Params->BrickTexture = BrickTexture;
 				Params->BrickVoxelBitMask = BrickVoxelBitMask;
 				Params->RWTempBrickFacesOut = GraphBuilder.CreateUAV(TempFacesB);
 				Params->NumDispatchBricks = NumBricks;
+				Params->HasTempSolidMask = bUseTempSolidMask ? 1u : 0u;
 				TShaderMapRef<FBrickFixHolesCS> CS(ShaderMap);
 				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("FixHoles"), CS, Params,
 					FIntVector(2, 2, int32(NumBricks * 2u)));
@@ -858,6 +937,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				auto* Params = GraphBuilder.AllocParameters<FBrickVisFaceCompactCS::FParameters>();
 				Params->DispatchBricks = GraphBuilder.CreateSRV(DispatchBuf);
 				Params->TempBrickFaces = GraphBuilder.CreateSRV(TempFacesB);
+				Params->TempBrickSolidMask = GraphBuilder.CreateSRV(TempBrickSolidMaskBuf);
 				Params->BrickPageTable = GraphBuilder.CreateSRV(PageTableBuf);
 				Params->RWBrickPageCursor = GraphBuilder.CreateUAV(PageCursorBuf);
 				Params->RWBrickOpacityAtlas = GraphBuilder.CreateUAV(BrickOpacityAtlas);
@@ -868,9 +948,31 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				Params->RWBrickVoxelBitMask = GraphBuilder.CreateUAV(BrickVoxelBitMask);
 				Params->NumDispatchBricks = NumBricks;
 				Params->WriteLegacyMasks = WriteLegacyMasks;
+				Params->HasTempSolidMask = bUseTempSolidMask ? 1u : 0u;
 				TShaderMapRef<FBrickVisFaceCompactCS> CS(ShaderMap);
 				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("VisFaceCompact"), CS, Params,
 					FIntVector(2, 2, int32(NumBricks * 2u)));
+			}
+
+			// Pack 6 P0-3: Enqueue non-blocking GPU readback of PageCursorBuf to reclaim unused tail VisFace pages!
+			if (ViewWorld && CVarBrickGIReclaimVisFacePages.GetValueOnRenderThread() != 0 &&
+				Mut->BricksToVoxelizeMeta.Num() == int32(NumBricks))
+			{
+				for (FPageCursorReadbackSlot& Slot : PageCursorReadbacks)
+				{
+					if (!Slot.bInFlight)
+					{
+						if (!Slot.Readback)
+						{
+							Slot.Readback = MakeUnique<FRHIGPUBufferReadback>(TEXT("BrickGI.PageCursorReadback"));
+						}
+						Slot.Meta = Mut->BricksToVoxelizeMeta;
+						Slot.World = ViewWorld;
+						Slot.bInFlight = true;
+						AddEnqueueCopyPass(GraphBuilder, Slot.Readback.Get(), PageCursorBuf, NumBricks * sizeof(uint32));
+						break;
+					}
+				}
 			}
 
 			// Legacy BrickBitMask builder ONLY when HDDAOpt=0 (production HDDAOpt=1 already fused BrickVoxelBitMask into VisFaceCompact!)
@@ -1443,6 +1545,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			Params->HasGBufferC = GBufferCTex ? 1u : 0u;
 			Params->HasScreenTrace = (ScreenTraceMode == 1u) ? 1u : 0u;
 			Params->UseNeuralKPCN = bUseNeuralKPCN ? 1u : 0u;
+			Params->UseGuidedSampling = (CVarBrickGINeuralGuidedSampling.GetValueOnRenderThread() != 0) ? 1u : 0u;
 			Params->MaxActiveTraceProbes = MaxActiveTraceProbes;
 			Params->PreExposure = ViewInfo.PreExposure;
 			Params->WorldOriginCm = Upload->WorldOriginCm;
@@ -1558,6 +1661,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				Params->ProbeLatentAuxTex = ProbeLatentAuxFiltered;
 				Params->PrevIndirectHistoryTex = PrevIndirect;
 				Params->PrevIndirectHistoryDepthTex = PrevIndirectDepth;
+				Params->HalfResLinearDepthTex = IndirectHistoryDepthOut;
 				Params->BrickGroupBitMask = GraphBuilder.CreateSRV(BrickGroupBitMask);
 				Params->BrickTexture = BrickTexture;
 				Params->BrickBitMask = BrickBitMask;
@@ -1587,6 +1691,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				Params->SkyAmbientColor = SkyCol;
 				Params->SkyIntensity = SkyIntensity;
 				Params->NeuralMirrorMaxRoughness = NeuralMirrorMaxR;
+				Params->SpecularSkyScale = SpecularSkyScale;
 				Params->View = ViewInfo.ViewUniformBuffer;
 				SetBrickGISkyCubemapParameters(GraphBuilder, ViewInfo, Params->SkyLightCubemap, Params->SkyLightCubemapSampler, Params->SkyLightCubemapMip, Params->SkyLightCubemapValid);
 				FTraceNeuralMirrorSpecCS::FPermutationDomain Perm;
@@ -2210,6 +2315,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 		Params->VoxelSizeCm = Upload->VoxelSizeCm;
 		Params->SkyAmbientColor = SkyCol;
 		Params->SkyIntensity = SkyIntensity;
+		Params->SpecularSkyScale = SpecularSkyScale;
 		Params->View = ViewInfo.ViewUniformBuffer;
 		SetBrickGISkyCubemapParameters(GraphBuilder, ViewInfo, Params->SkyLightCubemap, Params->SkyLightCubemapSampler, Params->SkyLightCubemapMip, Params->SkyLightCubemapValid);
 		FTraceBrickGISpecularCS::FPermutationDomain SpecPerm;
@@ -2320,7 +2426,9 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	OutComp.ProbeSHFiltered_Y = ProbeSHFiltered_Y;
 	OutComp.ProbeSHFiltered_Chroma = ProbeSHFiltered_Chroma;
 	OutComp.ClipToWorld = ClipToWorld;
+	OutComp.ClipToCamRelWorld = ClipToCamRelWorld;
 	OutComp.ViewRectMinSize = ViewRectMinSize;
+	OutComp.PixelToNDCScaleBias = PixelToNDCScaleBias;
 	OutComp.InvZTransform = InvZTransform;
 	OutComp.CameraWorldPosCm = FVector3f(ViewInfo.ViewMatrices.GetViewOrigin());
 	OutComp.ViewRect = ViewRect;
@@ -2391,7 +2499,9 @@ void FBrickGIViewExtension::AddBrickGICompositePass(
 	Params->PrevIndirectHistoryDepthTex = Data.IndirectHistoryDepthOut;
 	Params->LinearClampSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 	Params->ClipToWorld = Data.ClipToWorld;
+	Params->ClipToCamRelWorld = Data.ClipToCamRelWorld;
 	Params->ViewRectMinSize = Data.ViewRectMinSize;
+	Params->PixelToNDCScaleBias = Data.PixelToNDCScaleBias;
 	Params->InvDeviceZToWorldZTransform = Data.InvZTransform;
 	Params->CameraWorldPosCm = Data.CameraWorldPosCm;
 	Params->ProbeGridSize = Data.ProbeGridSize;

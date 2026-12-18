@@ -91,6 +91,7 @@ public:
 		OutEnvironment.SetDefine(TEXT("SCENE_TEXTURES_DISABLED"), 1);
 		OutEnvironment.SetDefine(TEXT("SUBSTRATE_INLINE_SHADING"), 1);
 		OutEnvironment.SetDefine(TEXT("SUBSTRATE_USE_FULLYSIMPLIFIED_MATERIAL"), 1);
+		OutEnvironment.SetDefine(TEXT("BRICKGI_HWVOX_ACCUM_STRIDE"), 7);
 	}
 
 	void GetShaderBindings(
@@ -140,6 +141,7 @@ public:
 		OutEnvironment.SetDefine(TEXT("SCENE_TEXTURES_DISABLED"), 1);
 		OutEnvironment.SetDefine(TEXT("SUBSTRATE_INLINE_SHADING"), 1);
 		OutEnvironment.SetDefine(TEXT("SUBSTRATE_USE_FULLYSIMPLIFIED_MATERIAL"), 1);
+		OutEnvironment.SetDefine(TEXT("BRICKGI_HWVOX_ACCUM_STRIDE"), 7);
 	}
 
 	void GetShaderBindings(
@@ -272,6 +274,8 @@ void AddBrickHwVoxelizationPass(
 	const FVector3f& WorldOriginCm,
 	float VoxelSizeCm,
 	FRDGBufferRef TempBrickFacesBuf,
+	FRDGBufferRef TempBrickSolidMaskBuf,
+	bool bSkipEmptyWrites,
 	TArray<FIntVector3>* OutFallbackGlobalBricks)
 {
 	const uint32 NumDispatchBricks = uint32(DispatchBricks.Num());
@@ -284,7 +288,8 @@ void AddBrickHwVoxelizationPass(
 
 	const float BrickSizeCm = VoxelSizeCm * float(BrickGIConstants::BrickVoxelDim);
 	const uint32 TotalFaces = NumDispatchBricks * 512u * 6u;
-	const uint32 TotalAccumUints = TotalFaces * 10u;
+	// Pack 6 P0-4: Compact 7-uint fixed-point accumulators (-30% buffer & clear, -43% fragment atomics!)
+	const uint32 TotalAccumUints = TotalFaces * 7u;
 
 	FRDGBufferRef TempVoxelAccumBuf = GraphBuilder.CreateBuffer(
 		FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), TotalAccumUints),
@@ -448,19 +453,21 @@ void AddBrickHwVoxelizationPass(
 			}
 		});
 
-	// Resolve 10-uint fixed-point accumulators -> FTempVoxelFace (feeds existing FixHoles -> VisFaceCompact!)
+	// Pack 6 P0-4: Per-voxel [numthreads(4,4,4)] resolve (6x fewer dispatches!) + 64-bit LDS TempBrickSolidMask!
 	{
 		FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(ViewInfo.GetFeatureLevel());
 		auto* ResolveParams = GraphBuilder.AllocParameters<FBrickVoxelResolveCS::FParameters>();
-		ResolveParams->TempVoxelAccumSRV = GraphBuilder.CreateSRV(TempVoxelAccumBuf, PF_R32_UINT);
-		ResolveParams->RWTempBrickFaces  = GraphBuilder.CreateUAV(TempBrickFacesBuf);
-		ResolveParams->NumDispatchBricks = NumDispatchBricks;
+		ResolveParams->TempVoxelAccumSRV    = GraphBuilder.CreateSRV(TempVoxelAccumBuf, PF_R32_UINT);
+		ResolveParams->RWTempBrickFaces     = GraphBuilder.CreateUAV(TempBrickFacesBuf);
+		ResolveParams->RWTempBrickSolidMask = GraphBuilder.CreateUAV(TempBrickSolidMaskBuf);
+		ResolveParams->NumDispatchBricks    = NumDispatchBricks;
+		ResolveParams->SkipEmptyWrites      = bSkipEmptyWrites ? 1u : 0u;
 		TShaderMapRef<FBrickVoxelResolveCS> CS(ShaderMap);
 		FComputeShaderUtils::AddPass(
 			GraphBuilder,
 			RDG_EVENT_NAME("BrickVoxelResolve"),
 			CS,
 			ResolveParams,
-			FIntVector(int32((TotalFaces + 63u) / 64u), 1, 1));
+			FIntVector(2, 2, int32(NumDispatchBricks * 2u)));
 	}
 }

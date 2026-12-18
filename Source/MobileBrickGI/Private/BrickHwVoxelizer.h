@@ -21,4 +21,6 @@ void AddBrickHwVoxelizationPass(
 	const FVector3f& WorldOriginCm,
 	float VoxelSizeCm,
 	FRDGBufferRef TempBrickFacesBuf,
+	FRDGBufferRef TempBrickSolidMaskBuf,
+	bool bSkipEmptyWrites,
 	TArray<FIntVector3>* OutFallbackGlobalBricks = nullptr);

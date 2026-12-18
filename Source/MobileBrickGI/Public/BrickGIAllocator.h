@@ -117,7 +117,8 @@ struct FBrickRecord
 {
 	FIntVector3 WorldBrickCoord = FIntVector3::ZeroValue; // Global infinite brick coord
 	FIntPoint AtlasBias = FIntPoint(-1, -1);              // [0..63, 0..63] in BrickMappingAtlas
-	TArray<uint32> PageList;                              // 6..8 packed (PageX | (PageY << 16))
+	TArray<uint32> PageList;                              // 1..28 packed (PageX | (PageY << 16))
+	uint32 AllocationGen = 0u;                            // Pack 6 P0-3: Monotonic guard for async VisFace page reclamation
 	bool bAllocated = false;
 	bool bVoxelized = false;
 	bool bDirty = true;

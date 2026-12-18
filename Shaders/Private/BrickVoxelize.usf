@@ -172,56 +172,129 @@ void BrickVoxelizeTrianglesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 }
 
 // ============================================================================
-// Spec 006: BrickVoxelResolveCS
-// Converts 10-uint fixed-point HW rasterization accumulators -> FTempVoxelFace
-// seamlessly feeding the existing BrickFixHoles -> VisFaceCompact -> HDDA chain!
+// Spec 006 + Pack 6 P0-4: BrickVoxelResolveCS
+// Per-voxel [numthreads(4,4,4)] (6x fewer dispatches!), decodes compact 7-uint
+// accumulators -> FTempVoxelFace + 64-bit LDS TempBrickSolidMask (64 B/brick),
+// skipping ~85-90% empty voxel global writes when SkipEmptyWrites != 0!
 // ============================================================================
 Buffer<uint> TempVoxelAccumSRV;
+RWStructuredBuffer<uint2> RWTempBrickSolidMask;
+uint SkipEmptyWrites;
 
-[numthreads(64, 1, 1)]
-void BrickVoxelResolveCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+groupshared uint GsResolveSolidLo;
+groupshared uint GsResolveSolidHi;
+
+[numthreads(4, 4, 4)]
+void BrickVoxelResolveCS(
+	uint3 DispatchThreadId : SV_DispatchThreadID,
+	uint  GroupIndex : SV_GroupIndex)
 {
-	uint TotalFaces = NumDispatchBricks * 512u * 6u;
-	uint FaceFlat   = DispatchThreadId.x;
-	if (FaceFlat >= TotalFaces)
+	if (GroupIndex == 0u)
+	{
+		GsResolveSolidLo = 0u;
+		GsResolveSolidHi = 0u;
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	uint BrickIdx = DispatchThreadId.z >> 3u;
+	bool bValid   = (BrickIdx < NumDispatchBricks);
+	uint3 LocalVoxel = uint3(DispatchThreadId.x, DispatchThreadId.y, DispatchThreadId.z & 7u);
+	uint  VoxelFlat  = LocalVoxel.x + (LocalVoxel.y << 3u) + (LocalVoxel.z << 6u);
+	uint  BaseFace   = (BrickIdx * 512u + VoxelFlat) * 6u;
+
+	uint FaceCounts[6];
+	bool bAnySolid = false;
+	if (bValid)
+	{
+		[unroll]
+		for (uint f = 0u; f < 6u; ++f)
+		{
+			uint C = TempVoxelAccumSRV[(BaseFace + f) * 7u + 3u];
+			FaceCounts[f] = C;
+			if (C > 0u)
+			{
+				bAnySolid = true;
+			}
+		}
+
+		if (bAnySolid)
+		{
+			uint3 InSub  = LocalVoxel & 3u;
+			uint  SubBit = InSub.x + (InSub.y << 2u) + (InSub.z << 4u);
+			if (SubBit < 32u)
+			{
+				InterlockedOr(GsResolveSolidLo, 1u << SubBit);
+			}
+			else
+			{
+				InterlockedOr(GsResolveSolidHi, 1u << (SubBit - 32u));
+			}
+		}
+	}
+
+	GroupMemoryBarrierWithGroupSync();
+
+	if (!bValid)
 	{
 		return;
 	}
 
-	uint Base  = FaceFlat * 10u;
-	uint Count = TempVoxelAccumSRV[Base + 9u];
-	uint f     = FaceFlat % 6u;
-
-	FTempVoxelFace OutFace;
-	if (Count > 0u)
+	if (GroupIndex == 0u)
 	{
-		float InvScale = 1.0 / (float(Count) * 1024.0);
-		float3 Albedo = float3(
-			float(TempVoxelAccumSRV[Base + 0u]) * InvScale,
-			float(TempVoxelAccumSRV[Base + 1u]) * InvScale,
-			float(TempVoxelAccumSRV[Base + 2u]) * InvScale);
-		float3 Norm = float3(
-			float(TempVoxelAccumSRV[Base + 3u]) * InvScale * 2.0 - 1.0,
-			float(TempVoxelAccumSRV[Base + 4u]) * InvScale * 2.0 - 1.0,
-			float(TempVoxelAccumSRV[Base + 5u]) * InvScale * 2.0 - 1.0);
-		float InvEmisScale = 1.0 / (float(Count) * 256.0);
-		// Sub-voxel area conservation for emissive props (3-axis 2x2 super-sampled raster = ~5-8 frags per full face):
-		// full walls (Count >= 6) keep 100% energy, while tiny sub-voxel emissive props (Count=1..3) scale by real area!
-		float EmisCoverage = saturate(float(Count) * 0.17);
-		float3 Emissive = float3(
-			float(TempVoxelAccumSRV[Base + 6u]) * InvEmisScale,
-			float(TempVoxelAccumSRV[Base + 7u]) * InvEmisScale,
-			float(TempVoxelAccumSRV[Base + 8u]) * InvEmisScale) * EmisCoverage;
-
-		float NLenSq = dot(Norm, Norm);
-		Norm = (NLenSq > 1e-4) ? (Norm * rsqrt(NLenSq)) : kFaceNormals[f];
-
-		OutFace = PackTempVoxelFace(saturate(Albedo), Norm, Emissive, true, true);
-	}
-	else
-	{
-		OutFace = MakeEmptyTempVoxelFace(f);
+		uint3 SubCoord = LocalVoxel >> 2u;
+		uint  SubIdx   = SubCoord.x + (SubCoord.y << 1u) + (SubCoord.z << 2u);
+		RWTempBrickSolidMask[(BrickIdx << 3u) + SubIdx] = uint2(GsResolveSolidLo, GsResolveSolidHi);
 	}
 
-	RWTempBrickFaces[FaceFlat] = OutFace;
+	if (!bAnySolid)
+	{
+		if (SkipEmptyWrites == 0u)
+		{
+			[unroll]
+			for (uint f = 0u; f < 6u; ++f)
+			{
+				RWTempBrickFaces[BaseFace + f] = MakeEmptyTempVoxelFace(f);
+			}
+		}
+		return;
+	}
+
+	[unroll]
+	for (uint f = 0u; f < 6u; ++f)
+	{
+		uint Count = FaceCounts[f];
+		FTempVoxelFace OutFace;
+		if (Count > 0u)
+		{
+			uint Base = (BaseFace + f) * 7u;
+			uint W0   = TempVoxelAccumSRV[Base + 0u];
+			uint W1   = TempVoxelAccumSRV[Base + 1u];
+			uint W2   = TempVoxelAccumSRV[Base + 2u];
+			float InvScale = rcp(float(Count) * 63.0);
+			float3 Albedo = float3(
+				float(W0 & 0xFFFFu) * InvScale,
+				float(W0 >> 16u)    * InvScale,
+				float(W1 & 0xFFFFu) * InvScale);
+			float3 Norm = float3(
+				float(W1 >> 16u)    * InvScale * 2.0 - 1.0,
+				float(W2 & 0xFFFFu) * InvScale * 2.0 - 1.0,
+				float(W2 >> 16u)    * InvScale * 2.0 - 1.0);
+			float InvEmisScale = rcp(float(Count) * 256.0);
+			// Sub-voxel area conservation for emissive props (3-axis 2x2 super-sampled raster = ~5-8 frags per full face)
+			float EmisCoverage = saturate(float(Count) * 0.17);
+			float3 Emissive = float3(
+				float(TempVoxelAccumSRV[Base + 4u]) * InvEmisScale,
+				float(TempVoxelAccumSRV[Base + 5u]) * InvEmisScale,
+				float(TempVoxelAccumSRV[Base + 6u]) * InvEmisScale) * EmisCoverage;
+
+			float NLenSq = dot(Norm, Norm);
+			Norm = (NLenSq > 1e-4) ? (Norm * rsqrt(NLenSq)) : kFaceNormals[f];
+			OutFace = PackTempVoxelFace(saturate(Albedo), Norm, Emissive, true, true);
+		}
+		else
+		{
+			OutFace = MakeEmptyTempVoxelFace(f);
+		}
+		RWTempBrickFaces[BaseFace + f] = OutFace;
+	}
 }

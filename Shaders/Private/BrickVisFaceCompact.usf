@@ -10,6 +10,7 @@
 
 StructuredBuffer<FBrickGIDispatchBrickGPU> DispatchBricks;
 StructuredBuffer<FTempVoxelFace> TempBrickFaces;
+StructuredBuffer<uint2> TempBrickSolidMask;
 StructuredBuffer<uint> BrickPageTable;
 
 RWStructuredBuffer<uint> RWBrickPageCursor; // 1 uint per DispatchBrick (initialized to 0)
@@ -28,6 +29,7 @@ RWByteAddressBuffer RWBrickGroupBitMask;    // 64 KB    (32x32x8 groups x 8 byte
 
 uint NumDispatchBricks;
 uint WriteLegacyMasks;
+uint HasTempSolidMask;
 
 // Step A: Reset BrickBitMask + write BrickTexture + set BrickGroupBitMask for dirty bricks
 [numthreads(64, 1, 1)]
@@ -127,18 +129,33 @@ void BrickVisFaceCompactCS(
 		uint VoxelFlat = LocalVoxel.x + (LocalVoxel.y << 3u) + (LocalVoxel.z << 6u);
 		uint BaseFace  = (BrickIdx * 512u + VoxelFlat) * 6u;
 
-		[unroll]
-		for (uint f = 0u; f < 6u; ++f)
+		bool bMaybeSolid = true;
+		if (HasTempSolidMask != 0u)
 		{
-			FTempVoxelFace Face = TempBrickFaces[BaseFace + f];
-			Faces[f] = Face;
-			if ((Face.NormalFlagsPacked & TEMP_FACE_SOLID_BIT) != 0u)
+			uint3 SubCoord = LocalVoxel >> 2u;
+			uint  SubIdx   = SubCoord.x + (SubCoord.y << 1u) + (SubCoord.z << 2u);
+			uint3 InSub    = LocalVoxel & 3u;
+			uint  SubBit   = InSub.x + (InSub.y << 2u) + (InSub.z << 4u);
+			uint2 SubMask  = TempBrickSolidMask[(BrickIdx << 3u) + SubIdx];
+			uint  MaskWord = (SubBit < 32u) ? SubMask.x : SubMask.y;
+			bMaybeSolid    = (((MaskWord >> (SubBit & 31u)) & 1u) != 0u);
+		}
+
+		if (bMaybeSolid)
+		{
+			[unroll]
+			for (uint f = 0u; f < 6u; ++f)
 			{
-				bAnySolid = true;
-				if ((Face.NormalFlagsPacked & TEMP_FACE_OBSERVABLE_BIT) != 0u)
+				FTempVoxelFace Face = TempBrickFaces[BaseFace + f];
+				Faces[f] = Face;
+				if ((Face.NormalFlagsPacked & TEMP_FACE_SOLID_BIT) != 0u)
 				{
-					FaceBit |= (1u << f);
-					ValidCount += 1u;
+					bAnySolid = true;
+					if ((Face.NormalFlagsPacked & TEMP_FACE_OBSERVABLE_BIT) != 0u)
+					{
+						FaceBit |= (1u << f);
+						ValidCount += 1u;
+					}
 				}
 			}
 		}

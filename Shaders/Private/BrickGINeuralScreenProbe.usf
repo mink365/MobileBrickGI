@@ -54,14 +54,20 @@
 	#define NEURAL_PROBES_PER_GROUP 4u
 	#define NEURAL_RAY_GRID_X       4u
 	#define NEURAL_RAY_GRID_Y       2u
+	#define NEURAL_SUB_GRID_X       2u
+	#define NEURAL_SUB_GRID_Y       2u
 #elif BRICKGI_NEURAL_RAY_COUNT == 16
 	#define NEURAL_PROBES_PER_GROUP 2u
 	#define NEURAL_RAY_GRID_X       4u
 	#define NEURAL_RAY_GRID_Y       4u
+	#define NEURAL_SUB_GRID_X       4u
+	#define NEURAL_SUB_GRID_Y       2u
 #else
 	#define NEURAL_PROBES_PER_GROUP 1u
 	#define NEURAL_RAY_GRID_X       8u
 	#define NEURAL_RAY_GRID_Y       4u
+	#define NEURAL_SUB_GRID_X       4u
+	#define NEURAL_SUB_GRID_Y       4u
 #endif
 
 // Common shader parameters
@@ -87,6 +93,7 @@ uint     HasGBufferB;
 uint     HasGBufferC;
 uint     HasScreenTrace;
 uint     UseNeuralKPCN;
+uint     UseGuidedSampling;
 uint     FrameIndex;
 uint     QuarterRate;
 uint     HalfResShift;
@@ -97,6 +104,7 @@ float    IndirectIntensity;
 float    TemporalAlpha;
 float    SpecularMaxRoughness;
 float    NeuralMirrorMaxRoughness;
+float    SpecularSkyScale;
 float    InvProbeRayCount;
 uint     MaxMirrorTiles;
 
@@ -149,6 +157,7 @@ RWTexture2D<float3> RWProbeIrradianceMip;
 
 Texture2D<float3>   PrevIndirectHistoryTex;
 Texture2D<float>    PrevIndirectHistoryDepthTex;
+Texture2D<float>    HalfResLinearDepthTex;
 RWTexture2D<float3> RWIndirectHistoryOut;
 RWTexture2D<float>  RWIndirectHistoryDepthOut;
 RWTexture2D<float3> RWSpecularHistoryOut;
@@ -307,6 +316,8 @@ void GenerateAndReprojectNeuralProbesCS(
 
 			FBrickGINeuralLatent AccL = ZeroNeuralLatent();
 			bhalf WeightSum = bhalf(0.0);
+			bhalf4 GuideZ0Acc = bhalf4(0.0, 0.0, 0.0, 0.0);
+			bhalf  GuideWAcc  = bhalf(0.0);
 
 			float4 PrevClip = mul(float4(NDC, DeviceZ, 1.0), ClipToPrevClip);
 			if (PrevClip.w > 1e-4)
@@ -358,7 +369,16 @@ void GenerateAndReprojectNeuralProbesCS(
 									AccL.z3  += PL.z3  * W;
 									AccL.aux += PL.aux * W;
 									WeightSum += W;
+									GuideZ0Acc += PL.z0 * NormalDot;
+									GuideWAcc  += NormalDot;
 								}
+							}
+							else if (NormalDot > bhalf(0.35))
+							{
+								// Pack 6 P0-1: 2x2 neighbor L1 direction sharing for disoccluded probes (used ONLY as unbiased MIS guide, never temporal history!)
+								bhalf4 CandZ0 = bhalf4(PrevProbeLatentTex.Load(int3(Cand << 1, 0)));
+								GuideZ0Acc += CandZ0 * NormalDot;
+								GuideWAcc  += NormalDot;
 							}
 						}
 					}
@@ -387,6 +407,13 @@ void GenerateAndReprojectNeuralProbesCS(
 				InterlockedAdd(GsNeuralGenCount, 1u, LocalSlot);
 				TraceMeta  = (ProbeCoord.x & 0xFFFFu) | ((ProbeCoord.y & 0x7FFFu) << 16u) | (bHasValidHist ? 0x80000000u : 0u);
 				PackedHist = PackActiveTraceLatent(OutL);
+				if (!bHasValidHist && GuideWAcc > bhalf(1e-3))
+				{
+					// Populate w0.xy with 2x2 neighbor L1 guide only (TraceMeta bit 31 stays 0 so temporal blending is skipped!)
+					bhalf4 GuideZ0 = GuideZ0Acc * rcp(GuideWAcc);
+					PackedHist.w0.x = NeuralPackH2(GuideZ0.xy);
+					PackedHist.w0.y = NeuralPackH2(GuideZ0.zw);
+				}
 			}
 		}
 	}
@@ -518,18 +545,100 @@ void TraceNeuralScreenProbesCS(
 
 	if (bValidLane)
 	{
-		uint  RayX = RayIdx % NEURAL_RAY_GRID_X;
-		uint  RayY = RayIdx / NEURAL_RAY_GRID_X;
 		uint  ProbeHash     = BrickGIHash((ProbeCoord.x * 73856093u) ^ (ProbeCoord.y * 19349663u));
 		float2 SpatialShift = BrickGIRand2(ProbeHash);
 		float2 TempShift    = BrickGIR2Sequence(FrameIndex + (ProbeHash & 63u));
 		float2 Jitter       = frac(SpatialShift + TempShift);
-		float2 Xi           = (float2(RayX, RayY) + Jitter) * float2(1.0 / float(NEURAL_RAY_GRID_X), 1.0 / float(NEURAL_RAY_GRID_Y));
 
 		float3 RayTangent, RayBitangent;
 		BrickGIBuildTangentBasis(WorldNorm, RayTangent, RayBitangent);
 		float  RayInvRelPdf = 1.0;
-		float3 RayDir = SampleCosineMixedHemisphereWithBasis(Xi, WorldNorm, RayTangent, RayBitangent, RayInvRelPdf);
+		float3 RayDir;
+
+		// Pack 6 P0-1: Exact Unbiased Folded-Hemisphere vMF + CosineMixed Stratified Defensive MIS
+		// Reads 8B L1 guide (w0.xy) broadcast across all 8/16/32 lanes of this probe (works for BOTH
+		// reprojected history AND disoccluded probes via 2x2 neighbor L1 sharing — 100% unbiased!).
+		bool   bUseVMFGuide = false;
+		float3 GuideMu      = WorldNorm;
+		float  GuideKappa   = 2.0;
+		float  GuideMuDotN  = 1.0;
+		if (UseGuidedSampling != 0u)
+		{
+			uint2  GuideW0    = ActiveTraceLatentSRV[ProbeSlot].w0.xy;
+			bhalf4 GuideZ0    = bhalf4(NeuralUnpackH2(GuideW0.x), NeuralUnpackH2(GuideW0.y));
+			float  GuideY0    = max(float(GuideZ0.x), 0.0);
+			float3 GuideY1    = float3(GuideZ0.yzw);
+			float  GuideY1Len = length(GuideY1);
+			float  GuideRNorm = saturate(GuideY1Len * rcp(max(1.7320508 * GuideY0, 1e-4)));
+			if (GuideY0 > 1e-3 && GuideRNorm > 0.25)
+			{
+				GuideMu     = GuideY1 * rcp(max(GuideY1Len, 1e-5));
+				GuideMuDotN = dot(GuideMu, WorldNorm);
+				if (GuideMuDotN > -0.35)
+				{
+					if (GuideMuDotN < 0.12)
+					{
+						GuideMu     = normalize(GuideMu + WorldNorm * (0.12 - GuideMuDotN));
+						GuideMuDotN = dot(GuideMu, WorldNorm);
+					}
+					GuideKappa   = lerp(1.5, 6.5, saturate((GuideRNorm - 0.25) * (1.0 / 0.65)));
+					bUseVMFGuide = true;
+				}
+			}
+		}
+
+		if (bUseVMFGuide)
+		{
+			bool   bVMFLane   = ((RayIdx & 1u) != 0u);
+			uint   SubIdx     = RayIdx >> 1u;
+			uint   SubX       = SubIdx % NEURAL_SUB_GRID_X;
+			uint   SubY       = SubIdx / NEURAL_SUB_GRID_X;
+			float2 SubJitter  = bVMFLane ? frac(Jitter + float2(0.38196601, 0.75487767)) : Jitter;
+			float2 SubXi      = (float2(SubX, SubY) + SubJitter) * float2(1.0 / float(NEURAL_SUB_GRID_X), 1.0 / float(NEURAL_SUB_GRID_Y));
+
+			float  ExpNeg2K    = exp(-2.0 * GuideKappa);
+			float  OneMinusExp = max(1.0 - ExpNeg2K, 1e-4);
+
+			if (bVMFLane)
+			{
+				float CosAlpha = clamp(1.0 + log(max(1.0 - saturate(SubXi.x) * OneMinusExp, 1e-6)) * rcp(GuideKappa), -1.0, 1.0);
+				float SinAlpha = sqrt(max(0.0, 1.0 - CosAlpha * CosAlpha));
+				float Phi      = 6.2831853 * SubXi.y;
+				float SinPhi, CosPhi;
+				sincos(Phi, SinPhi, CosPhi);
+				float3 MuT, MuB;
+				BrickGIBuildTangentBasis(GuideMu, MuT, MuB);
+				RayDir = MuT * (CosPhi * SinAlpha) + MuB * (SinPhi * SinAlpha) + GuideMu * CosAlpha;
+				// Area-preserving reflection across tangent plane onto upper hemisphere (exact folded density, 0 rejected rays!)
+				float RayDotN = dot(RayDir, WorldNorm);
+				if (RayDotN < 0.0)
+				{
+					RayDir -= (2.0 * RayDotN) * WorldNorm;
+				}
+				RayDir = normalize(RayDir);
+			}
+			else
+			{
+				float DummyPdf;
+				RayDir = SampleCosineMixedHemisphereWithBasis(SubXi, WorldNorm, RayTangent, RayBitangent, DummyPdf);
+			}
+
+			// Exact balance-heuristic one-sample MIS relative PDF (strictly >= 0.14 everywhere -> InvRelPdf <= 7.14!)
+			float RayDotN   = max(dot(RayDir, WorldNorm), 0.0);
+			float RelPdfCos = 0.28 + 1.44 * RayDotN;
+			float d0        = dot(RayDir, GuideMu);
+			float dRef      = d0 - 2.0 * RayDotN * GuideMuDotN;
+			float NormVMF   = GuideKappa * rcp(OneMinusExp);
+			float RelPdfVMF = NormVMF * (exp(-GuideKappa * max(1.0 - d0, 0.0)) + exp(-GuideKappa * max(1.0 - dRef, 0.0)));
+			RayInvRelPdf    = rcp(0.5 * RelPdfCos + 0.5 * RelPdfVMF);
+		}
+		else
+		{
+			uint  RayX = RayIdx % NEURAL_RAY_GRID_X;
+			uint  RayY = RayIdx / NEURAL_RAY_GRID_X;
+			float2 Xi  = (float2(RayX, RayY) + Jitter) * float2(1.0 / float(NEURAL_RAY_GRID_X), 1.0 / float(NEURAL_RAY_GRID_Y));
+			RayDir = SampleCosineMixedHemisphereWithBasis(Xi, WorldNorm, RayTangent, RayBitangent, RayInvRelPdf);
+		}
 
 		float3 RayRadiance = float3(0.0, 0.0, 0.0);
 		bool   bScreenHit  = false;
@@ -776,6 +885,13 @@ void TraceNeuralScreenProbesCS(
 			}
 
 			// Dynamic firefly clamp (loosened automatically by Neural Temporal Gate on real Light-ON!)
+#if BRICKGI_NEURAL_RAY_COUNT == 8
+			// Pack 6 P0-1: In steady state (ChangeSignal < 0.45), cap 8-Ray outlier multiplier to suppress isolated single-ray spikes
+			if (ChangeSignal < bhalf(0.45))
+			{
+				FireflyFactor = min(FireflyFactor, bhalf(3.2));
+			}
+#endif
 			float MaxNewC0 = float(PrevL.z0.x) * float(FireflyFactor) + 0.15 * 1.77245385;
 			if (float(NewL.z0.x) > MaxNewC0)
 			{
@@ -1396,6 +1512,64 @@ groupshared bhalf3 GsMirRad[8][8];
 groupshared bhalf3 GsMirNorm[8][8];
 groupshared uint   GsMirFlag[8][8]; // 0=skip, 1=screen/sky, 2=voxel
 
+bhalf3 EvalMirrorBaseNeuralSpec(
+	int2 GroupCenterProbe,
+	uint2 LocalFullPx,
+	float LinearDepth,
+	float3 RelPos,
+	float3 WorldNorm,
+	bhalf3 MyNormH,
+	float3 R,
+	float Roughness)
+{
+	float  InvPlane    = rcp(max(18.0, LinearDepth * 0.03));
+	float  PixelPlaneD = dot(RelPos, WorldNorm);
+	float2 ProbeCoordF = (float2(LocalFullPx) + 0.5) * (1.0 / float(SCREEN_PROBE_TILE_SIZE)) - 0.5;
+	int2   BaseProbe   = int2(floor(ProbeCoordF));
+	bhalf2 FracP       = bhalf2(saturate(ProbeCoordF - float2(BaseProbe)));
+	int2   BaseSlot    = clamp(BaseProbe - (GroupCenterProbe - int2(1, 1)), int2(0, 0), int2(1, 1));
+
+	FBrickGINeuralLatent AccL = ZeroNeuralLatent();
+	bhalf WeightSum = bhalf(0.0);
+	[unroll]
+	for (int dy = 0; dy <= 1; ++dy)
+	{
+		[unroll]
+		for (int dx = 0; dx <= 1; ++dx)
+		{
+			uint   Slot = uint((BaseSlot.y + dy) * 3 + (BaseSlot.x + dx));
+			bhalf4 NV   = GsMirNormValid[Slot];
+			if (NV.w == bhalf(0.0)) continue;
+			bhalf BilinW    = ((dx == 0) ? (bhalf(1.0) - FracP.x) : FracP.x) * ((dy == 0) ? (bhalf(1.0) - FracP.y) : FracP.y);
+			float PlaneDist = abs(PixelPlaneD - dot(GsMirRelPos[Slot], WorldNorm));
+			bhalf PlaneW    = BrickGIFastExp2NegHalf(bhalf(PlaneDist * InvPlane));
+			bhalf NormDot   = saturate(dot(MyNormH, NV.xyz));
+			bhalf W         = (BilinW + bhalf(0.005)) * PlaneW * (NormDot * NormDot);
+			if (W > bhalf(1e-4))
+			{
+				AccL.z0    += GsMirL0[Slot]   * W;
+				AccL.z1    += GsMirL1[Slot]   * W;
+				AccL.z2    += GsMirL2[Slot]   * W;
+				AccL.z3    += GsMirL3[Slot]   * W;
+				AccL.aux.x += GsMirAuxX[Slot] * W;
+				WeightSum  += W;
+			}
+		}
+	}
+	if (WeightSum >= bhalf(1e-3))
+	{
+		bhalf InvW = rcp(WeightSum);
+		AccL.z0    *= InvW;
+		AccL.z1    *= InvW;
+		AccL.z2    *= InvW;
+		AccL.z3    *= InvW;
+		AccL.aux.x *= InvW;
+		float3 R_eff = normalize(lerp(R, WorldNorm, Roughness * Roughness * 0.25));
+		return EvalNeuralLatentRadiance(AccL, MyNormH, bhalf3(R_eff), bhalf(clamp(Roughness, 0.05, 0.95)), false);
+	}
+	return bhalf3(0.0, 0.0, 0.0);
+}
+
 [numthreads(8, 8, 1)]
 void TraceNeuralMirrorSpecCS(
 	uint3 GroupId : SV_GroupID,
@@ -1406,7 +1580,7 @@ void TraceNeuralMirrorSpecCS(
 	uint2 TileXY           = uint2(TilePacked & 0xFFFFu, TilePacked >> 16u);
 	int2  GroupCenterProbe = int2(TileXY >> (1u - HalfResShift));
 
-	// Preload 3x3 probe neighborhood for Model C Neural Specular fallback & smooth roughness fusion
+	// Preload 3x3 probe neighborhood for lazy Model C Neural Specular fallback & smooth roughness fusion
 	if (GroupIndex < 9u)
 	{
 		uint ly = (GroupIndex >= 6u) ? 2u : ((GroupIndex >= 3u) ? 1u : 0u);
@@ -1449,74 +1623,33 @@ void TraceNeuralMirrorSpecCS(
 	float Roughness   = (bValidSurf && HasGBufferB != 0u) ? GBufferBTex.Load(int3(PixelPos, 0)).b : 1.0;
 	bool  bDoMirror   = bValidSurf && (Roughness <= NeuralMirrorMaxRoughness);
 
-	bhalf3 BaseNeuralSpec = bhalf3(0.0, 0.0, 0.0);
-	bhalf3 MyRad          = bhalf3(0.0, 0.0, 0.0);
-	bhalf3 MyNormH        = bhalf3(0.0, 0.0, 1.0);
-	uint   MyFlag         = 0u;
+	bool   bHasBaseNeuralSpec = false;
+	bhalf3 BaseNeuralSpec     = bhalf3(0.0, 0.0, 0.0);
+	bhalf3 MyRad              = bhalf3(0.0, 0.0, 0.0);
+	bhalf3 MyNormH            = bhalf3(0.0, 0.0, 1.0);
+	float  LinearDepth        = 0.0;
+	float3 RelPos             = float3(0.0, 0.0, 0.0);
+	float3 WorldNorm          = float3(0.0, 0.0, 1.0);
+	float3 R                  = float3(0.0, 0.0, 1.0);
+	uint   MyFlag             = 0u;
 
 	if (bDoMirror)
 	{
-		float  LinearDepth = min(NeuralConvertDeviceZToLinear(DeviceZ), 65000.0);
-		float2 NDC         = NeuralPixelPosToNDCFast(PixelPos);
-		float3 RelPos      = NeuralReconstructCamRelPos(NDC, DeviceZ);
-		float3 WorldPos    = CameraWorldPosCm + RelPos;
-		MyNormH            = NeuralDecodeSceneNormalHalf(PixelPos, RelPos);
-		float3 WorldNorm   = float3(MyNormH);
-		float3 V           = (-RelPos) * rsqrt(max(dot(RelPos, RelPos), 1e-4));
-		float3 R           = reflect(-V, WorldNorm);
+		LinearDepth      = min(NeuralConvertDeviceZToLinear(DeviceZ), 65000.0);
+		float2 NDC       = NeuralPixelPosToNDCFast(PixelPos);
+		RelPos           = NeuralReconstructCamRelPos(NDC, DeviceZ);
+		float3 WorldPos  = CameraWorldPosCm + RelPos;
+		MyNormH          = NeuralDecodeSceneNormalHalf(PixelPos, RelPos);
+		WorldNorm        = float3(MyNormH);
+		float3 V         = (-RelPos) * rsqrt(max(dot(RelPos, RelPos), 1e-4));
+		R                = reflect(-V, WorldNorm);
 		if (dot(R, WorldNorm) < 0.04)
 		{
 			R = normalize(lerp(R, WorldNorm, 0.15));
 		}
 
-		// Evaluate Model C Neural Specular from 3x3 LDS probes (used for zero-black-hole fallback & smooth roughness blend)
-		float  InvPlane    = rcp(max(18.0, LinearDepth * 0.03));
-		float  PixelPlaneD = dot(RelPos, WorldNorm);
-		float2 ProbeCoordF = (float2(LocalFullPx) + 0.5) * (1.0 / float(SCREEN_PROBE_TILE_SIZE)) - 0.5;
-		int2   BaseProbe   = int2(floor(ProbeCoordF));
-		bhalf2 FracP       = bhalf2(saturate(ProbeCoordF - float2(BaseProbe)));
-		int2   BaseSlot    = clamp(BaseProbe - (GroupCenterProbe - int2(1, 1)), int2(0, 0), int2(1, 1));
-
-		FBrickGINeuralLatent AccL = ZeroNeuralLatent();
-		bhalf WeightSum = bhalf(0.0);
-		[unroll]
-		for (int dy = 0; dy <= 1; ++dy)
-		{
-			[unroll]
-			for (int dx = 0; dx <= 1; ++dx)
-			{
-				uint   Slot = uint((BaseSlot.y + dy) * 3 + (BaseSlot.x + dx));
-				bhalf4 NV   = GsMirNormValid[Slot];
-				if (NV.w == bhalf(0.0)) continue;
-				bhalf BilinW    = ((dx == 0) ? (bhalf(1.0) - FracP.x) : FracP.x) * ((dy == 0) ? (bhalf(1.0) - FracP.y) : FracP.y);
-				float PlaneDist = abs(PixelPlaneD - dot(GsMirRelPos[Slot], WorldNorm));
-				bhalf PlaneW    = BrickGIFastExp2NegHalf(bhalf(PlaneDist * InvPlane));
-				bhalf NormDot   = saturate(dot(MyNormH, NV.xyz));
-				bhalf W         = (BilinW + bhalf(0.005)) * PlaneW * (NormDot * NormDot);
-				if (W > bhalf(1e-4))
-				{
-					AccL.z0    += GsMirL0[Slot]   * W;
-					AccL.z1    += GsMirL1[Slot]   * W;
-					AccL.z2    += GsMirL2[Slot]   * W;
-					AccL.z3    += GsMirL3[Slot]   * W;
-					AccL.aux.x += GsMirAuxX[Slot] * W;
-					WeightSum  += W;
-				}
-			}
-		}
-		if (WeightSum >= bhalf(1e-3))
-		{
-			bhalf InvW = rcp(WeightSum);
-			AccL.z0    *= InvW;
-			AccL.z1    *= InvW;
-			AccL.z2    *= InvW;
-			AccL.z3    *= InvW;
-			AccL.aux.x *= InvW;
-			float3 R_eff = normalize(lerp(R, WorldNorm, Roughness * Roughness * 0.25));
-			BaseNeuralSpec = EvalNeuralLatentRadiance(AccL, MyNormH, bhalf3(R_eff), bhalf(clamp(Roughness, 0.05, 0.95)), false);
-		}
-
-		// Stage 1: Deterministic 16-step ScreenTrace + 2-step binary refinement (0 shimmer, catches near floor/objects)
+		// Stage 1 (Pack 6 P0-2): Precomputed StartUVH + DirUVH (0 matmuls in loop!) + 12 coarse steps on
+		// 4x-smaller HalfResLinearDepthTex (0 DeviceZ->Linear div!) + 2 full-res SceneDepthTex binary steps!
 		float3 ScreenRad  = float3(0.0, 0.0, 0.0);
 		float  EdgeFade   = 0.0;
 		bool   bScreenHit = false;
@@ -1524,58 +1657,66 @@ void TraceNeuralMirrorSpecCS(
 		{
 			float  InvPreExp   = rcp(max(PreExposure, 1e-4));
 			float3 ScreenStart = WorldPos + WorldNorm * 4.5 + V * 2.5;
+			float4 ClipStart   = mul(float4(ScreenStart, 1.0), WorldToClip);
+			float4 ClipDir     = mul(float4(R, 0.0), WorldToClip);
+			float3 StartUVH    = float3(ClipStart.x * 0.5 + ClipStart.w * 0.5, ClipStart.w * 0.5 - ClipStart.y * 0.5, ClipStart.w);
+			float3 DirUVH      = float3(ClipDir.x   * 0.5 + ClipDir.w   * 0.5, ClipDir.w   * 0.5 - ClipDir.y   * 0.5, ClipDir.w);
+			float2 GIMapSizeF  = float2(GIMapSize);
+			uint2  GIMapMax    = GIMapSize - 1u;
+			uint2  ViewMinU    = uint2(ViewRectMinSize.xy);
+			uint2  MaxLocalPx  = ViewSize - 1u;
 			float  PrevDist    = 4.0;
+
 			[loop]
-			for (uint st = 0u; st < 16u; ++st)
+			for (uint st = 0u; st < 12u; ++st)
 			{
-				float  u         = (float(st) + 0.5) * (1.0 / 16.0);
-				float  Dist      = 4.0 + 850.0 * (u * u);
-				float3 SamplePos = ScreenStart + R * Dist;
-				float4 ClipP     = mul(float4(SamplePos, 1.0), WorldToClip);
-				if (ClipP.w <= 10.0) break;
-				float2 HitNDC = ClipP.xy / ClipP.w;
-				float2 HitUV  = float2(HitNDC.x * 0.5 + 0.5, 0.5 - HitNDC.y * 0.5);
+				float  u     = (float(st) + 0.5) * (1.0 / 12.0);
+				float  Dist  = 4.0 + 850.0 * (u * u);
+				float3 UVH   = StartUVH + DirUVH * Dist;
+				if (UVH.z <= 10.0) break;
+				float2 HitUV = UVH.xy * rcp(UVH.z);
 				if (any(HitUV <= 0.005) || any(HitUV >= 0.995)) break;
 
-				uint2 HitLocalPx = min(uint2(HitUV * ViewRectMinSize.zw), ViewSize - 1u);
-				uint2 HitPx      = uint2(ViewRectMinSize.xy) + HitLocalPx;
-				float HitDevZ    = SceneDepthTex.Load(int3(HitPx, 0)).r;
-				if (HitDevZ <= 1e-6)
+				uint2 HitHalfPx  = min(uint2(HitUV * GIMapSizeF), GIMapMax);
+				float ScreenLinZ = HalfResLinearDepthTex.Load(int3(HitHalfPx, 0));
+				if (ScreenLinZ <= 1e-3)
 				{
 					PrevDist = Dist;
 					continue;
 				}
-				float ScreenLinZ  = NeuralConvertDeviceZToLinear(HitDevZ);
-				float DepthDiff   = ClipP.w - ScreenLinZ;
+				float DepthDiff   = UVH.z - ScreenLinZ;
 				float MinDiff     = max(2.5, ScreenLinZ * 0.004);
-				float ThicknessCm = clamp(ScreenLinZ * 0.045, 14.0, 42.0);
+				float ThicknessCm = clamp(ScreenLinZ * 0.048, 16.0, 46.0);
 				if (DepthDiff > MinDiff && DepthDiff < ThicknessCm)
 				{
-					// 2-step binary refinement for razor-sharp mirror reflections
+					uint2  HitLocalPx = min(uint2(HitUV * ViewRectMinSize.zw), MaxLocalPx);
+					uint2  HitPx      = ViewMinU + HitLocalPx;
+					float  HitDist    = Dist;
+
+					// 2-step full-res binary refinement for pixel-sharp mirror reflections (still 0 matmuls!)
 					float Lo = PrevDist;
 					float Hi = Dist;
 					[unroll]
 					for (uint b = 0u; b < 2u; ++b)
 					{
-						float  Mid   = 0.5 * (Lo + Hi);
-						float3 MidP  = ScreenStart + R * Mid;
-						float4 MidC  = mul(float4(MidP, 1.0), WorldToClip);
-						if (MidC.w > 10.0)
+						float  Mid    = 0.5 * (Lo + Hi);
+						float3 MidUVH = StartUVH + DirUVH * Mid;
+						if (MidUVH.z > 10.0)
 						{
-							float2 MidUV = float2((MidC.x / MidC.w) * 0.5 + 0.5, 0.5 - (MidC.y / MidC.w) * 0.5);
+							float2 MidUV = MidUVH.xy * rcp(MidUVH.z);
 							if (all(MidUV > 0.005) && all(MidUV < 0.995))
 							{
-								uint2 MPxLocal = min(uint2(MidUV * ViewRectMinSize.zw), ViewSize - 1u);
-								uint2 MPx      = uint2(ViewRectMinSize.xy) + MPxLocal;
+								uint2 MPxLocal = min(uint2(MidUV * ViewRectMinSize.zw), MaxLocalPx);
+								uint2 MPx      = ViewMinU + MPxLocal;
 								float MDz      = SceneDepthTex.Load(int3(MPx, 0)).r;
 								if (MDz > 1e-6)
 								{
 									float MZ = NeuralConvertDeviceZToLinear(MDz);
-									float MD = MidC.w - MZ;
+									float MD = MidUVH.z - MZ;
 									if (MD > max(2.0, MZ * 0.003) && MD < ThicknessCm)
 									{
 										Hi         = Mid;
-										SamplePos  = MidP;
+										HitDist    = Mid;
 										HitUV      = MidUV;
 										HitLocalPx = MPxLocal;
 										HitPx      = MPx;
@@ -1589,22 +1730,23 @@ void TraceNeuralMirrorSpecCS(
 						}
 					}
 
-					float2 Edge2 = min(HitUV, 1.0 - HitUV);
-					EdgeFade = saturate(min(Edge2.x, Edge2.y) * 14.0);
+					float3 SamplePos = ScreenStart + R * HitDist;
+					float2 Edge2     = min(HitUV, 1.0 - HitUV);
+					EdgeFade         = saturate(min(Edge2.x, Edge2.y) * 14.0);
 
 					float3 DirectCol = max(SceneColorTex.Load(int3(HitPx, 0)).rgb * InvPreExp, float3(0.0, 0.0, 0.0));
 					float3 PrevIrr   = float3(0.0, 0.0, 0.0);
 					float4 PrevHitClip = mul(float4(SamplePos, 1.0), WorldToPrevClip);
 					if (PrevHitClip.w > 10.0)
 					{
-						float2 PrevHitNDC = PrevHitClip.xy / PrevHitClip.w;
-						float2 PrevHitUV  = float2(PrevHitNDC.x * 0.5 + 0.5, 0.5 - PrevHitNDC.y * 0.5);
+						float  PInvW      = rcp(PrevHitClip.w);
+						float2 PrevHitUV  = float2((PrevHitClip.x * PInvW) * 0.5 + 0.5, 0.5 - (PrevHitClip.y * PInvW) * 0.5);
 						if (all(PrevHitUV > 0.005) && all(PrevHitUV < 0.995))
 						{
-							uint2 PrevLocalPx = min(uint2(PrevHitUV * ViewRectMinSize.zw), ViewSize - 1u);
-							uint2 PrevHalfPx  = min(PrevLocalPx >> HalfResShift, GIMapSize - 1u);
+							uint2 PrevLocalPx = min(uint2(PrevHitUV * ViewRectMinSize.zw), MaxLocalPx);
+							uint2 PrevHalfPx  = min(PrevLocalPx >> HalfResShift, GIMapMax);
 							float PrevHitZ    = PrevIndirectHistoryDepthTex.Load(int3(PrevHalfPx, 0));
-							if (PrevHitZ > 0.0 && abs(PrevHitClip.w - PrevHitZ) / max(PrevHitClip.w, 10.0) < 0.08)
+							if (PrevHitZ > 0.0 && abs(PrevHitClip.w - PrevHitZ) < PrevHitClip.w * 0.08)
 							{
 								PrevIrr = max(PrevIndirectHistoryTex.Load(int3(PrevHalfPx, 0)), float3(0.0, 0.0, 0.0));
 							}
@@ -1619,15 +1761,16 @@ void TraceNeuralMirrorSpecCS(
 			}
 		}
 
-		// Stage 2: Self-hit-free VoxelRT HDDA off-screen fallback with zero-black-hole Model C Neural guard
-		float3 OffscreenRad = float3(BaseNeuralSpec);
+		// Stage 2: Self-hit-free VoxelRT HDDA off-screen fallback with LAZY Model C Neural guard (Pack 6 P0-2)
+		// Bright voxel hits, sky hits, and full ScreenTrace hits skip Model C MLP completely!
+		float3 OffscreenRad = float3(0.0, 0.0, 0.0);
 		bool   bVoxelHit    = false;
 		if (!bScreenHit || EdgeFade < 0.99)
 		{
 			float3 RayOrigin = WorldPos + WorldNorm * (VoxelSizeCm * 1.15) + R * (VoxelSizeCm * 0.30);
 			FBrickGIHit Hit = TraceBrickHDDA(
 				RayOrigin, R, 8000.0,
-				WorldOriginCm, VoxelSizeCm, 40u,
+				WorldOriginCm, VoxelSizeCm, 32u,
 				BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas, BrickPageTableTex,
 				false);
 
@@ -1636,29 +1779,55 @@ void TraceNeuralMirrorSpecCS(
 				if (Hit.HitDistCm >= VoxelSizeCm * 0.85 && Hit.VisFaceTexel.x < VISFACES_ATLAS_SIZE)
 				{
 					float3 VoxRad = BrickVisFacesLighting.Load(int3(Hit.VisFaceTexel, 0));
-					// Prevent pitch-black unlit back-face holes in lit rooms by softly lifting near-zero hits toward Neural Specular
-					float VoxLum = dot(VoxRad, float3(0.2126, 0.7152, 0.0722));
-					float NnLum  = dot(float3(BaseNeuralSpec), float3(0.2126, 0.7152, 0.0722));
-					if (VoxLum < NnLum * 0.04)
+					float  VoxLum = dot(VoxRad, float3(0.2126, 0.7152, 0.0722));
+					// Lazy Model C check ONLY on suspiciously dark unlit back-faces (< 0.12)
+					if (VoxLum < 0.12)
 					{
-						VoxRad = lerp(float3(BaseNeuralSpec) * 0.35, VoxRad, saturate(VoxLum * rcp(max(NnLum * 0.04, 1e-4))));
+						if (!bHasBaseNeuralSpec)
+						{
+							BaseNeuralSpec     = EvalMirrorBaseNeuralSpec(GroupCenterProbe, LocalFullPx, LinearDepth, RelPos, WorldNorm, MyNormH, R, Roughness);
+							bHasBaseNeuralSpec = true;
+						}
+						float NnLum = dot(float3(BaseNeuralSpec), float3(0.2126, 0.7152, 0.0722));
+						if (VoxLum < NnLum * 0.04)
+						{
+							VoxRad = lerp(float3(BaseNeuralSpec) * 0.35, VoxRad, saturate(VoxLum * rcp(max(NnLum * 0.04, 1e-4))));
+						}
 					}
 					OffscreenRad = VoxRad;
 					bVoxelHit    = true;
 				}
-				// Else (page overflow / self-hit): OffscreenRad cleanly stays BaseNeuralSpec -> ZERO black hole!
+				else
+				{
+					// Self-hit or page overflow -> lazy Model C fallback (ZERO black hole!)
+					if (!bHasBaseNeuralSpec)
+					{
+						BaseNeuralSpec     = EvalMirrorBaseNeuralSpec(GroupCenterProbe, LocalFullPx, LinearDepth, RelPos, WorldNorm, MyNormH, R, Roughness);
+						bHasBaseNeuralSpec = true;
+					}
+					OffscreenRad = float3(BaseNeuralSpec);
+				}
 			}
 			else if (View.SkyLightAffectGlobalIlluminationFlag != 0.0f)
 			{
 				if (SkyLightCubemapValid != 0u)
 				{
 					float SpecMip = lerp(0.0, SkyLightCubemapMip, saturate(Roughness));
-					OffscreenRad = TextureCubeSampleLevel(SkyLightCubemap, SkyLightCubemapSampler, R, SpecMip).rgb * View.SkyLightColor.rgb * SkyIntensity;
+					OffscreenRad = TextureCubeSampleLevel(SkyLightCubemap, SkyLightCubemapSampler, R, SpecMip).rgb * View.SkyLightColor.rgb * (SkyIntensity * SpecularSkyScale);
 				}
 				else
 				{
-					OffscreenRad = SkyAmbientColor * SkyIntensity;
+					OffscreenRad = SkyAmbientColor * (SkyIntensity * SpecularSkyScale);
 				}
+			}
+			else
+			{
+				if (!bHasBaseNeuralSpec)
+				{
+					BaseNeuralSpec     = EvalMirrorBaseNeuralSpec(GroupCenterProbe, LocalFullPx, LinearDepth, RelPos, WorldNorm, MyNormH, R, Roughness);
+					bHasBaseNeuralSpec = true;
+				}
+				OffscreenRad = float3(BaseNeuralSpec);
 			}
 		}
 
@@ -1721,8 +1890,16 @@ void TraceNeuralMirrorSpecCS(
 		: saturate((Roughness - 0.06) * 4.0);
 	bhalf3 RefinedRad = lerp(MyRad, SmoothRad, bhalf(SmoothAmt));
 
-	// Smooth roughness ramp from Hybrid Mirror (r <= 0.45*MaxR) into zero-RT Model C Neural Specular (r -> MaxR)
-	float  MirrorWeight = 1.0 - smoothstep(NeuralMirrorMaxRoughness * 0.45, NeuralMirrorMaxRoughness, Roughness);
-	bhalf3 OutSpec      = lerp(BaseNeuralSpec, RefinedRad, bhalf(MirrorWeight));
+	// Smooth roughness ramp from Hybrid Mirror (r <= 0.55*MaxR -> 100% pure mirror & 0 Model C eval!) into Model C (r -> MaxR)
+	float  MirrorWeight = 1.0 - smoothstep(NeuralMirrorMaxRoughness * 0.55, NeuralMirrorMaxRoughness, Roughness);
+	bhalf3 OutSpec      = RefinedRad;
+	if (MirrorWeight < 0.995)
+	{
+		if (!bHasBaseNeuralSpec)
+		{
+			BaseNeuralSpec = EvalMirrorBaseNeuralSpec(GroupCenterProbe, LocalFullPx, LinearDepth, RelPos, WorldNorm, MyNormH, R, Roughness);
+		}
+		OutSpec = lerp(BaseNeuralSpec, RefinedRad, bhalf(MirrorWeight));
+	}
 	RWSpecularHistoryOut[GIPx] = float3(OutSpec);
 }

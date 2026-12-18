@@ -82,27 +82,29 @@ static const float3 kHwVoxFaceNormals[6] =
 	float3( 0.0,  0.0, -1.0)  // 5: -Z
 };
 
-// Accumulate fixed-point Albedo/Normal/Emissive/Count into 10-uint slot of RWTempVoxelAccum
+// Pack 6 P0-4: Compact 7-uint fixed-point accumulator (-30% buffer & clear, -43% fragment atomics on non-emissive!)
+//   Word 0: QAlb.r (lo16) | QAlb.g (hi16)   [0..63 per frag -> exact R5G6B5 precision, 0 overflow up to 1023 frags!]
+//   Word 1: QAlb.b (lo16) | QNorm.x (hi16)  [0..63 per frag -> ~1.5 deg precision, 0 overflow up to 1023 frags!]
+//   Word 2: QNorm.y (lo16)| QNorm.z (hi16)
+//   Word 3: Count (full 32-bit)
+//   Word 4..6: Full 32-bit HDR QEmis.xyz (ONLY touched when Emissive > 0!)
 void AccumulateVoxelFace(uint FaceFlat, float3 Albedo, float3 WorldNorm, float3 Emissive)
 {
-	uint Base = FaceFlat * 10u;
-	uint3 QAlb  = uint3(saturate(Albedo) * 1024.0 + 0.5);
-	uint3 QNorm = uint3(saturate(WorldNorm * 0.5 + 0.5) * 1024.0 + 0.5);
+	uint Base = FaceFlat * 7u;
+	uint3 QAlb  = uint3(saturate(Albedo) * 63.0 + 0.5);
+	uint3 QNorm = uint3(saturate(WorldNorm * 0.5 + 0.5) * 63.0 + 0.5);
 	uint3 QEmis = uint3(clamp(Emissive, 0.0, 256.0) * 256.0 + 0.5);
 
-	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 0u], QAlb.x);
-	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 1u], QAlb.y);
-	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 2u], QAlb.z);
-	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 3u], QNorm.x);
-	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 4u], QNorm.y);
-	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 5u], QNorm.z);
+	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 0u], QAlb.x  | (QAlb.y  << 16u));
+	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 1u], QAlb.z  | (QNorm.x << 16u));
+	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 2u], QNorm.y | (QNorm.z << 16u));
+	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 3u], 1u);
 	if (any(QEmis > 0u))
 	{
-		InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 6u], QEmis.x);
-		InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 7u], QEmis.y);
-		InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 8u], QEmis.z);
+		InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 4u], QEmis.x);
+		InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 5u], QEmis.y);
+		InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 6u], QEmis.z);
 	}
-	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 9u], 1u);
 }
 
 void BrickHwVoxelizePS(

@@ -90,6 +90,9 @@ private:
 	int32 LastQualityTier = -1;
 	int32 LastPoolPreset = 0;
 	uint64 FrameCounter = 0;
+	uint64 ResetGeneration = 0;
+	uint32 NextAllocationGen = 1;
+	int64 TotalReclaimedPages = 0;
 	float LastVoxelSizeCm = 50.0f;
 
 	// Global brick index corresponding to local (0,0,0) of BrickTexture (128x128x32)

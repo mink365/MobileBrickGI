@@ -3646,6 +3646,24 @@ float3 DecodeGBufferNormalSimple(uint2 PixelPos)
 	return (lenSq > 1e-4) ? (N * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
 }
 
+bhalf3 DecodeGBufferNormalSimpleHalf(uint2 PixelPos)
+{
+	bhalf3 N = bhalf3(0.0, 0.0, 1.0);
+	if (NormalDecodeMode == 1u)
+	{
+		N = bhalf3(GBufferATex.Load(int3(PixelPos, 0)).rgb) * bhalf(2.0) - bhalf(1.0);
+	}
+	else if (NormalDecodeMode == 2u)
+	{
+		bhalf2 Oct = bhalf2(GBufferATex.Load(int3(PixelPos, 0)).rg) * bhalf(2.0) - bhalf(1.0);
+		N = bhalf3(Oct.x, Oct.y, bhalf(1.0) - abs(Oct.x) - abs(Oct.y));
+		bhalf t = saturate(-N.z);
+		N.xy += bhalf2(N.x >= bhalf(0.0) ? -t : t, N.y >= bhalf(0.0) ? -t : t);
+	}
+	bhalf lenSq = dot(N, N);
+	return (lenSq > bhalf(1e-4)) ? (N * rsqrt(lenSq)) : bhalf3(0.0, 0.0, 1.0);
+}
+
 #if BRICKGI_HALF_RES && BRICKGI_COMPOSITE_FAST_PATH
 float2 ComputeHalfResBilateralUV(uint2 LocalPx, float DeviceZ)
 {
@@ -3733,6 +3751,16 @@ float3 BrickGIEnvBRDFApprox(float3 SpecularColor, float Roughness, float NoV)
 	return SpecularColor * AB.x + AB.y;
 }
 
+bhalf3 BrickGIEnvBRDFApproxHalf(bhalf3 SpecularColor, bhalf Roughness, bhalf NoV)
+{
+	const bhalf4 c0 = bhalf4(-1.0, -0.0275, -0.572, 0.022);
+	const bhalf4 c1 = bhalf4( 1.0,  0.0425,  1.04, -0.04);
+	bhalf4 r    = Roughness * c0 + c1;
+	bhalf  a004 = min(r.x * r.x, exp2(bhalf(-9.28) * NoV)) * r.x + r.y;
+	bhalf2 AB   = bhalf2(-1.04, 1.04) * a004 + r.zw;
+	return SpecularColor * AB.x + AB.y;
+}
+
 bhalf3 SampleHalfResSpecularGI(uint2 LocalPx, float DeviceZ)
 {
 #if BRICKGI_HALF_RES
@@ -3804,6 +3832,67 @@ bhalf4 BrickGICompositePS(
 	bhalf3 BaseColor = (HasGBufferC != 0u) ? bhalf3(GBufferCTex.Load(int3(PixelPos, 0)).rgb) : bhalf3(0.65, 0.65, 0.65);
 	bhalf  Metallic  = (HasGBufferB != 0u) ? bhalf(GBufferBTex.Load(int3(PixelPos, 0)).r) : bhalf(0.0);
 	return bhalf4(bhalf3(float3(BaseColor * (bhalf(1.0) - Metallic) * IndirectIrradiance) * PreExposureOverPi), bhalf(0.0));
+}
+#elif !BRICKGI_DEBUG_VIEW && BRICKGI_SPECULAR_GI
+// Pack 6 P0-2: Native FP16 (bhalf4) Specular+Diffuse Production Mobile Composite PS!
+// Halves fragment register pressure on Apple AGX (2x occupancy) and uses CamRel ClipToCamRelWorld + PixelToNDCScaleBias.
+bhalf4 BrickGICompositePS(
+	float4 SvPosition : SV_POSITION,
+	float2 UV : TEXCOORD0) : SV_Target0
+{
+	uint2 PixelPos = uint2(SvPosition.xy);
+	uint2 LocalPx  = uint2(SvPosition.xy - ViewRectMinSize.xy);
+	float DeviceZ  = SceneDepthTex.Load(int3(PixelPos, 0)).r;
+	if (DeviceZ <= 1e-6)
+	{
+		return bhalf4(0.0, 0.0, 0.0, 0.0);
+	}
+
+	bhalf3 IndirectIrradiance;
+#if BRICKGI_HALF_RES && BRICKGI_COMPOSITE_FAST_PATH
+	float2 SharedHalfUV = ComputeHalfResBilateralUV(LocalPx, DeviceZ);
+	IndirectIrradiance  = bhalf3(PrevIndirectHistoryTex.SampleLevel(LinearClampSampler, SharedHalfUV, 0));
+#elif BRICKGI_HALF_RES
+	IndirectIrradiance  = SampleHalfResIndirectGI(LocalPx, DeviceZ);
+#else
+	IndirectIrradiance  = bhalf3(PrevIndirectHistoryTex.Load(int3(LocalPx, 0)));
+#endif
+
+	bhalf3 BaseColor = (HasGBufferC != 0u) ? bhalf3(GBufferCTex.Load(int3(PixelPos, 0)).rgb) : bhalf3(0.65, 0.65, 0.65);
+	bhalf  Metallic  = bhalf(0.0);
+	bhalf  SpecularP = bhalf(0.5);
+	bhalf  Roughness = bhalf(0.5);
+	if (HasGBufferB != 0u)
+	{
+		bhalf3 GBB = bhalf3(GBufferBTex.Load(int3(PixelPos, 0)).rgb);
+		Metallic   = GBB.r;
+		SpecularP  = GBB.g;
+		Roughness  = GBB.b;
+	}
+
+	float3 IndirectOut = float3(BaseColor * (bhalf(1.0) - Metallic) * IndirectIrradiance) * PreExposureOverPi;
+
+	if (Roughness <= bhalf(SpecularMaxRoughness))
+	{
+		float2 NDC       = float2(PixelPos) * PixelToNDCScaleBias.xy + PixelToNDCScaleBias.zw;
+		float4 RelH      = mul(float4(NDC, DeviceZ, 1.0), ClipToCamRelWorld);
+		float3 RelPos    = RelH.xyz * rcp(RelH.w);
+		bhalf3 V         = bhalf3((-RelPos) * rsqrt(max(dot(RelPos, RelPos), 1e-4)));
+		bhalf3 WorldNorm = DecodeGBufferNormalSimpleHalf(PixelPos);
+		bhalf  NoV       = saturate(dot(WorldNorm, V));
+		bhalf3 F0        = lerp(bhalf3(0.08, 0.08, 0.08) * SpecularP, BaseColor, Metallic);
+		bhalf3 EnvBRDF   = BrickGIEnvBRDFApproxHalf(F0, Roughness, NoV);
+		bhalf  MaxR      = bhalf(SpecularMaxRoughness);
+		bhalf  RoughFade = bhalf(1.0) - smoothstep(MaxR * bhalf(0.55), MaxR, Roughness);
+		bhalf  GrazingAO = lerp(saturate(NoV * bhalf(2.5) + bhalf(0.15)), bhalf(1.0), Metallic);
+#if BRICKGI_HALF_RES && BRICKGI_COMPOSITE_FAST_PATH
+		bhalf3 SpecRad   = bhalf3(SpecularHistoryTex.SampleLevel(LinearClampSampler, SharedHalfUV, 0));
+#else
+		bhalf3 SpecRad   = SampleHalfResSpecularGI(LocalPx, DeviceZ);
+#endif
+		IndirectOut += float3(EnvBRDF * SpecRad * (RoughFade * GrazingAO)) * (SpecularIntensity * PreExposure);
+	}
+	return bhalf4(bhalf3(IndirectOut), bhalf(0.0));
 }
 #else
 float4 BrickGICompositePS(

@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "SceneViewExtension.h"
 #include "RenderGraphResources.h"
+#include "RHIGPUReadback.h"
 #include "BrickGITypes.h"
 
 class UWorld;
@@ -127,6 +128,7 @@ public:
 	void SubmitWorldUpload(const UWorld* World, const TSharedPtr<FBrickGIFrameUpload>& Upload);
 	void UnregisterWorldUpload(const UWorld* World);
 	void ConsumeHwVoxRetryBricks(const UWorld* World, TArray<FIntVector3>& OutGlobalBricks);
+	void ConsumeCompletedPageReclaims(const UWorld* World, TArray<FBrickPageReclaimResult>& OutResults);
 	void DumpStatsToLog() const;
 
 	// ISceneViewExtension interface
@@ -164,7 +166,9 @@ private:
 		FRDGTextureRef ProbeSHFiltered_Y = nullptr;
 		FRDGTextureRef ProbeSHFiltered_Chroma = nullptr;
 		FMatrix44f ClipToWorld = FMatrix44f::Identity;
+		FMatrix44f ClipToCamRelWorld = FMatrix44f::Identity;
 		FVector4f ViewRectMinSize = FVector4f::Zero();
+		FVector4f PixelToNDCScaleBias = FVector4f::Zero();
 		FVector4f InvZTransform = FVector4f::Zero();
 		FVector3f CameraWorldPosCm = FVector3f::ZeroVector;
 		FIntRect ViewRect;
@@ -235,10 +239,22 @@ private:
 
 	FPoolRDGTextures AcquirePoolTextures(FRDGBuilder& GraphBuilder, bool bForceClear, bool bNeedLegacyHDDA, int32 PoolPreset);
 
+	struct FPageCursorReadbackSlot
+	{
+		TUniquePtr<FRHIGPUBufferReadback> Readback;
+		TArray<FBrickPageReclaimMeta> Meta;
+		const UWorld* World = nullptr;
+		bool bInFlight = false;
+	};
+	static constexpr int32 NumPageReadbackSlots = 4;
+	FPageCursorReadbackSlot PageCursorReadbacks[NumPageReadbackSlots];
+	void PollPageCursorReadbacks();
+
 	mutable FCriticalSection DataLock;
 	TMap<const UWorld*, TSharedPtr<FBrickGIFrameUpload>> WorldUploads;
 	TMap<const UWorld*, TArray<TSharedPtr<FBrickGIFrameUpload>>> PendingWorldMutations;
 	TMap<const UWorld*, TArray<FIntVector3>> PendingHwVoxRetryBricks;
+	TMap<const UWorld*, TArray<FBrickPageReclaimResult>> PendingPageReclaims;
 	TSharedPtr<FBrickGIFrameUpload> ActiveUpload;
 	const UWorld* LastPoolWorld = nullptr;
 	uint64 LastProcessedUploadFrame = 0;

@@ -11,10 +11,23 @@
 
 StructuredBuffer<FBrickGIDispatchBrickGPU> DispatchBricks;
 StructuredBuffer<FTempVoxelFace> TempBrickFacesIn;
+StructuredBuffer<uint2> TempBrickSolidMask;
 Texture3D<uint>  BrickTexture;
 Texture2D<uint2> BrickVoxelBitMask;
 RWStructuredBuffer<FTempVoxelFace> RWTempBrickFacesOut;
 uint NumDispatchBricks;
+uint HasTempSolidMask;
+
+bool IsInBrickSolidMask(uint BrickIdx, uint3 LocalVoxel)
+{
+	uint3 SubCoord = LocalVoxel >> 2u;
+	uint  SubIdx   = SubCoord.x + (SubCoord.y << 1u) + (SubCoord.z << 2u);
+	uint3 InSub    = LocalVoxel & 3u;
+	uint  SubBit   = InSub.x + (InSub.y << 2u) + (InSub.z << 4u);
+	uint2 SubMask  = TempBrickSolidMask[(BrickIdx << 3u) + SubIdx];
+	uint  MaskWord = (SubBit < 32u) ? SubMask.x : SubMask.y;
+	return ((MaskWord >> (SubBit & 31u)) & 1u) != 0u;
+}
 
 bool IsVoxelNonEmpty(uint BrickIdx, int3 CurBrickCoord, int3 LocalVoxel)
 {
@@ -48,6 +61,10 @@ bool IsVoxelNonEmpty(uint BrickIdx, int3 CurBrickCoord, int3 LocalVoxel)
 		uint  MaskWord     = (SubBit < 32u) ? SubMask.x : SubMask.y;
 		return ((MaskWord >> (SubBit & 31u)) & 1u) != 0u;
 	}
+	if (HasTempSolidMask != 0u)
+	{
+		return IsInBrickSolidMask(BrickIdx, uint3(LocalVoxel));
+	}
 	uint Flat = uint(LocalVoxel.x) + (uint(LocalVoxel.y) << 3u) + (uint(LocalVoxel.z) << 6u);
 	uint Base = (BrickIdx * 512u + Flat) * 6u;
 	[unroll]
@@ -71,6 +88,11 @@ void BrickFixHolesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 
 	int3 LocalVoxel = int3(DispatchThreadId.x, DispatchThreadId.y, DispatchThreadId.z & 7u);
+	if (HasTempSolidMask != 0u && !IsInBrickSolidMask(BrickIdx, uint3(LocalVoxel)))
+	{
+		// Pack 6 P0-4: Empty voxel early-out -> 0 TempBrickFacesIn reads & 0 RWTempBrickFacesOut writes!
+		return;
+	}
 	uint VoxelFlat  = uint(LocalVoxel.x) + (uint(LocalVoxel.y) << 3u) + (uint(LocalVoxel.z) << 6u);
 	uint BaseFace   = (BrickIdx * 512u + VoxelFlat) * 6u;
 
@@ -148,6 +170,7 @@ void BrickFixHolesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 				if (du == 0 && dv == 0) continue;
 				int3 NC = LocalVoxel + AxisU * du + AxisV * dv;
 				if (any(NC < 0) || any(NC >= int3(8, 8, 8))) continue;
+				if (HasTempSolidMask != 0u && !IsInBrickSolidMask(BrickIdx, uint3(NC))) continue;
 				uint NFlat = uint(NC.x) + (uint(NC.y) << 3u) + (uint(NC.z) << 6u);
 				FTempVoxelFace NFace = TempBrickFacesIn[(BrickIdx * 512u + NFlat) * 6u + f];
 				if ((NFace.NormalFlagsPacked & TEMP_FACE_SOLID_BIT) != 0u)

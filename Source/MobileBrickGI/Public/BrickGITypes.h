@@ -117,9 +117,26 @@ struct FBrickGIMemoryStats
 	double GetScreenProbeMB() const { return double(ScreenProbeAtlasBytes) / (1024.0 * 1024.0); }
 };
 
+struct FBrickPageReclaimMeta
+{
+	FIntVector3 GlobalCoord = FIntVector3::ZeroValue;
+	uint32 AllocationGen = 0u;
+	uint32 AllocatedPages = 0u;
+	uint64 ResetGen = 0u;
+};
+
+struct FBrickPageReclaimResult
+{
+	FIntVector3 GlobalCoord = FIntVector3::ZeroValue;
+	uint32 AllocationGen = 0u;
+	uint32 UsedPages = 0u;
+	uint64 ResetGen = 0u;
+};
+
 struct FBrickGIFrameUpload
 {
 	uint64 FrameIndex = 0;
+	uint64 ResetGen = 0;
 	bool bResetAll = false;
 	bool bHwVoxelize = false;
 	FVector3f WorldOriginCm = FVector3f::ZeroVector; // Min corner of the 512x512x128m MapBox
@@ -130,6 +147,7 @@ struct FBrickGIFrameUpload
 
 	TArray<FBrickGIClearBrickGPU> BricksToClear;
 	TArray<FBrickGIDispatchBrickGPU> BricksToVoxelize;
+	TArray<FBrickPageReclaimMeta> BricksToVoxelizeMeta;
 	TArray<FBrickGITriangleGPU> VoxelizerTriangles;
 	TArray<uint32> BrickPageTable;                   // Packed page coords (PageX | (PageY << 16))
 	TArray<FBrickGIDispatchBrickGPU> BricksToLight;  // Active bricks scheduled for lighting/radiosity
@@ -188,3 +206,6 @@ extern TAutoConsoleVariable<int32> CVarBrickGIProbeRayCount;
 extern TAutoConsoleVariable<int32> CVarBrickGINeuralKPCN;
 extern TAutoConsoleVariable<int32> CVarBrickGINeuralSpecular;
 extern TAutoConsoleVariable<float> CVarBrickGINeuralMirrorMaxRoughness;
+extern TAutoConsoleVariable<int32> CVarBrickGINeuralGuidedSampling;
+extern TAutoConsoleVariable<int32> CVarBrickGIReclaimVisFacePages;
+extern TAutoConsoleVariable<float> CVarBrickGISpecularSkyScale;

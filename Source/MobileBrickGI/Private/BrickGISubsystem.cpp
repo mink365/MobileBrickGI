@@ -191,6 +191,18 @@ TAutoConsoleVariable<float> CVarBrickGINeuralMirrorMaxRoughness(
 	TEXT("r.BrickGI.NeuralMirrorMaxRoughness"), 0.10f,
 	TEXT("Spec 012.5 Hybrid Mirror Specular (when NeuralProbe=1 & NeuralSpecular=1): tiles containing pixels with Roughness <= this threshold run compact indirect-dispatched ScreenTrace + self-hit-free VoxelRT HDDA smoothly blended into Model C Neural Specular (default 0.10 = true mirrors/chrome/water only, -26% to -28% faster than Legacy RT on Sponza Case 4, 0.000 ms on matte scenes; 0=pure zero-RT Model C)."), ECVF_RenderThreadSafe);
 
+TAutoConsoleVariable<int32> CVarBrickGINeuralGuidedSampling(
+	TEXT("r.BrickGI.NeuralGuidedSampling"), 1,
+	TEXT("Pack 6 P0-1: 1=Unbiased Folded-Hemisphere vMF + CosineMixed stratified defensive MIS guided by previous/neighbor 2x2 L1 direction (stabilizes 8-Ray spikes & slashes doorway variance), 0=legacy CosineMixed only."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIReclaimVisFacePages(
+	TEXT("r.BrickGI.ReclaimVisFacePages"), 1,
+	TEXT("Pack 6 P0-3: 1=Async non-blocking GPU readback of BrickPageCursor reclaims unused tail VisFace pages (3x-4x higher scene brick capacity at 0 extra VRAM & shrinks MaxLightingFaces!), 0=off."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<float> CVarBrickGISpecularSkyScale(
+	TEXT("r.BrickGI.SpecularSkyScale"), 1.0f,
+	TEXT("Pack 6 P0-5: Independent sky-reflection exposure multiplier for Specular/Mirror GI sky fallback (leaves Diffuse GI & Indoor Radiosity untouched)."), ECVF_RenderThreadSafe);
+
 void UBrickGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
@@ -262,6 +274,8 @@ void UBrickGISubsystem::ResetBrickScene()
 	NearFrustumLightingCursor = 0;
 	FrustumLightingCursor = 0;
 	FramesSinceLightingSchedule = 0;
+	++ResetGeneration;
+	TotalReclaimedPages = 0;
 	bInitializedOrigin = false;
 	bPendingFullReset = true;
 }
@@ -1230,16 +1244,54 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 	}
 
 	// Re-queue any bricks whose HW voxelization fell back to WorldGridMaterial while on-demand shaders compiled
-	if (bUseHwVox && FMobileBrickGIModule::Get().GetViewExtension().IsValid())
+	if (FMobileBrickGIModule::Get().GetViewExtension().IsValid())
 	{
-		TArray<FIntVector3> RetryCoords;
-		FMobileBrickGIModule::Get().GetViewExtension()->ConsumeHwVoxRetryBricks(World, RetryCoords);
-		for (const FIntVector3& RetryCoord : RetryCoords)
+		if (bUseHwVox)
 		{
-			if (IsGlobalBrickInMapBox(RetryCoord))
+			TArray<FIntVector3> RetryCoords;
+			FMobileBrickGIModule::Get().GetViewExtension()->ConsumeHwVoxRetryBricks(World, RetryCoords);
+			for (const FIntVector3& RetryCoord : RetryCoords)
 			{
-				DirtyBrickSet.Add(RetryCoord);
+				if (IsGlobalBrickInMapBox(RetryCoord))
+				{
+					DirtyBrickSet.Add(RetryCoord);
+				}
 			}
+		}
+
+		// Pack 6 P0-3: Drain completed async GPU PageCursor readbacks and return unused tail VisFace pages BEFORE allocating new bricks!
+		if (CVarBrickGIReclaimVisFacePages.GetValueOnGameThread() != 0)
+		{
+			TArray<FBrickPageReclaimResult> Reclaims;
+			FMobileBrickGIModule::Get().GetViewExtension()->ConsumeCompletedPageReclaims(World, Reclaims);
+			int32 FrameReclaimed = 0;
+			for (const FBrickPageReclaimResult& Item : Reclaims)
+			{
+				if (Item.ResetGen != ResetGeneration)
+				{
+					continue;
+				}
+				FBrickRecord* Rec = BricksTable.Find(Item.GlobalCoord);
+				if (!Rec || !Rec->bAllocated || Rec->AllocationGen != Item.AllocationGen)
+				{
+					continue;
+				}
+				const int32 UsedPages = FMath::Clamp(int32(Item.UsedPages), 1, Rec->PageList.Num());
+				if (UsedPages < Rec->PageList.Num())
+				{
+					const int32 ReclaimCount = Rec->PageList.Num() - UsedPages;
+					TArray<uint32> TailPages;
+					TailPages.Reserve(ReclaimCount);
+					for (int32 p = UsedPages; p < Rec->PageList.Num(); ++p)
+					{
+						TailPages.Add(Rec->PageList[p]);
+					}
+					VisFacesAllocator.FreePagesList(TailPages);
+					Rec->PageList.SetNum(UsedPages, EAllowShrinking::No);
+					FrameReclaimed += ReclaimCount;
+				}
+			}
+			TotalReclaimedPages += FrameReclaimed;
 		}
 	}
 
@@ -1381,6 +1433,7 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 				RecycleOutOfRangeBricks(Upload->BricksToClear);
 				if (!BrickAllocator.Allocate(Rec->AtlasBias))
 				{
+					CandidateBricks.Insert(GlobalCoord, i);
 					break;
 				}
 			}
@@ -1401,6 +1454,7 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 			if (!bGotPages)
 			{
 				BrickAllocator.Free(Rec->AtlasBias);
+				CandidateBricks.Insert(GlobalCoord, i);
 				break;
 			}
 			Rec->bAllocated = true;
@@ -1413,6 +1467,8 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 				Rec->PageList.Append(ExtraPages);
 			}
 		}
+
+		Rec->AllocationGen = ++NextAllocationGen;
 
 		FBrickGIDispatchBrickGPU Cmd;
 		Cmd.BrickCoord = GlobalToLocalBrick(GlobalCoord);
@@ -1428,6 +1484,12 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		}
 		Upload->BrickPageTable.Append(Rec->PageList);
 		Upload->BricksToVoxelize.Add(Cmd);
+		FBrickPageReclaimMeta ReclaimMeta;
+		ReclaimMeta.GlobalCoord    = GlobalCoord;
+		ReclaimMeta.AllocationGen  = Rec->AllocationGen;
+		ReclaimMeta.AllocatedPages = uint32(Rec->PageList.Num());
+		ReclaimMeta.ResetGen       = ResetGeneration;
+		Upload->BricksToVoxelizeMeta.Add(ReclaimMeta);
 
 		Rec->bDirty = false;
 		Rec->bVoxelized = true;
@@ -1457,6 +1519,7 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 	//    share the exact same EffectiveLightInterval (prevents discarding half of GT's cursor steps when Interval > 1).
 	GatherSceneLights(Upload->Lights, Upload->SkyAmbientColor);
 
+	Upload->ResetGen = ResetGeneration;
 	Upload->TotalActiveBricks = BrickAllocator.GetAllocatedCount();
 	Upload->TotalAllocatedPages = VisFacesAllocator.GetAllocatedCount();
 	Upload->PendingCandidateBricks = CandidateBricks.Num();
