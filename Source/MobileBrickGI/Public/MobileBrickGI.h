@@ -13,7 +13,7 @@ public:
 	virtual void StartupModule() override;
 	virtual void ShutdownModule() override;
 
-	static FMobileBrickGIModule& Get();
+	static MOBILEBRICKGI_API FMobileBrickGIModule& Get();
 	TSharedPtr<FBrickGIViewExtension, ESPMode::ThreadSafe> GetViewExtension() const { return ViewExtension; }
 
 private:

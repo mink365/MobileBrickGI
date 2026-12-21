@@ -180,6 +180,7 @@ void BrickVoxelizeTrianglesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 Buffer<uint> TempVoxelAccumSRV;
 RWStructuredBuffer<uint2> RWTempBrickSolidMask;
 uint SkipEmptyWrites;
+uint HwVoxDominantAxis;
 
 groupshared uint GsResolveSolidLo;
 groupshared uint GsResolveSolidHi;
@@ -203,14 +204,20 @@ void BrickVoxelResolveCS(
 	uint  BaseFace   = (BrickIdx * 512u + VoxelFlat) * 6u;
 
 	uint FaceCounts[6];
+	uint FaceSubsurfaceMask = 0u;
 	bool bAnySolid = false;
 	if (bValid)
 	{
 		[unroll]
 		for (uint f = 0u; f < 6u; ++f)
 		{
-			uint C = TempVoxelAccumSRV[(BaseFace + f) * 7u + 3u];
+			uint RawWord3 = TempVoxelAccumSRV[(BaseFace + f) * 7u + 3u];
+			uint C = RawWord3 & 0x7FFFFFFFu;
 			FaceCounts[f] = C;
+			if ((RawWord3 & 0x80000000u) != 0u)
+			{
+				FaceSubsurfaceMask |= (1u << f);
+			}
 			if (C > 0u)
 			{
 				bAnySolid = true;
@@ -280,8 +287,8 @@ void BrickVoxelResolveCS(
 				float(W2 & 0xFFFFu) * InvScale * 2.0 - 1.0,
 				float(W2 >> 16u)    * InvScale * 2.0 - 1.0);
 			float InvEmisScale = rcp(float(Count) * 256.0);
-			// Sub-voxel area conservation for emissive props (3-axis 2x2 super-sampled raster = ~5-8 frags per full face)
-			float EmisCoverage = saturate(float(Count) * 0.17);
+			// Sub-voxel area conservation for emissive props (dominant-axis 2x2 = ~4 frags/face; legacy 3-axis = ~6 frags/face)
+			float EmisCoverage = saturate(float(Count) * ((HwVoxDominantAxis != 0u) ? 0.25 : 0.17));
 			float3 Emissive = float3(
 				float(TempVoxelAccumSRV[Base + 4u]) * InvEmisScale,
 				float(TempVoxelAccumSRV[Base + 5u]) * InvEmisScale,
@@ -290,6 +297,11 @@ void BrickVoxelResolveCS(
 			float NLenSq = dot(Norm, Norm);
 			Norm = (NLenSq > 1e-4) ? (Norm * rsqrt(NLenSq)) : kFaceNormals[f];
 			OutFace = PackTempVoxelFace(saturate(Albedo), Norm, Emissive, true, true);
+			// Spec 016: Encode 0-VRAM Subsurface/Foliage flag in unused Exp==0 payload bit (RGBE16 == 1u)
+			if (((FaceSubsurfaceMask & (1u << f)) != 0u) && ((OutFace.AlbedoEmisPacked >> 16u) == 0u))
+			{
+				OutFace.AlbedoEmisPacked |= 0x00010000u;
+			}
 		}
 		else
 		{

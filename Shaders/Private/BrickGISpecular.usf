@@ -27,6 +27,8 @@ Texture2D<float4> GBufferCTex;
 Texture2D<float3> PrevIndirectHistoryTex;
 Texture2D<float3> PrevSpecularHistoryTex;
 Texture2D<float>  PrevIndirectHistoryDepthTex;
+Texture2D<float>  PrevSpecularHitDistTex;
+Texture2D<float>  MiniHZBMip1Tex;
 
 ByteAddressBuffer BrickGroupBitMask;
 Texture3D<uint>   BrickTexture;
@@ -38,6 +40,7 @@ Texture2D<uint>   BrickPageTableTex;
 Texture2D<float3> BrickVisFacesLighting;
 
 RWTexture2D<float3> RWSpecularHistoryOut;
+RWTexture2D<float>  RWSpecularHitDistOut;
 
 SamplerState LinearClampSampler;
 
@@ -48,12 +51,15 @@ float4   ViewRectMinSize;
 float4   InvDeviceZToWorldZTransform;
 float3   CameraWorldPosCm;
 uint2    GIMapSize;
+uint2    MiniHZBMip1Size;
 uint     HalfResShift;
 uint     NormalDecodeMode;
 uint     HasGBufferB;
 uint     HasGBufferC;
 uint     HasScreenTrace;
 uint     ScreenTraceQuality;
+uint     HasMiniHZB;
+uint     UseVirtualReprojection;
 uint     FrameIndex;
 float    PreExposure;
 float    SpecularMaxRoughness;
@@ -147,7 +153,9 @@ void TraceBrickGISpecularCS(
 
 	bhalf3 CurSpec     = bhalf3(0.0, 0.0, 0.0);
 	float  LinearDepth = 0.0;
+	float  HitDistCm   = 8000.0;
 	float3 WorldPos    = float3(0.0, 0.0, 0.0);
+	float3 SpecReflDir = float3(0.0, 0.0, 1.0);
 
 	if (bTraceSpec)
 	{
@@ -156,6 +164,7 @@ void TraceBrickGISpecularCS(
 		float3 WorldNorm = SpecDecodeWorldNormal(PixelPos, DeviceZ, WorldPos);
 		float3 ToCam     = CameraWorldPosCm - WorldPos;
 		float3 V         = ToCam * rsqrt(max(dot(ToCam, ToCam), 1e-4));
+		SpecReflDir      = reflect(-V, WorldNorm);
 
 		uint   PxHash = BrickGIHash((GIPx.x * 73856093u) ^ (GIPx.y * 19349663u));
 		float2 Xi     = frac(BrickGIRand2(PxHash) + BrickGIR2Sequence(FrameIndex + (PxHash & 63u)));
@@ -194,6 +203,18 @@ void TraceBrickGISpecularCS(
 				float2 NDC = ClipP.xy / ClipP.w;
 				float2 UV  = float2(NDC.x * 0.5 + 0.5, 0.5 - NDC.y * 0.5);
 				if (any(UV <= 0.005) || any(UV >= 0.995)) break;
+
+				if (HasMiniHZB != 0u)
+				{
+					uint2 HitHalfPx = min(uint2(UV * float2(GIMapSize)), max(GIMapSize, uint2(1u, 1u)) - 1u);
+					uint2 HZBPx = min(HitHalfPx >> 2u, max(MiniHZBMip1Size, uint2(1u, 1u)) - 1u);
+					float BlockMinZ = MiniHZBMip1Tex.Load(int3(HZBPx, 0));
+					if (ClipP.w < BlockMinZ - max(4.0, BlockMinZ * 0.008))
+					{
+						PrevDist = Dist;
+						continue;
+					}
+				}
 
 				uint2 HitLocalPx = min(uint2(UV * ViewRectMinSize.zw), ViewSize - 1u);
 				uint2 HitPx      = uint2(ViewRectMinSize.xy) + HitLocalPx;
@@ -262,6 +283,7 @@ void TraceBrickGISpecularCS(
 								{
 									uint2 PrevPx = uint2(ViewRectMinSize.xy) + PrevLocalPx;
 									RayRad     = max(SceneColorTex.Load(int3(PrevPx, 0)).rgb * InvPreExp, float3(0.0, 0.0, 0.0));
+									HitDistCm  = Dist;
 									bScreenHit = true;
 									break;
 								}
@@ -290,6 +312,7 @@ void TraceBrickGISpecularCS(
 						}
 						float3 HitAlbedo = (HasGBufferC != 0u) ? GBufferCTex.Load(int3(HitPx, 0)).rgb : float3(0.65, 0.65, 0.65);
 						RayRad     = DirectCol + (HitAlbedo * (1.0 / 3.14159265)) * PrevIrr;
+						HitDistCm  = Dist;
 						bScreenHit = true;
 						break;
 					}
@@ -310,6 +333,7 @@ void TraceBrickGISpecularCS(
 
 			if (Hit.bHit)
 			{
+				HitDistCm = max(Hit.HitDistCm, 25.0);
 				if (Hit.VisFaceTexel.x < VISFACES_ATLAS_SIZE)
 				{
 					RayRad = BrickVisFacesLighting.Load(int3(Hit.VisFaceTexel, 0));
@@ -382,7 +406,10 @@ void TraceBrickGISpecularCS(
 	bhalf3 SmoothSpec = lerp(CurSpec, Mean, SpatialMix);
 
 	float  ClampedDepth = min(LinearDepth, 65000.0);
-	float4 PrevClip     = mul(float4(WorldPos, 1.0), WorldToPrevClip);
+	// Spec 016: Parallax-aware Virtual Reflection Motion Vector for smooth/glossy surfaces (eliminates reflection smear!)
+	float  VirtualMix   = (UseVirtualReprojection != 0u) ? saturate(1.0 - Roughness * 2.5) : 0.0;
+	float3 ReprojWorld  = WorldPos + SpecReflDir * (clamp(HitDistCm, 10.0, 8000.0) * VirtualMix);
+	float4 PrevClip     = mul(float4(ReprojWorld, 1.0), WorldToPrevClip);
 	bhalf3 FinalSpec    = SmoothSpec;
 
 	if (PrevClip.w > 1e-4)
@@ -396,7 +423,8 @@ void TraceBrickGISpecularCS(
 				: PrevUV;
 			float PrevDepth    = PrevIndirectHistoryDepthTex.SampleLevel(LinearClampSampler, PrevSampleUV, 0);
 			float DepthRelDiff = abs(ClampedDepth - PrevDepth) / max(ClampedDepth, 10.0);
-			if (PrevDepth > 0.0 && DepthRelDiff < 0.045)
+			bool  bValidHist   = (VirtualMix > 0.25) ? (PrevDepth > 0.0) : (PrevDepth > 0.0 && DepthRelDiff < 0.045);
+			if (bValidHist)
 			{
 				bhalf3 PrevSpec    = bhalf3(PrevSpecularHistoryTex.SampleLevel(LinearClampSampler, PrevSampleUV, 0));
 				bhalf3 Margin      = max(StdDev * bhalf(1.5), Mean * bhalf(0.25) + bhalf(0.015));
@@ -413,4 +441,8 @@ void TraceBrickGISpecularCS(
 	}
 
 	RWSpecularHistoryOut[GIPx] = float3(FinalSpec);
+	if (UseVirtualReprojection != 0u)
+	{
+		RWSpecularHitDistOut[GIPx] = clamp(HitDistCm, 0.0, 65000.0);
+	}
 }

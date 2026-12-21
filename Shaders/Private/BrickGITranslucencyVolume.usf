@@ -1,0 +1,117 @@
+#include "/Engine/Public/Platform.ush"
+#define BRICKGI_SKY_LIGHT_CUBEMAP 1
+#include "/Engine/Private/GeneratedUniformBufferTypes.ush"
+#include "/Engine/Generated/GeneratedUniformBuffers.ush"
+#define TS_VECTOR4 float4
+#define TS_SCALAR float
+#define TS_FN(Name) Name
+#define MaterialFloat float
+#include "/Engine/Private/TextureSampleFunctions.ush"
+#include "BrickGIHDDA.ush"
+
+// ============================================================================
+// BrickGITranslucencyVolume.usf (Spec 016 / Pack 9):
+// Ultra-light 64 KB (32x32x16 PF_FloatR11G11B10) camera-centered 3D multi-bounce
+// GI volume for Volumetric Fog, particles, glass, and translucent materials.
+// 16,384 threads x 6 rotated octahedral VoxelRT HDDA probes (max 10 steps) +
+// temporal EMA (~0.015 ms GPU, 64 KB VRAM, 0 engine modifications).
+// ============================================================================
+
+ByteAddressBuffer BrickGroupBitMask;
+Texture3D<uint>   BrickTexture;
+Texture2D<uint>   BrickBitMask;
+Texture2D<uint2>  BrickVoxelBitMask;
+Texture3D<float>  BrickOpacityAtlas;
+Texture3D<uint>   BrickMappingAtlas;
+Texture2D<uint>   BrickPageTableTex;
+Texture2D<float3> BrickVisFacesLighting;
+
+Texture3D<float3>   PrevTranslucencyVolumeTex;
+RWTexture3D<float3> RWTranslucencyVolumeOut;
+
+float3 WorldOriginCm;
+float  VoxelSizeCm;
+float3 VolumeMinCm;
+float3 VolumeCellSizeCm;
+int3   PrevVolumeCellShift;
+uint   HasPrevVolume;
+float3 SkyAmbientColor;
+float  SkyIntensity;
+uint   FrameIndex;
+
+static const float3 kVolProbeDirs[6] =
+{
+	float3( 1.0,  0.0,  0.0),
+	float3(-1.0,  0.0,  0.0),
+	float3( 0.0,  1.0,  0.0),
+	float3( 0.0, -1.0,  0.0),
+	float3( 0.0,  0.0,  1.0),
+	float3( 0.0,  0.0, -1.0)
+};
+
+[numthreads(4, 4, 4)]
+void BuildBrickGITranslucencyVolumeCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint3 Cell = DispatchThreadId;
+	if (Cell.x >= 32u || Cell.y >= 32u || Cell.z >= 16u)
+	{
+		return;
+	}
+
+	float3 CellCenterCm = VolumeMinCm + (float3(Cell) + 0.5) * VolumeCellSizeCm;
+
+	// Cheap per-cell + temporal orthonormal rotation around Z/X to isotropically cover the sphere over time
+	uint CellHash = BrickGIHash((Cell.x * 73856093u) ^ (Cell.y * 19349663u) ^ (Cell.z * 83492791u));
+	float2 R2 = frac(BrickGIRand2(CellHash) + BrickGIR2Sequence(FrameIndex));
+	float Yaw   = R2.x * 6.2831853;
+	float Pitch = (R2.y - 0.5) * 1.1;
+	float SinY, CosY, SinP, CosP;
+	sincos(Yaw, SinY, CosY);
+	sincos(Pitch, SinP, CosP);
+
+	float3x3 RotMat = float3x3(
+		float3(CosY, -SinY * CosP,  SinY * SinP),
+		float3(SinY,  CosY * CosP, -CosY * SinP),
+		float3(0.0,   SinP,         CosP));
+
+	float3 IrradianceSum = float3(0.0, 0.0, 0.0);
+	[unroll]
+	for (uint d = 0u; d < 6u; ++d)
+	{
+		float3 Dir = normalize(mul(kVolProbeDirs[d], RotMat));
+		float3 RayOrigin = CellCenterCm + Dir * (VoxelSizeCm * 0.20);
+		FBrickGIHit Hit = TraceBrickHDDA(
+			RayOrigin, Dir, 2400.0,
+			WorldOriginCm, VoxelSizeCm, 12u,
+			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas, BrickPageTableTex,
+			false);
+
+		if (Hit.bHit)
+		{
+			if (Hit.VisFaceTexel.x < VISFACES_ATLAS_SIZE)
+			{
+				IrradianceSum += BrickVisFacesLighting.Load(int3(Hit.VisFaceTexel, 0));
+			}
+		}
+		else if (View.SkyLightAffectGlobalIlluminationFlag != 0.0f)
+		{
+			IrradianceSum += BrickGISkyRadiance(Dir, SkyAmbientColor) * SkyIntensity;
+		}
+	}
+
+	// Spherical average radiance -> isotropic irradiance (PI * AvgRadiance)
+	float3 CurIrradiance = IrradianceSum * (3.14159265 / 6.0);
+	float3 FinalIrr = CurIrradiance;
+
+	if (HasPrevVolume != 0u)
+	{
+		int3 PrevCell = int3(Cell) + PrevVolumeCellShift;
+		if (all(PrevCell >= int3(0, 0, 0)) && PrevCell.x < 32 && PrevCell.y < 32 && PrevCell.z < 16)
+		{
+			float3 PrevIrr = PrevTranslucencyVolumeTex.Load(int4(PrevCell, 0));
+			FinalIrr = lerp(PrevIrr, CurIrradiance, 0.16);
+		}
+	}
+
+	RWTranslucencyVolumeOut[Cell] = max(FinalIrr, float3(0.0, 0.0, 0.0));
+}

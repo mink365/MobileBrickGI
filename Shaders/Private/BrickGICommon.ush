@@ -101,16 +101,16 @@ struct FTempVoxelFace
 #define TEMP_FACE_SOLID_BIT      0x10000u
 #define TEMP_FACE_OBSERVABLE_BIT 0x20000u
 
-// Pack 4: Compact 8-byte (uint2) lighting face dispatch element (2x smaller than 16B struct!):
+// Pack 4 + Spec 015: Compact 8-byte (uint2) lighting face dispatch element (2x smaller than 16B struct!):
 //   PackedVisFaceLocal = VisX[0..9] | (VisY[10..19]) | (FaceIdx[20..22]) | (LocalX[23..25]) | (LocalY[26..28]) | (LocalZ[29..31])
-//   BrickCoordPacked   = bx[0..7] | (by[8..15]) | (bz[16..23])
+//   BrickCoordPacked   = bx[0..6] (0..127) | (by[7..13]) (0..127) | (bz[14..18]) (0..31) | (BrickIdx[19..31]) (0..8191)
 struct FLightingFaceItem
 {
 	uint PackedVisFaceLocal;
 	uint BrickCoordPacked;
 };
 
-FLightingFaceItem PackLightingFaceItem(uint2 VisTexel, uint FaceIdx, uint3 LocalVoxel, uint3 BrickCoord)
+FLightingFaceItem PackLightingFaceItem(uint2 VisTexel, uint FaceIdx, uint3 LocalVoxel, uint3 BrickCoord, uint BrickIdx)
 {
 	FLightingFaceItem Item;
 	Item.PackedVisFaceLocal = (VisTexel.x & 0x3FFu)
@@ -119,7 +119,10 @@ FLightingFaceItem PackLightingFaceItem(uint2 VisTexel, uint FaceIdx, uint3 Local
 		| ((LocalVoxel.x & 7u) << 23u)
 		| ((LocalVoxel.y & 7u) << 26u)
 		| ((LocalVoxel.z & 7u) << 29u);
-	Item.BrickCoordPacked = (BrickCoord.x & 0xFFu) | ((BrickCoord.y & 0xFFu) << 8u) | ((BrickCoord.z & 0xFFu) << 16u);
+	Item.BrickCoordPacked = (BrickCoord.x & 0x7Fu)
+		| ((BrickCoord.y & 0x7Fu) << 7u)
+		| ((BrickCoord.z & 0x1Fu) << 14u)
+		| (min(BrickIdx, 0x1FFFu) << 19u);
 	return Item;
 }
 
@@ -144,9 +147,14 @@ uint3 UnpackLightingFaceLocalVoxel(FLightingFaceItem Item)
 uint3 UnpackLightingFaceBrickCoord(FLightingFaceItem Item)
 {
 	return uint3(
-		Item.BrickCoordPacked & 0xFFu,
-		(Item.BrickCoordPacked >> 8u) & 0xFFu,
-		(Item.BrickCoordPacked >> 16u) & 0xFFu);
+		Item.BrickCoordPacked & 0x7Fu,
+		(Item.BrickCoordPacked >> 7u) & 0x7Fu,
+		(Item.BrickCoordPacked >> 14u) & 0x1Fu);
+}
+
+uint UnpackLightingFaceBrickIndex(FLightingFaceItem Item)
+{
+	return (Item.BrickCoordPacked >> 19u) & 0x1FFFu;
 }
 
 uint2 PackHalf3U2(float3 Val)
@@ -243,6 +251,12 @@ float3 UnpackEmissiveRGBE16(uint PackedAlbedo)
 		float( RGBE        & 15u) * (1.0 / 15.0),
 		float((RGBE >> 4u) & 15u) * (1.0 / 15.0),
 		float((RGBE >> 8u) & 7u)  * (1.0 / 7.0)) * Scale;
+}
+
+// Spec 016: 0-VRAM Subsurface/TwoSidedFoliage translucency flag encoded in unused Exp==0 payload bit (RGBE16 == 1u)
+bool IsVisFaceSubsurface(uint PackedAlbedo)
+{
+	return ((PackedAlbedo >> 16u) == 1u);
 }
 
 uint PackAlbedoR5G6B5WithEmis16(float3 Albedo, uint EmisRGBE16)

@@ -1,0 +1,387 @@
+#include "/Engine/Public/Platform.ush"
+#include "BrickGICommon.ush"
+
+// ============================================================================
+// BrickGIComposite2x2.usf (Spec 016 / Pack 9):
+// 1. BrickGIComposite2x2CS     : 2x2 Quad-Shared LDS Compute Composite (16x16 tile/group).
+//                                Preloads 9x9 half-res Indirect/Depth/Specular into LDS ->
+//                                -75% global half-res texture fetches + skips sky & matte EnvBRDF!
+// 2. ClassifyCompositeTilesCS  : Classifies 16x16 screen tiles into Sky (skip), Matte (low-reg PS),
+//                                and Glossy (Specular PS) DrawIndirect lists (100% TBDR/ES3.1 safe!).
+// 3. BrickGICompositeTileVS    : Indirect-instanced 16x16 tile quad VS pairing with BrickGICompositePS.
+// ============================================================================
+
+#ifndef BRICKGI_HALF_RES
+#define BRICKGI_HALF_RES 1
+#endif
+
+#ifndef BRICKGI_SPECULAR_GI
+#define BRICKGI_SPECULAR_GI 0
+#endif
+
+Texture2D<float>   SceneDepthTex;
+Texture2D<float4>  GBufferATex;
+Texture2D<float4>  GBufferBTex;
+Texture2D<float4>  GBufferCTex;
+Texture2D<float3>  SpecularHistoryTex;
+Texture2D<float3>  PrevIndirectHistoryTex;
+Texture2D<float>   PrevIndirectHistoryDepthTex;
+
+RWTexture2D<float4> RWSceneColorOut;
+
+Buffer<uint>        CompositeTileListSRV;
+RWBuffer<uint>      RWMatteTileList;
+RWBuffer<uint>      RWGlossyTileList;
+RWBuffer<uint>      RWCompositeDrawArgs;
+
+float4x4 ClipToCamRelWorld;
+float4   ViewRectMinSize;
+float4   PixelToNDCScaleBias;
+float4   InvDeviceZToWorldZTransform;
+uint2    GIMapSize;
+uint2    TileGridSize;
+uint     NormalDecodeMode;
+uint     HasCompactMobileGBuffer;
+uint     HasGBufferB;
+uint     HasGBufferC;
+float    PreExposure;
+float    PreExposureOverPi;
+float    SpecularIntensity;
+float    SpecularMaxRoughness;
+
+float CompConvertDeviceZToLinear(float DeviceZ)
+{
+	return DeviceZ * InvDeviceZToWorldZTransform.x + InvDeviceZToWorldZTransform.y +
+	       rcp(DeviceZ * InvDeviceZToWorldZTransform.z - InvDeviceZToWorldZTransform.w);
+}
+
+bhalf3 CompDecodeNormalHalf(uint2 PixelPos)
+{
+	bhalf3 OutN = bhalf3(0.0, 0.0, 1.0);
+	if (NormalDecodeMode == 1u)
+	{
+		bhalf3 N = bhalf3(GBufferATex.Load(int3(PixelPos, 0)).rgb) * bhalf(2.0) - bhalf(1.0);
+		bhalf lenSq = dot(N, N);
+		if (lenSq > bhalf(1e-4))
+		{
+			OutN = N * rsqrt(lenSq);
+		}
+	}
+	else if (NormalDecodeMode == 2u)
+	{
+		bhalf2 Oct = bhalf2(GBufferATex.Load(int3(PixelPos, 0)).rg) * bhalf(2.0) - bhalf(1.0);
+		bhalf3 N = bhalf3(Oct.x, Oct.y, bhalf(1.0) - abs(Oct.x) - abs(Oct.y));
+		bhalf t = saturate(-N.z);
+		N.xy += bhalf2(N.x >= bhalf(0.0) ? -t : t, N.y >= bhalf(0.0) ? -t : t);
+		bhalf lenSq = dot(N, N);
+		if (lenSq > bhalf(1e-4))
+		{
+			OutN = N * rsqrt(lenSq);
+		}
+	}
+	return OutN;
+}
+
+bhalf3 CompEnvBRDFApproxHalf(bhalf3 SpecularColor, bhalf Roughness, bhalf NoV)
+{
+	const bhalf4 c0 = bhalf4(-1.0, -0.0275, -0.572, 0.022);
+	const bhalf4 c1 = bhalf4( 1.0,  0.0425,  1.04, -0.04);
+	bhalf4 r    = Roughness * c0 + c1;
+	bhalf  a004 = min(r.x * r.x, exp2(bhalf(-9.28) * NoV)) * r.x + r.y;
+	bhalf2 AB   = bhalf2(-1.04, 1.04) * a004 + r.zw;
+	return SpecularColor * AB.x + AB.y;
+}
+
+#if BRICKGI_HALF_RES
+// 9x9 half-res tile cache shared across 16x16 = 256 full-res pixels (81 loads instead of 1024 -> -92% global reads!)
+groupshared bhalf3 GsHalfIndir[9][9];
+groupshared float  GsHalfDepth[9][9];
+#if BRICKGI_SPECULAR_GI
+groupshared bhalf3 GsHalfSpec[9][9];
+#endif
+#endif
+
+[numthreads(8, 8, 1)]
+void BrickGIComposite2x2CS(
+	uint3 GroupId : SV_GroupID,
+	uint3 GroupThreadId : SV_GroupThreadID,
+	uint  GroupIndex : SV_GroupIndex)
+{
+	uint2 ViewMin  = uint2(ViewRectMinSize.xy);
+	uint2 ViewSize = uint2(ViewRectMinSize.zw);
+
+#if BRICKGI_HALF_RES
+	uint2 HalfBase = GroupId.xy * 8u;
+	uint2 HalfMax  = GIMapSize - 1u;
+	// 64 threads load 81 texels (passes 0..63 and 64..80)
+	for (uint idx = GroupIndex; idx < 81u; idx += 64u)
+	{
+		uint ly = idx / 9u;
+		uint lx = idx - ly * 9u;
+		uint2 HC = min(HalfBase + uint2(lx, ly), HalfMax);
+		GsHalfIndir[ly][lx] = bhalf3(PrevIndirectHistoryTex.Load(int3(HC, 0)));
+		GsHalfDepth[ly][lx] = PrevIndirectHistoryDepthTex.Load(int3(HC, 0));
+#if BRICKGI_SPECULAR_GI
+		GsHalfSpec[ly][lx]  = bhalf3(SpecularHistoryTex.Load(int3(HC, 0)));
+#endif
+	}
+	GroupMemoryBarrierWithGroupSync();
+#endif
+
+	uint2 BaseLocalPx = GroupId.xy * 16u + GroupThreadId.xy * 2u;
+
+	[unroll]
+	for (uint oy = 0u; oy < 2u; ++oy)
+	{
+		[unroll]
+		for (uint ox = 0u; ox < 2u; ++ox)
+		{
+			uint2 LocalPx = BaseLocalPx + uint2(ox, oy);
+			if (any(LocalPx >= ViewSize))
+			{
+				continue;
+			}
+			uint2 PixelPos = ViewMin + LocalPx;
+			float DeviceZ  = SceneDepthTex.Load(int3(PixelPos, 0)).r;
+			if (DeviceZ <= 1e-6)
+			{
+				continue;
+			}
+
+			bhalf3 IndirectIrradiance;
+#if BRICKGI_SPECULAR_GI
+			bhalf3 SpecRad = bhalf3(0.0, 0.0, 0.0);
+#endif
+
+#if BRICKGI_HALF_RES
+			float FullDepth    = min(CompConvertDeviceZToLinear(DeviceZ), 65000.0);
+			float InvFullDepth = rcp(max(FullDepth, 10.0));
+			uint  lx = GroupThreadId.x;
+			uint  ly = GroupThreadId.y;
+			// Exact 4-tap depth-bilateral upsample directly from LDS (0 global half-res texture fetches!)
+			bhalf2 Frac = bhalf2(ox != 0u ? bhalf(0.5) : bhalf(0.0), oy != 0u ? bhalf(0.5) : bhalf(0.0));
+			bhalf OneMinusX = bhalf(1.0) - Frac.x;
+			bhalf OneMinusY = bhalf(1.0) - Frac.y;
+
+			float D00 = GsHalfDepth[ly     ][lx     ];
+			float D10 = GsHalfDepth[ly     ][lx + 1u];
+			float D01 = GsHalfDepth[ly + 1u][lx     ];
+			float D11 = GsHalfDepth[ly + 1u][lx + 1u];
+
+			bhalf4 RelD = bhalf4(
+				clamp((FullDepth - D00) * InvFullDepth, -2.0, 2.0),
+				clamp((FullDepth - D10) * InvFullDepth, -2.0, 2.0),
+				clamp((FullDepth - D01) * InvFullDepth, -2.0, 2.0),
+				clamp((FullDepth - D11) * InvFullDepth, -2.0, 2.0));
+			bhalf4 DepthW = rcp(bhalf4(1.0, 1.0, 1.0, 1.0) + (RelD * RelD) * bhalf(1000.0));
+			bhalf4 ValidW = bhalf4(D00 > 0.0 ? 1.0 : 0.0, D10 > 0.0 ? 1.0 : 0.0, D01 > 0.0 ? 1.0 : 0.0, D11 > 0.0 ? 1.0 : 0.0);
+			bhalf4 SpatialW = bhalf4(OneMinusX * OneMinusY, Frac.x * OneMinusY, OneMinusX * Frac.y, Frac.x * Frac.y) + bhalf(1e-4);
+			bhalf4 W = ValidW * SpatialW * DepthW;
+			bhalf WSum = (W.x + W.y) + (W.z + W.w);
+			if (WSum > bhalf(1e-4))
+			{
+				bhalf InvW = rcp(WSum);
+				IndirectIrradiance = (
+					GsHalfIndir[ly     ][lx     ] * W.x +
+					GsHalfIndir[ly     ][lx + 1u] * W.y +
+					GsHalfIndir[ly + 1u][lx     ] * W.z +
+					GsHalfIndir[ly + 1u][lx + 1u] * W.w) * InvW;
+#if BRICKGI_SPECULAR_GI
+				SpecRad = (
+					GsHalfSpec[ly     ][lx     ] * W.x +
+					GsHalfSpec[ly     ][lx + 1u] * W.y +
+					GsHalfSpec[ly + 1u][lx     ] * W.z +
+					GsHalfSpec[ly + 1u][lx + 1u] * W.w) * InvW;
+#endif
+			}
+			else
+			{
+				IndirectIrradiance = GsHalfIndir[ly][lx];
+#if BRICKGI_SPECULAR_GI
+				SpecRad = GsHalfSpec[ly][lx];
+#endif
+			}
+#else
+			IndirectIrradiance = bhalf3(PrevIndirectHistoryTex.Load(int3(LocalPx, 0)));
+#if BRICKGI_SPECULAR_GI
+			SpecRad = bhalf3(SpecularHistoryTex.Load(int3(LocalPx, 0)));
+#endif
+#endif
+
+			bhalf3 BaseColor = (HasGBufferC != 0u) ? bhalf3(GBufferCTex.Load(int3(PixelPos, 0)).rgb) : bhalf3(0.65, 0.65, 0.65);
+			bhalf  Metallic  = bhalf(0.0);
+#if BRICKGI_SPECULAR_GI
+			bhalf  SpecularP = bhalf(0.5);
+			bhalf  Roughness = bhalf(0.5);
+			if (HasGBufferB != 0u)
+			{
+				bhalf3 GBB = bhalf3(GBufferBTex.Load(int3(PixelPos, 0)).rgb);
+				Metallic   = GBB.r;
+				SpecularP  = GBB.g;
+				Roughness  = GBB.b;
+			}
+#else
+			bhalf  SpecularP = bhalf(0.5);
+			if (HasGBufferB != 0u)
+			{
+				Metallic = bhalf(GBufferBTex.Load(int3(PixelPos, 0)).r);
+			}
+#endif
+			if (HasCompactMobileGBuffer != 0u)
+			{
+				uint ShadingModelID = uint(round(GBufferATex.Load(int3(PixelPos, 0)).b * 1023.0)) & 0x0Fu;
+				if (ShadingModelID == 2u || ShadingModelID == 3u || ShadingModelID == 6u || ShadingModelID == 8u)
+				{
+					Metallic = bhalf(0.0);
+				}
+				else if (ShadingModelID == 9u)
+				{
+					SpecularP = bhalf(0.5);
+				}
+			}
+
+			float3 IndirectOut = float3(BaseColor * (bhalf(1.0) - Metallic) * IndirectIrradiance) * PreExposureOverPi;
+
+#if BRICKGI_SPECULAR_GI
+			if (Roughness <= bhalf(SpecularMaxRoughness))
+			{
+				float2 NDC       = float2(PixelPos) * PixelToNDCScaleBias.xy + PixelToNDCScaleBias.zw;
+				float4 RelH      = mul(float4(NDC, DeviceZ, 1.0), ClipToCamRelWorld);
+				float3 RelPos    = RelH.xyz * rcp(RelH.w);
+				bhalf3 V         = bhalf3((-RelPos) * rsqrt(max(dot(RelPos, RelPos), 1e-4)));
+				bhalf3 WorldNorm = CompDecodeNormalHalf(PixelPos);
+				bhalf  NoV       = saturate(dot(WorldNorm, V));
+				bhalf3 F0        = lerp(bhalf3(0.08, 0.08, 0.08) * SpecularP, BaseColor, Metallic);
+				bhalf3 EnvBRDF   = CompEnvBRDFApproxHalf(F0, Roughness, NoV);
+				bhalf  MaxR      = bhalf(SpecularMaxRoughness);
+				bhalf  RoughFade = bhalf(1.0) - smoothstep(MaxR * bhalf(0.55), MaxR, Roughness);
+				bhalf  GrazingAO = lerp(saturate(NoV * bhalf(2.5) + bhalf(0.15)), bhalf(1.0), Metallic);
+				IndirectOut     += float3(EnvBRDF * SpecRad * (RoughFade * GrazingAO)) * (SpecularIntensity * PreExposure);
+			}
+#endif
+
+			float4 CurScene = RWSceneColorOut[PixelPos];
+			RWSceneColorOut[PixelPos] = float4(CurScene.rgb + IndirectOut, CurScene.a);
+		}
+	}
+}
+
+// ============================================================================
+// Glossy-Tile Split PS Classification + Indirect-Instanced 16x16 Quad VS
+// DrawIndirect layout (8 uints = 2 FRHIDrawIndirectParameters):
+//   Slot 0 [0..3] (Matte tiles) : { VertexCount=6, InstanceCount, StartVertex=0, StartInstance=0 }
+//   Slot 1 [4..7] (Glossy tiles): { VertexCount=6, InstanceCount, StartVertex=0, StartInstance=0 }
+// ============================================================================
+groupshared uint GsTileFlags; // bit 0 = has surface, bit 1 = has glossy
+
+[numthreads(8, 8, 1)]
+void ClassifyCompositeTilesCS(
+	uint3 GroupId : SV_GroupID,
+	uint3 GroupThreadId : SV_GroupThreadID,
+	uint  GroupIndex : SV_GroupIndex)
+{
+	if (GroupIndex == 0u)
+	{
+		GsTileFlags = 0u;
+		if (GroupId.x == 0u && GroupId.y == 0u)
+		{
+			RWCompositeDrawArgs[0] = 6u;
+			RWCompositeDrawArgs[2] = 0u;
+			RWCompositeDrawArgs[3] = 0u;
+			RWCompositeDrawArgs[4] = 6u;
+			RWCompositeDrawArgs[6] = 0u;
+			RWCompositeDrawArgs[7] = 0u;
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	uint2 TileXY = GroupId.xy;
+	if (all(TileXY < TileGridSize))
+	{
+		uint2 ViewMin  = uint2(ViewRectMinSize.xy);
+		uint2 ViewSize = uint2(ViewRectMinSize.zw);
+		uint2 BaseLocalPx = TileXY * 16u + GroupThreadId.xy * 2u;
+		uint LocalFlags = 0u;
+
+		[unroll]
+		for (uint oy = 0u; oy < 2u; ++oy)
+		{
+			[unroll]
+			for (uint ox = 0u; ox < 2u; ++ox)
+			{
+				uint2 LocalPx = BaseLocalPx + uint2(ox, oy);
+				if (all(LocalPx < ViewSize))
+				{
+					uint2 PixelPos = ViewMin + LocalPx;
+					float Dz = SceneDepthTex.Load(int3(PixelPos, 0)).r;
+					if (Dz > 1e-6)
+					{
+						LocalFlags |= 1u;
+						if (HasGBufferB != 0u)
+						{
+							float Roughness = GBufferBTex.Load(int3(PixelPos, 0)).b;
+							if (Roughness <= SpecularMaxRoughness)
+							{
+								LocalFlags |= 2u;
+							}
+						}
+					}
+				}
+			}
+		}
+
+		if (LocalFlags != 0u)
+		{
+			InterlockedOr(GsTileFlags, LocalFlags);
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	if (GroupIndex == 0u && all(TileXY < TileGridSize))
+	{
+		uint Flags = GsTileFlags;
+		if (Flags != 0u)
+		{
+			uint PackedTile = (TileXY.x & 0xFFFFu) | ((TileXY.y & 0xFFFFu) << 16u);
+			if ((Flags & 2u) != 0u)
+			{
+				uint Slot;
+				InterlockedAdd(RWCompositeDrawArgs[5], 1u, Slot);
+				RWGlossyTileList[Slot] = PackedTile;
+			}
+			else
+			{
+				uint Slot;
+				InterlockedAdd(RWCompositeDrawArgs[1], 1u, Slot);
+				RWMatteTileList[Slot] = PackedTile;
+			}
+		}
+	}
+}
+
+void BrickGICompositeTileVS(
+	uint VertexId : SV_VertexID,
+	uint InstanceId : SV_InstanceID,
+	out float4 OutPosition : SV_POSITION,
+	out float2 OutUV : TEXCOORD0)
+{
+	uint Packed = CompositeTileListSRV[InstanceId];
+	uint2 TileXY = uint2(Packed & 0xFFFFu, Packed >> 16u);
+
+	static const float2 kQuadCorners[6] =
+	{
+		float2(0.0, 0.0),
+		float2(1.0, 0.0),
+		float2(0.0, 1.0),
+		float2(1.0, 0.0),
+		float2(1.0, 1.0),
+		float2(0.0, 1.0)
+	};
+
+	float2 Corner = kQuadCorners[VertexId % 6u];
+	float2 LocalPx = (float2(TileXY) + Corner) * 16.0;
+	float2 UV = saturate(LocalPx / max(ViewRectMinSize.zw, float2(1.0, 1.0)));
+	OutUV = UV;
+	// Z = 1e-6 preserves Hardware Early-Z SkyCull (CF_DepthFarther) on every tile!
+	OutPosition = float4(UV.x * 2.0 - 1.0, 1.0 - UV.y * 2.0, 1e-6, 1.0);
+}

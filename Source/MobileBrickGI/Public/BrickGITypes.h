@@ -133,10 +133,23 @@ struct FBrickPageReclaimResult
 	uint64 ResetGen = 0u;
 };
 
+// The HDDA atlas uses a 6+6 bit slot index. A readback is valid only for
+// allocations already present when the corresponding scene upload was made.
+struct FBrickGIHitFeedback
+{
+	static constexpr uint32 NumWords = BrickGIConstants::MaxActiveBricks / 32;
+	uint64 ResetGen = 0;
+	uint64 FrameIndex = 0;
+	uint32 MaxAllocationGen = 0;
+	uint32 Mirror[NumWords] = {};
+	uint32 Diffuse[NumWords] = {};
+};
+
 struct FBrickGIFrameUpload
 {
 	uint64 FrameIndex = 0;
 	uint64 ResetGen = 0;
+	uint32 HitMaxAllocationGen = 0;
 	bool bResetAll = false;
 	bool bHwVoxelize = false;
 	FVector3f WorldOriginCm = FVector3f::ZeroVector; // Min corner of the 512x512x128m MapBox
@@ -161,6 +174,8 @@ struct FBrickGIFrameUpload
 	bool bSceneStatic = false;
 	// True when BricksToLight contains priority relight work (e.g. post-streaming occlusion relight) that must not be skipped by LightingUpdateInterval.
 	bool bHasPriorityLighting = false;
+	// Countdown frames (>0 right after a light change) during which Neural Adaptive Budget prioritizes full N8 coverage over N16 upgrades.
+	uint32 LightChangeBurstFrames = 0;
 };
 
 // Console variables exposed to runtime & benchmark commands
@@ -209,3 +224,18 @@ extern TAutoConsoleVariable<float> CVarBrickGINeuralMirrorMaxRoughness;
 extern TAutoConsoleVariable<int32> CVarBrickGINeuralGuidedSampling;
 extern TAutoConsoleVariable<int32> CVarBrickGIReclaimVisFacePages;
 extern TAutoConsoleVariable<float> CVarBrickGISpecularSkyScale;
+extern TAutoConsoleVariable<int32> CVarBrickGIMaxSceneLights;
+extern TAutoConsoleVariable<int32> CVarBrickGIPerBrickLightCulling;
+extern TAutoConsoleVariable<int32> CVarBrickGIStochasticDirectLights;
+extern TAutoConsoleVariable<int32> CVarBrickGIShortRangeAO;
+extern TAutoConsoleVariable<float> CVarBrickGIShortRangeAORadius;
+extern TAutoConsoleVariable<float> CVarBrickGIShortRangeAOIntensity;
+extern TAutoConsoleVariable<int32> CVarBrickGIHwVoxDominantAxis;
+extern TAutoConsoleVariable<int32> CVarBrickGIFoliageTranslucency;
+extern TAutoConsoleVariable<int32> CVarBrickGIComputeComposite;
+extern TAutoConsoleVariable<int32> CVarBrickGICompositeTileSplit;
+extern TAutoConsoleVariable<int32> CVarBrickGIMiniHZB;
+extern TAutoConsoleVariable<int32> CVarBrickGIMirrorTemporalReuse;
+extern TAutoConsoleVariable<int32> CVarBrickGIAsyncComputeLighting;
+extern TAutoConsoleVariable<int32> CVarBrickGITranslucencyVolumeGI;
+extern TAutoConsoleVariable<float> CVarBrickGITranslucencyVolumeExtentCm;

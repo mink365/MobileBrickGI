@@ -20,6 +20,7 @@ struct FBrickHwVoxelInterpolantsVSToPS
 {
 	float4 BrickLocalPos01_Axis : TEXCOORD6;
 	float3 TranslatedWorldPos   : TEXCOORD7;
+	float3 WorldGeoNormal       : TEXCOORD8;
 };
 
 struct FBrickHwVoxelVSToPS
@@ -66,6 +67,7 @@ void BrickHwVoxelizeVS(
 	Output.Position = float4(Proj.x * 2.0 - 1.0, Proj.y * 2.0 - 1.0, saturate(Proj.z), 1.0);
 	Output.PassInterpolants.BrickLocalPos01_Axis = float4(LocalPos01, float(AxisIndex));
 	Output.PassInterpolants.TranslatedWorldPos   = WorldPosition.xyz;
+	Output.PassInterpolants.WorldGeoNormal       = TransformLocalVectorToWorld(VertexParameters, TangentToLocal[2]);
 	Output.FactoryInterpolants = VertexFactoryGetInterpolantsVSToPS(Input, VFIntermediates, VertexParameters);
 }
 #endif
@@ -86,9 +88,9 @@ static const float3 kHwVoxFaceNormals[6] =
 //   Word 0: QAlb.r (lo16) | QAlb.g (hi16)   [0..63 per frag -> exact R5G6B5 precision, 0 overflow up to 1023 frags!]
 //   Word 1: QAlb.b (lo16) | QNorm.x (hi16)  [0..63 per frag -> ~1.5 deg precision, 0 overflow up to 1023 frags!]
 //   Word 2: QNorm.y (lo16)| QNorm.z (hi16)
-//   Word 3: Count (full 32-bit)
+//   Word 3: Count[0..30] | SubsurfaceFlag[31] (Spec 016: 0-VRAM foliage/curtain translucency flag)
 //   Word 4..6: Full 32-bit HDR QEmis.xyz (ONLY touched when Emissive > 0!)
-void AccumulateVoxelFace(uint FaceFlat, float3 Albedo, float3 WorldNorm, float3 Emissive)
+void AccumulateVoxelFace(uint FaceFlat, float3 Albedo, float3 WorldNorm, float3 Emissive, bool bSubsurface)
 {
 	uint Base = FaceFlat * 7u;
 	uint3 QAlb  = uint3(saturate(Albedo) * 63.0 + 0.5);
@@ -99,6 +101,10 @@ void AccumulateVoxelFace(uint FaceFlat, float3 Albedo, float3 WorldNorm, float3 
 	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 1u], QAlb.z  | (QNorm.x << 16u));
 	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 2u], QNorm.y | (QNorm.z << 16u));
 	InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 3u], 1u);
+	if (bSubsurface)
+	{
+		InterlockedOr(BrickVoxelPass.RWTempVoxelAccum[Base + 3u], 0x80000000u);
+	}
 	if (any(QEmis > 0u))
 	{
 		InterlockedAdd(BrickVoxelPass.RWTempVoxelAccum[Base + 4u], QEmis.x);
@@ -124,6 +130,26 @@ void BrickHwVoxelizePS(
 		discard;
 	}
 
+	// Spec 016 (Pack 9): Dominant-axis early discard BEFORE CalcMaterialParametersEx & Substrate tree!
+	// Uses exact VS-interpolated geometric normal (no 16x16 RT ddx/ddy quad-helper pinholes) with 8% overlap
+	// around 45-degree diagonals so non-dominant axes skip ~55-65% of material evaluations & global atomics.
+	uint PsAxisIndex = uint(PassInterpolants.BrickLocalPos01_Axis.w + 0.5);
+	if ((BrickVoxelPass.HwVoxFlags & 1u) != 0u)
+	{
+		float3 RawGN = PassInterpolants.WorldGeoNormal;
+		float RawGNLenSq = dot(RawGN, RawGN);
+		if (RawGNLenSq > 1e-6)
+		{
+			float3 AbsGN = abs(RawGN * rsqrt(RawGNLenSq));
+			float MaxAxis = max(AbsGN.x, max(AbsGN.y, AbsGN.z));
+			float DomAlign = (PsAxisIndex == 0u) ? AbsGN.x : ((PsAxisIndex == 1u) ? AbsGN.y : AbsGN.z);
+			if (DomAlign < MaxAxis * 0.92)
+			{
+				discard;
+			}
+		}
+	}
+
 	FMaterialPixelParameters MaterialParameters = GetMaterialPixelParameters(Interpolants, SvPosition);
 	FPixelMaterialInputs PixelMaterialInputs;
 	{
@@ -143,6 +169,7 @@ void BrickHwVoxelizePS(
 
 	float3 DiffuseAlbedo = float3(0.5, 0.5, 0.5);
 	float3 Emissive      = float3(0.0, 0.0, 0.0);
+	float3 SubsurfaceCol = float3(0.0, 0.0, 0.0);
 	float3 WorldNormal   = MaterialParameters.WorldNormal;
 
 #if TEMPLATE_USES_SUBSTRATE
@@ -157,6 +184,7 @@ void BrickHwVoxelizePS(
 	SubstratePixelHeader.SubstrateUpdateTree(SubstrateData, V, Settings, TotalCoverage, TotalTransmittance);
 	DiffuseAlbedo = 0.0;
 	Emissive = 0.0;
+	SubsurfaceCol = 0.0;
 	WorldNormal = 0.0;
 	Substrate_for_unroll(int BSDFIdx = 0, BSDFIdx < SubstratePixelHeader.SubstrateTree.BSDFCount, ++BSDFIdx)
 	{
@@ -168,6 +196,7 @@ void BrickHwVoxelizePS(
 			FSubstrateEnvLightResult Env = SubstrateEvaluateForEnvLight(Ctx, true, Settings);
 			const float3 W = CurrentBSDF.LuminanceWeightV;
 			DiffuseAlbedo += W * (Env.DiffuseWeight + Env.DiffuseBackFaceWeight + Env.SpecularWeight);
+			SubsurfaceCol += W * Env.DiffuseBackFaceWeight;
 			WorldNormal   += W * Ctx.N;
 			Emissive      += W * CurrentBSDF.Emissive;
 		}
@@ -180,16 +209,23 @@ void BrickHwVoxelizePS(
 	float3 SpecularColor = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
 	DiffuseAlbedo        = saturate(BaseColor * (1.0 - Metallic) + SpecularColor * 0.45);
 	Emissive             = max(GetMaterialEmissive(PixelMaterialInputs), float3(0.0, 0.0, 0.0));
+#if MATERIAL_SHADINGMODEL_TWOSIDED_FOLIAGE || MATERIAL_SHADINGMODEL_SUBSURFACE || MATERIAL_SHADINGMODEL_SUBSURFACE_PROFILE || MATERIAL_SHADINGMODEL_CLOTH
+	SubsurfaceCol        = saturate(GetMaterialSubsurfaceData(PixelMaterialInputs).rgb);
 #endif
+#endif
+
+	bool bFoliageTrans = ((BrickVoxelPass.HwVoxFlags & 2u) != 0u) && any(SubsurfaceCol > 0.01);
+	if (bFoliageTrans)
+	{
+		DiffuseAlbedo = saturate(DiffuseAlbedo + SubsurfaceCol * 0.30);
+	}
 
 	float NLenSq = dot(WorldNormal, WorldNormal);
 	WorldNormal = (NLenSq > 1e-6) ? (WorldNormal * rsqrt(NLenSq)) : float3(0.0, 0.0, 1.0);
 
 	// Skip strictly edge-on axis projections (|GeoNorm[Axis]| < 0.15) using exact vertex-interpolated normal
 	// (avoids 16x16 RT ddx/ddy quad-helper pinholes while eliminating useless edge-on atomic writes!)
-	// Read AxisIndex from VS->PS interpolant (FBrickHwVoxelPS does not bind the VS AxisIndex uniform).
 	float3 ExactAbsGN = abs(MaterialParameters.TangentToWorld[2]);
-	uint PsAxisIndex = uint(PassInterpolants.BrickLocalPos01_Axis.w + 0.5);
 	float AxisAlign = (PsAxisIndex == 0u) ? ExactAbsGN.x : ((PsAxisIndex == 1u) ? ExactAbsGN.y : ExactAbsGN.z);
 	if (AxisAlign < 0.15)
 	{
@@ -224,12 +260,17 @@ void BrickHwVoxelizePS(
 		if (abs(Align) > 0.25)
 		{
 			float3 WriteNorm = (Align >= 0.0) ? WorldNormal : -WorldNormal;
-			AccumulateVoxelFace(BaseFace + f, DiffuseAlbedo, WriteNorm, Emissive);
+			AccumulateVoxelFace(BaseFace + f, DiffuseAlbedo, WriteNorm, Emissive, bFoliageTrans);
 		}
 #else
 		if (Align > 0.25)
 		{
-			AccumulateVoxelFace(BaseFace + f, DiffuseAlbedo, WorldNormal, Emissive);
+			AccumulateVoxelFace(BaseFace + f, DiffuseAlbedo, WorldNormal, Emissive, bFoliageTrans);
+			if (bFoliageTrans)
+			{
+				// Inject subsurface transmission albedo into opposite face for backlit foliage/cloth GI
+				AccumulateVoxelFace(BaseFace + (f ^ 1u), SubsurfaceCol, -WorldNormal, float3(0.0, 0.0, 0.0), true);
+			}
 		}
 #endif
 	}

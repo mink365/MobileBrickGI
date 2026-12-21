@@ -8,8 +8,12 @@
 
 class UWorld;
 class FViewInfo;
+class FGlobalShaderMap;
 struct FSceneTextures;
 struct FRenderTargetBindingSlots;
+
+extern TAutoConsoleVariable<int32> CVarBrickGIHitFeedback;
+extern TAutoConsoleVariable<int32> CVarBrickGIPack7Stats;
 
 struct FBrickGIViewHistory
 {
@@ -27,6 +31,10 @@ struct FBrickGIViewHistory
 	bool bLastNeuralProbe = false;
 	bool bLastAdaptiveProbes = false;
 	bool bLastSpecularGI = false;
+	bool bLastMirrorTemporalReuse = false;
+	bool bHasTranslucencyVolume = false;
+	FIntVector3 LastTranslucencyVolumeCell = FIntVector3::ZeroValue;
+	float LastTranslucencyVolumeExtentCm = 0.0f;
 
 	TRefCountPtr<IPooledRenderTarget> PrevProbeGeo;
 	TRefCountPtr<IPooledRenderTarget> PrevProbeIrradiance;
@@ -38,7 +46,9 @@ struct FBrickGIViewHistory
 	TRefCountPtr<IPooledRenderTarget> PrevIndirectHistory;
 	TRefCountPtr<IPooledRenderTarget> PrevIndirectHistoryDepth;
 	TRefCountPtr<IPooledRenderTarget> PrevSpecularHistory;
+	TRefCountPtr<IPooledRenderTarget> PrevSpecularHitDist;
 	TRefCountPtr<IPooledRenderTarget> PrevSceneColor;
+	TRefCountPtr<IPooledRenderTarget> PrevTranslucencyVolume;
 
 	void Release()
 	{
@@ -52,8 +62,12 @@ struct FBrickGIViewHistory
 		PrevIndirectHistory.SafeRelease();
 		PrevIndirectHistoryDepth.SafeRelease();
 		PrevSpecularHistory.SafeRelease();
+		PrevSpecularHitDist.SafeRelease();
 		PrevSceneColor.SafeRelease();
+		PrevTranslucencyVolume.SafeRelease();
 		bHasValidHistory = false;
+		bLastMirrorTemporalReuse = false;
+		bHasTranslucencyVolume = false;
 	}
 };
 
@@ -75,8 +89,8 @@ struct FBrickGIGPUPool
 	TRefCountPtr<IPooledRenderTarget> BrickVisFacesNormal;      // 1024x1024 R16_UINT        (2 MB, Oct8-8 -> saves -2.000 MB!)
 	TRefCountPtr<IPooledRenderTarget> BrickVisFacesLighting;    // 1024x1024 FloatR11G11B10  (4 MB)
 	TRefCountPtr<FRDGPooledBuffer>    ZeroUintBuffer;           // 4-byte persistent zero SRV (avoids per-frame clear pass)
-	TRefCountPtr<FRDGPooledBuffer>    PersistentTraceIndirectArgs; // Pack 5: 12B persistent DispatchIndirect args (0 Clear, 0 SetupPass!)
-	TRefCountPtr<FRDGPooledBuffer>    PersistentNeuralTraceCounter; // Spec 012 Fast-Path: 4B persistent active probe counter (0 Clear, 0 SetupPass for 32/16/8-Ray!)
+	TRefCountPtr<FRDGPooledBuffer>    PersistentTraceIndirectArgs; // 3 x 12 B, base trace, mirror, promoted N16 trace
+	TRefCountPtr<FRDGPooledBuffer>    PersistentNeuralTraceCounter; // 2 x 4 B, base and promoted probe counts
 
 	// Per-view isolated temporal history (prevents Editor thumbnails / secondary views from wiping main viewport history!)
 	TMap<const void*, FBrickGIViewHistory> ViewHistories;
@@ -129,7 +143,10 @@ public:
 	void UnregisterWorldUpload(const UWorld* World);
 	void ConsumeHwVoxRetryBricks(const UWorld* World, TArray<FIntVector3>& OutGlobalBricks);
 	void ConsumeCompletedPageReclaims(const UWorld* World, TArray<FBrickPageReclaimResult>& OutResults);
+	bool ConsumeHitFeedback(const UWorld* World, FBrickGIHitFeedback& Out);
 	void DumpStatsToLog() const;
+
+	MOBILEBRICKGI_API TRefCountPtr<IPooledRenderTarget> GetLatestTranslucencyVolume(FVector3f& OutMinCm, FVector3f& OutInvSizeCm) const;
 
 	// ISceneViewExtension interface
 	virtual void SetupViewFamily(FSceneViewFamily& InViewFamily) override {}
@@ -165,6 +182,10 @@ private:
 		FRDGTextureRef OctaFiltered = nullptr;
 		FRDGTextureRef ProbeSHFiltered_Y = nullptr;
 		FRDGTextureRef ProbeSHFiltered_Chroma = nullptr;
+		FRDGTextureRef TranslucencyVolumeOut = nullptr;
+		FVector3f TranslucencyVolumeMinCm = FVector3f::ZeroVector;
+		FVector3f TranslucencyVolumeInvSizeCm = FVector3f::ZeroVector;
+		bool bHasTranslucencyVolume = false;
 		FMatrix44f ClipToWorld = FMatrix44f::Identity;
 		FMatrix44f ClipToCamRelWorld = FMatrix44f::Identity;
 		FVector4f ViewRectMinSize = FVector4f::Zero();
@@ -176,6 +197,7 @@ private:
 		FIntPoint ProbeAtlasGridSize = FIntPoint::ZeroValue;
 		FIntPoint GIMapSize = FIntPoint::ZeroValue;
 		uint32 NormalDecodeMode = 0;
+		uint32 HasCompactMobileGBuffer = 0;
 		uint32 HasGBufferB = 0;
 		uint32 HasGBufferC = 0;
 		uint32 DebugView = 0;
@@ -250,18 +272,59 @@ private:
 	FPageCursorReadbackSlot PageCursorReadbacks[NumPageReadbackSlots];
 	void PollPageCursorReadbacks();
 
+	// Independent rings: diagnostics must never stall or occupy a lighting slot.
+	struct FPack7Readback
+	{
+		TUniquePtr<FRHIGPUBufferReadback> Readback;
+		uint32 EnqueueFrame = 0;
+		bool bInFlight = false;
+		bool Ready() const;
+		void Enqueue(FRDGBuilder& GraphBuilder, FRDGBufferRef Source, uint32 Bytes, FName Name);
+	};
+	struct FHitReadback : FPack7Readback
+	{
+		const UWorld* World = nullptr;
+		uint64 ResetGen = 0;
+		uint64 FrameIndex = 0;
+		uint32 MaxAllocationGen = 0;
+		uint32 Mode = 0;
+	};
+	struct FNeuralStatsReadback : FPack7Readback
+	{
+		uint32 Mode = 0;
+		uint32 BaseRays = 0;
+		uint32 BudgetPercent = 0;
+	};
+	struct FResponseReadback : FPack7Readback
+	{
+		uint64 FrameIndex = 0;
+		int32 Phase = 0;
+	};
+	FHitReadback HitReadbacks[4];
+	FNeuralStatsReadback NeuralStatsReadbacks[4];
+	FResponseReadback ResponseReadbacks[8];
+	TMap<const UWorld*, FBrickGIHitFeedback> PendingHits;
+	void PollPack7Readbacks();
+	void QueuePack7NeuralStats(FRDGBuilder& GraphBuilder, FRDGBufferRef Counter, uint32 Mode, uint32 BaseRays, uint32 BudgetPercent);
+	void QueuePack7Response(FRDGBuilder& GraphBuilder, FRDGTextureRef IndirectHistoryOut, uint64 FrameIndex, FGlobalShaderMap* ShaderMap = nullptr);
+
 	mutable FCriticalSection DataLock;
 	TMap<const UWorld*, TSharedPtr<FBrickGIFrameUpload>> WorldUploads;
 	TMap<const UWorld*, TArray<TSharedPtr<FBrickGIFrameUpload>>> PendingWorldMutations;
+	TMap<const UWorld*, TArray<TSharedPtr<FBrickGIFrameUpload>>> PendingWorldLighting;
 	TMap<const UWorld*, TArray<FIntVector3>> PendingHwVoxRetryBricks;
 	TMap<const UWorld*, TArray<FBrickPageReclaimResult>> PendingPageReclaims;
 	TSharedPtr<FBrickGIFrameUpload> ActiveUpload;
 	const UWorld* LastPoolWorld = nullptr;
 	uint64 LastProcessedUploadFrame = 0;
+	uint64 LastFeedbackUploadFrame = MAX_uint64;
 	// Uploads elapsed since the last LightingInjection dispatch (drives r.BrickGI.AdaptiveLightingInterval).
 	int32 FramesSinceLightingInjection = 0;
 
 	FBrickGIGPUPool GPUPool;
+	TRefCountPtr<IPooledRenderTarget> LatestTranslucencyVolume;
+	FVector3f LatestTranslucencyVolumeMinCm = FVector3f::ZeroVector;
+	FVector3f LatestTranslucencyVolumeInvSizeCm = FVector3f::ZeroVector;
 	FAutoConsoleCommand DumpStatsCmd;
 	TMap<const FSceneView*, FPendingCompositeData> PendingTileComposites;
 	TMap<const FSceneView*, const FRDGBuilder*> CompositedInLightingViews;

@@ -1,0 +1,84 @@
+#include "/Engine/Public/Platform.ush"
+
+// ============================================================================
+// BrickGIMiniHZB.usf (Spec 016 / Pack 9):
+// Single-pass 3-mip Closest-Z (minimum positive linear depth in cm) Mini-HZB.
+// Input : HalfResLinearDepthTex (GIMapSize, R16F, 0 = sky)
+// Output: RWMiniHZBMip0 (GIMapSize/2), RWMiniHZBMip1 (GIMapSize/4), RWMiniHZBMip2 (GIMapSize/8)
+// 1 dispatch, 3 UAVs (<= 8 ES3.1 limit), 0 Typed UAV Loads -> 100% Android/iOS/SM6 portable.
+// ============================================================================
+
+Texture2D<float>   HalfResLinearDepthTex;
+RWTexture2D<float> RWMiniHZBMip0;
+RWTexture2D<float> RWMiniHZBMip1;
+RWTexture2D<float> RWMiniHZBMip2;
+
+uint2 GIMapSize;
+uint2 Mip0Size;
+uint2 Mip1Size;
+uint2 Mip2Size;
+
+groupshared float GsDepth[8][8];
+
+float LoadPositiveLinearZ(uint2 Coord)
+{
+	uint2 Clamped = min(Coord, GIMapSize - 1u);
+	float Z = HalfResLinearDepthTex.Load(int3(Clamped, 0));
+	return (Z > 1e-3) ? Z : 65000.0;
+}
+
+[numthreads(8, 8, 1)]
+void BuildBrickGIMiniHZBCS(
+	uint3 GroupId : SV_GroupID,
+	uint3 GroupThreadId : SV_GroupThreadID)
+{
+	// Mip 0: each thread reduces a 2x2 block of HalfResLinearDepthTex
+	uint2 Mip0Coord = GroupId.xy * 8u + GroupThreadId.xy;
+	uint2 SrcBase   = Mip0Coord * 2u;
+
+	float Z00 = LoadPositiveLinearZ(SrcBase + uint2(0u, 0u));
+	float Z10 = LoadPositiveLinearZ(SrcBase + uint2(1u, 0u));
+	float Z01 = LoadPositiveLinearZ(SrcBase + uint2(0u, 1u));
+	float Z11 = LoadPositiveLinearZ(SrcBase + uint2(1u, 1u));
+	float MinZ0 = min(min(Z00, Z10), min(Z01, Z11));
+
+	if (all(Mip0Coord < Mip0Size))
+	{
+		RWMiniHZBMip0[Mip0Coord] = MinZ0;
+	}
+
+	GsDepth[GroupThreadId.y][GroupThreadId.x] = MinZ0;
+	GroupMemoryBarrierWithGroupSync();
+
+	// Mip 1: 4x4 active threads reduce 2x2 of Mip0
+	if (((GroupThreadId.x | GroupThreadId.y) & 1u) == 0u)
+	{
+		float M00 = GsDepth[GroupThreadId.y     ][GroupThreadId.x     ];
+		float M10 = GsDepth[GroupThreadId.y     ][GroupThreadId.x + 1u];
+		float M01 = GsDepth[GroupThreadId.y + 1u][GroupThreadId.x     ];
+		float M11 = GsDepth[GroupThreadId.y + 1u][GroupThreadId.x + 1u];
+		float MinZ1 = min(min(M00, M10), min(M01, M11));
+		uint2 Mip1Coord = Mip0Coord >> 1u;
+		if (all(Mip1Coord < Mip1Size))
+		{
+			RWMiniHZBMip1[Mip1Coord] = MinZ1;
+		}
+		GsDepth[GroupThreadId.y][GroupThreadId.x] = MinZ1;
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	// Mip 2: 2x2 active threads reduce 2x2 of Mip1
+	if (((GroupThreadId.x | GroupThreadId.y) & 3u) == 0u)
+	{
+		float M00 = GsDepth[GroupThreadId.y     ][GroupThreadId.x     ];
+		float M10 = GsDepth[GroupThreadId.y     ][GroupThreadId.x + 2u];
+		float M01 = GsDepth[GroupThreadId.y + 2u][GroupThreadId.x     ];
+		float M11 = GsDepth[GroupThreadId.y + 2u][GroupThreadId.x + 2u];
+		float MinZ2 = min(min(M00, M10), min(M01, M11));
+		uint2 Mip2Coord = Mip0Coord >> 2u;
+		if (all(Mip2Coord < Mip2Size))
+		{
+			RWMiniHZBMip2[Mip2Coord] = MinZ2;
+		}
+	}
+}

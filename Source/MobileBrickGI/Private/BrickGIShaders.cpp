@@ -37,3 +37,8 @@ IMPLEMENT_GLOBAL_SHADER(FTraceNeuralScreenProbesCS,          "/Plugin/MobileBric
 IMPLEMENT_GLOBAL_SHADER(FNeuralKPCNFilterAndMipmapCS,        "/Plugin/MobileBrickGI/Private/BrickGINeuralScreenProbe.usf", "NeuralKPCNFilterAndMipmapCS",        SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FIntegrateNeuralScreenProbesCS,      "/Plugin/MobileBrickGI/Private/BrickGINeuralScreenProbe.usf", "IntegrateNeuralScreenProbesCS",      SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FTraceNeuralMirrorSpecCS,            "/Plugin/MobileBrickGI/Private/BrickGINeuralScreenProbe.usf", "TraceNeuralMirrorSpecCS",            SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FBuildBrickGIMiniHZBCS,              "/Plugin/MobileBrickGI/Private/BrickGIMiniHZB.usf",           "BuildBrickGIMiniHZBCS",              SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FBrickGIComposite2x2CS,              "/Plugin/MobileBrickGI/Private/BrickGIComposite2x2.usf",      "BrickGIComposite2x2CS",              SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FBrickGIClassifyCompositeTilesCS,    "/Plugin/MobileBrickGI/Private/BrickGIComposite2x2.usf",      "ClassifyCompositeTilesCS",           SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FBrickGICompositeTileVS,             "/Plugin/MobileBrickGI/Private/BrickGIComposite2x2.usf",      "BrickGICompositeTileVS",             SF_Vertex);
+IMPLEMENT_GLOBAL_SHADER(FBuildBrickGITranslucencyVolumeCS,   "/Plugin/MobileBrickGI/Private/BrickGITranslucencyVolume.usf","BuildBrickGITranslucencyVolumeCS",   SF_Compute);

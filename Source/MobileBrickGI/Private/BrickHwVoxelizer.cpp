@@ -19,6 +19,7 @@
 // ============================================================================
 BEGIN_GLOBAL_SHADER_PARAMETER_STRUCT(FBrickVoxelPassUniformParameters, )
 	SHADER_PARAMETER(uint32, NumDispatchBricks)
+	SHADER_PARAMETER(uint32, HwVoxFlags)
 	SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, RWTempVoxelAccum)
 END_GLOBAL_SHADER_PARAMETER_STRUCT()
 
@@ -306,8 +307,12 @@ void AddBrickHwVoxelizationPass(
 			TexCreate_RenderTargetable),
 		TEXT("BrickGI.HwVoxDummyRT"));
 
+	const bool bDominantAxis       = (CVarBrickGIHwVoxDominantAxis.GetValueOnRenderThread() != 0);
+	const bool bFoliageTranslucency = (CVarBrickGIFoliageTranslucency.GetValueOnRenderThread() != 0);
+
 	FBrickVoxelPassUniformParameters* UniformParams = GraphBuilder.AllocParameters<FBrickVoxelPassUniformParameters>();
 	UniformParams->NumDispatchBricks = NumDispatchBricks;
+	UniformParams->HwVoxFlags        = (bDominantAxis ? 1u : 0u) | (bFoliageTranslucency ? 2u : 0u);
 	UniformParams->RWTempVoxelAccum  = GraphBuilder.CreateUAV(TempVoxelAccumBuf, PF_R32_UINT);
 
 	FBrickVoxelPassParameters* PassParams = GraphBuilder.AllocParameters<FBrickVoxelPassParameters>();
@@ -347,7 +352,7 @@ void AddBrickHwVoxelizationPass(
 		RDG_EVENT_NAME("HwVoxelize3AxisRaster"),
 		RasterRect,
 		ERDGPassFlags::Raster | ERDGPassFlags::NeverMerge,
-		[Scene, &ViewInfo, DispatchBricks, BrickBoxes = MoveTemp(BrickBoxes), UnionBox, WorldOriginCm, PreViewTrans, BrickSizeCm, OriginGlobalBrick, OutFallbackGlobalBricks](FDynamicPassMeshDrawListContext* DynamicMeshPassContext)
+		[Scene, &ViewInfo, DispatchBricks, BrickBoxes = MoveTemp(BrickBoxes), UnionBox, WorldOriginCm, PreViewTrans, BrickSizeCm, VoxelSizeCm, bDominantAxis, OriginGlobalBrick, OutFallbackGlobalBricks](FDynamicPassMeshDrawListContext* DynamicMeshPassContext)
 		{
 			FBrickHwVoxelMeshProcessor Processor(Scene, Scene->GetFeatureLevel(), &ViewInfo, DynamicMeshPassContext);
 
@@ -420,6 +425,17 @@ void AddBrickHwVoxelizationPass(
 						}
 					}
 
+					// Spec 016: CPU Flat-AABB Axis Pruning — thin floors/ceilings/walls skip 2 redundant orthogonal axes (-67% draws)!
+					uint32 AxisMask = 7u;
+					if (bDominantAxis)
+					{
+						const FVector Ext = Bounds.BoxExtent;
+						const double ThinThresh = double(VoxelSizeCm) * 0.25;
+						if (Ext.X < ThinThresh && Ext.X < 0.08 * FMath::Min(Ext.Y, Ext.Z))      { AxisMask = 1u; }
+						else if (Ext.Y < ThinThresh && Ext.Y < 0.08 * FMath::Min(Ext.X, Ext.Z)) { AxisMask = 2u; }
+						else if (Ext.Z < ThinThresh && Ext.Z < 0.08 * FMath::Min(Ext.X, Ext.Y)) { AxisMask = 4u; }
+					}
+
 					for (int32 MeshIdx = 0; MeshIdx < PrimInfo->StaticMeshes.Num(); ++MeshIdx)
 					{
 						const FStaticMeshBatchRelevance& Rel = PrimInfo->StaticMeshRelevances[MeshIdx];
@@ -428,9 +444,13 @@ void AddBrickHwVoxelizationPass(
 							continue;
 						}
 						const FStaticMeshBatch& StaticMesh = PrimInfo->StaticMeshes[MeshIdx];
-						// Submit 3 orthogonal axes (X, Y, Z) with zero Geometry Shader!
+						// Submit active orthogonal axes (X, Y, Z) with zero Geometry Shader!
 						for (uint32 Axis = 0u; Axis < 3u; ++Axis)
 						{
+							if ((AxisMask & (1u << Axis)) == 0u)
+							{
+								continue;
+							}
 							if (Processor.AddVoxelMeshBatch(
 								StaticMesh,
 								~0ull,
@@ -462,6 +482,7 @@ void AddBrickHwVoxelizationPass(
 		ResolveParams->RWTempBrickSolidMask = GraphBuilder.CreateUAV(TempBrickSolidMaskBuf);
 		ResolveParams->NumDispatchBricks    = NumDispatchBricks;
 		ResolveParams->SkipEmptyWrites      = bSkipEmptyWrites ? 1u : 0u;
+		ResolveParams->HwVoxDominantAxis    = bDominantAxis ? 1u : 0u;
 		TShaderMapRef<FBrickVoxelResolveCS> CS(ShaderMap);
 		FComputeShaderUtils::AddPass(
 			GraphBuilder,
