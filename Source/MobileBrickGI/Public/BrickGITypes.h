@@ -38,9 +38,9 @@ namespace BrickGIConstants
 	static constexpr int32 ScreenProbeTileShift = 4;
 	static constexpr int32 ScreenProbeOctDim = 8;    // 8x8 = 64 directions per Screen Probe
 
-	// Spec 021 (Pack 14): Per-brick HwVox large-proxy bitmask & analytical NPC capsule indirect shadows
+	// Spec 021/022 (Pack 14/15): Per-brick HwVox large-proxy bitmask & tile-culled 64-NPC capsule indirect shadows
 	static constexpr int32 MaxLargeProxies = 64;
-	static constexpr int32 MaxShadowCapsules = 32;
+	static constexpr int32 MaxShadowCapsules = 64;
 }
 
 // GPU-aligned structs (match BrickGICommon.ush byte-for-byte)
@@ -277,3 +277,6 @@ extern TAutoConsoleVariable<int32> CVarBrickGICascadeNearReserve;
 extern TAutoConsoleVariable<int32> CVarBrickGIHwVoxPerBrickFilter;
 extern TAutoConsoleVariable<int32> CVarBrickGICapsuleShadows;
 extern TAutoConsoleVariable<float> CVarBrickGICapsuleShadowStrength;
+extern TAutoConsoleVariable<int32> CVarBrickGIAdaptiveRelight;
+extern TAutoConsoleVariable<int32> CVarBrickGICascadeDither;
+extern TAutoConsoleVariable<int32> CVarBrickGIStaticRescanInterval;

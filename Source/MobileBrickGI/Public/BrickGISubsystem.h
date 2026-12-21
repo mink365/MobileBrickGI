@@ -36,6 +36,7 @@ struct FBrickGIPrimitiveState
 	FTransform WorldTransform = FTransform::Identity;
 	FLinearColor CachedAlbedo = FLinearColor(0.5f, 0.5f, 0.5f, 1.0f);
 	FLinearColor CachedEmissive = FLinearColor::Black;
+	int32 CachedMeshTris = 128;
 	bool bSeenThisFrame = false;
 
 	// Spec 020 (Pack 13): Per-instance world-space AABB + 16x16 XY CSR spatial grid for ISM & HISM

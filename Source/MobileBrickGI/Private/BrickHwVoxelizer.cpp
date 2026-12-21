@@ -393,34 +393,41 @@ void AddBrickHwVoxelizationPass(
 			};
 
 			TArray<FCandidatePrimEntry> CandidatePrims;
+			static const FName NameLandscapeVF(TEXT("FLandscapeVertexFactory"));
+			static const FName NameLandscapeFixedGridVF(TEXT("FLandscapeFixedGridVertexFactory"));
+			static const FName NameLandscapeXYOffsetVF(TEXT("FLandscapeXYOffsetVertexFactory"));
+			static const FName NameISMVF(TEXT("FInstancedStaticMeshVertexFactory"));
+
 			const int32 NumPrims = Scene->Primitives.Num();
+			CandidatePrims.Reserve(FMath::Min(NumPrims, 256));
 			for (int32 PrimIdx = 0; PrimIdx < NumPrims; ++PrimIdx)
 			{
+				const FBoxSphereBounds& Bounds = Scene->PrimitiveBounds[PrimIdx].BoxSphereBounds;
+				// Spec 022 (Pack 15): Cheap AABB rejection FIRST before chasing PrimInfo/Proxy/VertexFactory pointers!
+				if (!Bounds.GetBox().Intersect(UnionBox))
+				{
+					continue;
+				}
 				const FPrimitiveSceneInfo* PrimInfo = Scene->Primitives[PrimIdx];
 				if (!PrimInfo || !PrimInfo->Proxy || PrimInfo->StaticMeshes.IsEmpty())
 				{
 					continue;
 				}
-				const FBoxSphereBounds& Bounds = Scene->PrimitiveBounds[PrimIdx].BoxSphereBounds;
 				// Spec 019 + 020: Allow large outdoor Landscape & ISM/HISM foliage components (up to 2 km extent) while still skipping sky spheres
 				const FName VFName = (PrimInfo->StaticMeshes[0].VertexFactory && PrimInfo->StaticMeshes[0].VertexFactory->GetType())
 					? PrimInfo->StaticMeshes[0].VertexFactory->GetType()->GetFName()
 					: NAME_None;
 				const bool bIsLandscapeVF =
-					VFName == FName(TEXT("FLandscapeVertexFactory")) ||
-					VFName == FName(TEXT("FLandscapeFixedGridVertexFactory")) ||
-					VFName == FName(TEXT("FLandscapeXYOffsetVertexFactory"));
+					VFName == NameLandscapeVF ||
+					VFName == NameLandscapeFixedGridVF ||
+					VFName == NameLandscapeXYOffsetVF;
 				const bool bIsLargeWorldProxy =
 					bIsLandscapeVF ||
-					VFName == FName(TEXT("FInstancedStaticMeshVertexFactory")) ||
+					VFName == NameISMVF ||
 					PrimInfo->Proxy->SupportsInstanceDataBuffer();
 				if (Bounds.BoxExtent.GetMax() > (bIsLargeWorldProxy ? 200000.0 : 20000.0))
 				{
 					continue; // Skip sky sphere / huge background shell
-				}
-				if (!Bounds.GetBox().Intersect(UnionBox))
-				{
-					continue;
 				}
 				if (!PrimInfo->Proxy->ShouldRenderInMainPass() || !PrimInfo->Proxy->IsShown(&ViewInfo))
 				{

@@ -139,7 +139,7 @@ float    ShortRangeAORadius;
 float    ShortRangeAOIntensity;
 uint     NumShadowCapsules;
 float    CapsuleShadowStrength;
-float4   CapsuleShadowData[64];
+float4   CapsuleShadowData[128];
 float    SpecularMaxRoughness;
 float    NeuralMirrorMaxRoughness;
 float    SpecularSkyScale;
@@ -922,6 +922,8 @@ void TraceNeuralScreenProbesCS(
 		if (!bScreenHit)
 		{
 			float3 RayOrigin = WorldPos + WorldNorm * (VoxelSizeCm * 0.65) + RayDir * (VoxelSizeCm * 0.10);
+			// Spec 022 (Pack 15): Spatiotemporal IGN dither smoothly feathers Cascade 0 Near -> Cascade 1 Far border
+			float CascadeDither = frac(52.9829189 * frac(dot(float2(ProbeCoord) + float2(float(FrameIndex & 15u), float((FrameIndex >> 4u) & 15u)) * 3.17, float2(0.06711056, 0.00583715))));
 			FBrickGIHit Hit = TraceBrickHDDA_Cascaded(
 				RayOrigin, RayDir, 8000.0,
 				WorldOriginCm, VoxelSizeCm,
@@ -930,7 +932,7 @@ void TraceNeuralScreenProbesCS(
 				BrickGroupBitMask, BrickTexture,
 				NearBrickGroupBitMask, NearBrickTexture,
 				BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas, BrickPageTableTex,
-				false);
+				false, CascadeDither);
 			if (Hit.bHit)
 			{
 				if (Hit.VisFaceTexel.x < VISFACES_ATLAS_SIZE)
@@ -1454,19 +1456,43 @@ void NeuralKPCNFilterAndMipmapCS(
 	}
 }
 
-// Spec 021 (Pack 14): Analytical cone-capsule indirect shadowing for up to 32 nearby NPCs/characters.
-// Evaluates in camera-relative space along BentNormal with smooth self-shadow fade (0 extra SRVs).
+// ============================================================================
+// Pass 5: IntegrateNeuralScreenProbesCS (2-3 UAVs <= ES3_1 8-UAV limit)
+// 3x3 LDS probe preload (-28.4x DRAM!) -> blends single 17D Neural Latent per pixel
+// -> evaluates Model C SO(3)-Invariant Neural Diffuse GI + Zero-RT Specular GI
+// -> 8x8 tile-level coarse culling for up to 64 NPC indirect shadow capsules
+// -> branchless 3x3 LDS variance-clamped temporal denoise with Probe TempDelta boost!
+// ============================================================================
+groupshared float3 GsIntRelPos[9];
+groupshared bhalf4 GsIntNormValid[9];
+groupshared bhalf4 GsIntDiffuse[9];   // .rgb = Model C Probe Diffuse, .a = TempDelta
+groupshared bhalf4 GsIntAuxDir[9];    // .x = Y_24, .yzw = normalized L1 directional vector
+#if BRICKGI_SPECULAR_GI
+groupshared bhalf4 GsIntL0[9];
+groupshared bhalf4 GsIntL1[9];
+groupshared bhalf4 GsIntL2[9];
+groupshared bhalf4 GsIntL3[9];
+groupshared uint   GsHasMirrorTile;
+#endif
+groupshared bhalf3 GsIntCurGI[8][8];
+groupshared int    GsTileMinQ[3];
+groupshared int    GsTileMaxQ[3];
+groupshared uint   GsTileCapCount;
+groupshared uint   GsTileCapIndices[16];
+
+// Spec 021/022 (Pack 14/15): Tile-culled analytical cone-capsule indirect shadowing for up to 64 nearby NPCs.
 bhalf ComputeBrickGICapsuleIndirectOcclusion(float3 RelPos, float3 BentNormal, float Strength)
 {
-	if (NumShadowCapsules == 0u || Strength <= 0.001)
+	uint Count = min(GsTileCapCount, 16u);
+	if (Count == 0u || Strength <= 0.001)
 	{
 		return bhalf(1.0);
 	}
-	uint Count = min(NumShadowCapsules, 32u);
 	float Vis = 1.0;
 	[loop]
-	for (uint i = 0u; i < Count; ++i)
+	for (uint k = 0u; k < Count; ++k)
 	{
+		uint i = GsTileCapIndices[k];
 		float4 C0 = CapsuleShadowData[i * 2u];
 		float4 C1 = CapsuleShadowData[i * 2u + 1u];
 		float3 P0 = C0.xyz;
@@ -1487,7 +1513,6 @@ bhalf ComputeBrickGICapsuleIndirectOcclusion(float3 RelPos, float3 BentNormal, f
 		}
 
 		float Dist = sqrt(max(DistSq, 1e-4));
-		// Smooth self-shadow guard: pixels inside/on the NPC's own capsule fade cleanly to 0 occlusion!
 		float SelfFade = smoothstep(R * 0.90, R * 1.15, Dist);
 		if (SelfFade <= 0.001)
 		{
@@ -1507,25 +1532,6 @@ bhalf ComputeBrickGICapsuleIndirectOcclusion(float3 RelPos, float3 BentNormal, f
 	return bhalf(clamp(Vis, 0.18, 1.0));
 }
 
-// ============================================================================
-// Pass 5: IntegrateNeuralScreenProbesCS (2-3 UAVs <= ES3_1 8-UAV limit)
-// 3x3 LDS probe preload (-28.4x DRAM!) -> blends single 17D Neural Latent per pixel
-// -> evaluates Model C SO(3)-Invariant Neural Diffuse GI + Zero-RT Specular GI
-// -> branchless 3x3 LDS variance-clamped temporal denoise with Probe TempDelta boost!
-// ============================================================================
-groupshared float3 GsIntRelPos[9];
-groupshared bhalf4 GsIntNormValid[9];
-groupshared bhalf4 GsIntDiffuse[9];   // .rgb = Model C Probe Diffuse, .a = TempDelta
-groupshared bhalf4 GsIntAuxDir[9];    // .x = Y_24, .yzw = normalized L1 directional vector
-#if BRICKGI_SPECULAR_GI
-groupshared bhalf4 GsIntL0[9];
-groupshared bhalf4 GsIntL1[9];
-groupshared bhalf4 GsIntL2[9];
-groupshared bhalf4 GsIntL3[9];
-groupshared uint   GsHasMirrorTile;
-#endif
-groupshared bhalf3 GsIntCurGI[8][8];
-
 [numthreads(8, 8, 1)]
 void IntegrateNeuralScreenProbesCS(
 	uint3 DispatchThreadId : SV_DispatchThreadID,
@@ -1534,12 +1540,15 @@ void IntegrateNeuralScreenProbesCS(
 	uint  GroupIndex : SV_GroupIndex)
 {
 	int2 GroupCenterProbe = int2(GroupId.xy >> (1u - HalfResShift));
-#if BRICKGI_SPECULAR_GI
 	if (GroupIndex == 0u)
 	{
+#if BRICKGI_SPECULAR_GI
 		GsHasMirrorTile = 0u;
-	}
 #endif
+		GsTileMinQ[0] = 2147483647; GsTileMinQ[1] = 2147483647; GsTileMinQ[2] = 2147483647;
+		GsTileMaxQ[0] = -2147483647; GsTileMaxQ[1] = -2147483647; GsTileMaxQ[2] = -2147483647;
+		GsTileCapCount = 0u;
+	}
 
 	// First 9 threads cooperatively preload & unpack the exact 3x3 probe neighborhood!
 	if (GroupIndex < 9u)
@@ -1592,12 +1601,55 @@ void IntegrateNeuralScreenProbesCS(
 	bhalf3 CurSpec        = bhalf3(0.0, 0.0, 0.0);
 	bhalf  ProbeTempDelta = bhalf(0.0);
 	float  ClampedDepth   = 0.0;
+	float2 NDC            = float2(0.0, 0.0);
+	float3 RelPos         = float3(0.0, 0.0, 0.0);
+	if (bValidSurface)
+	{
+		ClampedDepth = min(NeuralConvertDeviceZToLinear(DeviceZ), 65000.0);
+		NDC          = NeuralPixelPosToNDCFast(PixelPos);
+		RelPos       = NeuralReconstructCamRelPos(NDC, DeviceZ);
+	}
+
+	// Spec 022 (Pack 15): Uniform 8x8 tile-level coarse culling for up to 64 NPC capsules
+	if (NumShadowCapsules > 0u && CapsuleShadowStrength > 0.001)
+	{
+		if (bValidSurface)
+		{
+			int3 QPos = int3(floor(RelPos * 0.25));
+			InterlockedMin(GsTileMinQ[0], QPos.x);
+			InterlockedMin(GsTileMinQ[1], QPos.y);
+			InterlockedMin(GsTileMinQ[2], QPos.z);
+			InterlockedMax(GsTileMaxQ[0], QPos.x);
+			InterlockedMax(GsTileMaxQ[1], QPos.y);
+			InterlockedMax(GsTileMaxQ[2], QPos.z);
+		}
+		GroupMemoryBarrierWithGroupSync();
+
+		uint ActiveCaps = min(NumShadowCapsules, 64u);
+		if (GroupIndex < ActiveCaps && GsTileMinQ[0] <= GsTileMaxQ[0])
+		{
+			float3 TileMin = float3(GsTileMinQ[0], GsTileMinQ[1], GsTileMinQ[2]) * 4.0 - 4.0;
+			float3 TileMax = float3(GsTileMaxQ[0], GsTileMaxQ[1], GsTileMaxQ[2]) * 4.0 + 4.0;
+			float4 C0 = CapsuleShadowData[GroupIndex * 2u];
+			float4 C1 = CapsuleShadowData[GroupIndex * 2u + 1u];
+			float  MaxRange = C0.w * 9.0 + 180.0;
+			float3 CapMin = min(C0.xyz, C1.xyz) - MaxRange;
+			float3 CapMax = max(C0.xyz, C1.xyz) + MaxRange;
+			if (all(CapMax >= TileMin) && all(CapMin <= TileMax))
+			{
+				uint Slot;
+				InterlockedAdd(GsTileCapCount, 1u, Slot);
+				if (Slot < 16u)
+				{
+					GsTileCapIndices[Slot] = GroupIndex;
+				}
+			}
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
 
 	if (bValidSurface)
 	{
-		ClampedDepth       = min(NeuralConvertDeviceZToLinear(DeviceZ), 65000.0);
-		float2 NDC         = NeuralPixelPosToNDCFast(PixelPos);
-		float3 RelPos      = NeuralReconstructCamRelPos(NDC, DeviceZ);
 		bhalf3 WorldNormH  = NeuralDecodeSceneNormalHalf(PixelPos, RelPos);
 		float3 WorldNorm   = float3(WorldNormH);
 		float  InvPlane    = rcp(max(18.0, ClampedDepth * 0.03));

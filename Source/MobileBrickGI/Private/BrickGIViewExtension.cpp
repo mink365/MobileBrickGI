@@ -1219,7 +1219,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				AddBrickHwVoxelizationPass(
 					GraphBuilder, RenderScene, ViewInfo,
 					Mut->NearBricksToVoxelize, Mut->NearWorldOriginCm, Mut->NearVoxelSizeCm,
-					NearTempA, NearSolidMask, false, nullptr,
+					NearTempA, NearSolidMask, !bNeedLegacyHDDA, nullptr,
 					&Mut->LargeProxyPrimIds, &Mut->NearBrickBigProxyMasks);
 
 				{
@@ -1335,7 +1335,63 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	{
 		LastProcessedUploadFrame = Upload->FrameIndex;
 	}
-	if (!CombinedLightBricks.IsEmpty())
+
+	// Spec 022 (Pack 15): Adaptive Dual-Cascade Relight Throttling + Shared LightsBuf
+	const uint32 CurLightHash = Upload->Lights.IsEmpty()
+		? 0u
+		: FCrc::MemCrc32(Upload->Lights.GetData(), Upload->Lights.Num() * sizeof(FBrickGILightGPU), uint32(Upload->Lights.Num()));
+	if (CurLightHash == GPUPool.LastSteadyLightHash)
+	{
+		GPUPool.SteadyLightingFrames = FMath::Min(GPUPool.SteadyLightingFrames + 1u, 10000u);
+	}
+	else
+	{
+		GPUPool.LastSteadyLightHash = CurLightHash;
+		GPUPool.SteadyLightingFrames = 0u;
+	}
+	bool bHasNewNearVox = false;
+	for (const TSharedPtr<FBrickGIFrameUpload>& MutCheck : QueuedMutations)
+	{
+		if (MutCheck.IsValid() && !MutCheck->NearBricksToVoxelize.IsEmpty())
+		{
+			bHasNewNearVox = true;
+			break;
+		}
+	}
+	bool bRunFarLighting = !CombinedLightBricks.IsEmpty();
+	bool bRunNearLighting = bNeedNearCascade && !Upload->NearBricksToLight.IsEmpty();
+	if (CVarBrickGIAdaptiveRelight.GetValueOnRenderThread() != 0 && bRunFarLighting && bRunNearLighting && NewlyVoxelizedForLighting.IsEmpty() && !bHasNewNearVox && GPUPool.SteadyLightingFrames >= 4u)
+	{
+		if ((Upload->FrameIndex & 1ull) == 0ull)
+		{
+			bRunNearLighting = false;
+		}
+		else
+		{
+			bRunFarLighting = false;
+		}
+	}
+
+	FRDGBufferRef SharedLightsBuf = nullptr;
+	if (bRunFarLighting || bRunNearLighting)
+	{
+		TArray<FBrickGILightGPU> SafeLights = Upload->Lights;
+		if (SafeLights.IsEmpty())
+		{
+			FBrickGILightGPU DummyLight;
+			DummyLight.Position_Radius = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
+			DummyLight.Color_Type = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
+			DummyLight.Direction_CosOuter = FVector4f(0.0f, 0.0f, -1.0f, 0.0f);
+			DummyLight.ExtraParams = FVector4f::Zero();
+			SafeLights.Add(DummyLight);
+		}
+		SharedLightsBuf = CreateStructuredBuffer(
+			GraphBuilder, TEXT("BrickGI.SceneLights"),
+			sizeof(FBrickGILightGPU), SafeLights.Num(),
+			SafeLights.GetData(), SafeLights.Num() * sizeof(FBrickGILightGPU));
+	}
+
+	if (bRunFarLighting)
 	{
 		{
 			RDG_EVENT_SCOPE(GraphBuilder, "BrickGI.LightingInjection");
@@ -1353,20 +1409,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				sizeof(FBrickGIDispatchBrickGPU), NumLightBricks,
 				CombinedLightBricks.GetData(), NumLightBricks * sizeof(FBrickGIDispatchBrickGPU));
 
-			TArray<FBrickGILightGPU> SafeLights = Upload->Lights;
-			if (SafeLights.IsEmpty())
-			{
-				FBrickGILightGPU DummyLight;
-				DummyLight.Position_Radius = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
-				DummyLight.Color_Type = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
-				DummyLight.Direction_CosOuter = FVector4f(0.0f, 0.0f, -1.0f, 0.0f);
-				DummyLight.ExtraParams = FVector4f::Zero();
-				SafeLights.Add(DummyLight);
-			}
-			FRDGBufferRef LightsBuf = CreateStructuredBuffer(
-				GraphBuilder, TEXT("BrickGI.SceneLights"),
-				sizeof(FBrickGILightGPU), SafeLights.Num(),
-				SafeLights.GetData(), SafeLights.Num() * sizeof(FBrickGILightGPU));
+			FRDGBufferRef LightsBuf = SharedLightsBuf;
 
 			// Spec 015 (Pack 8): Compute exact 64-bit Per-Brick Light Culling Mask (AABB vs Attenuation Sphere)
 			const bool bUsePerBrickLightMask = (CVarBrickGIPerBrickLightCulling.GetValueOnRenderThread() != 0);
@@ -1659,8 +1702,8 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 		}
 	}
 
-	// Spec 019 (Pack 12): Cascade 0 Near High-Res Clipmap Lighting Injection (Direct + Multi-Bounce into shared VisFacesLighting)
-	if (bNeedNearCascade && !Upload->NearBricksToLight.IsEmpty())
+	// Spec 019 + 022 (Pack 12/15): Cascade 0 Near High-Res Clipmap Lighting Injection with Per-Brick 64-bit Light Mask, Shared LightsBuf & AsyncCompute
+	if (bRunNearLighting)
 	{
 		RDG_EVENT_SCOPE(GraphBuilder, "BrickGI.NearCascadeLighting");
 		const uint32 NumNearLight = uint32(Upload->NearBricksToLight.Num());
@@ -1676,26 +1719,59 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			sizeof(FBrickGIDispatchBrickGPU), NumNearLight,
 			Upload->NearBricksToLight.GetData(), NumNearLight * sizeof(FBrickGIDispatchBrickGPU));
 
-		TArray<FBrickGILightGPU> NearSafeLights = Upload->Lights;
-		if (NearSafeLights.IsEmpty())
+		const bool bUsePerBrickLightMask = (CVarBrickGIPerBrickLightCulling.GetValueOnRenderThread() != 0);
+		const int32 ActiveLightCount = FMath::Min(Upload->Lights.Num(), 64);
+		TArray<FUintVector2> NearLightMasks;
+		NearLightMasks.SetNumUninitialized(NumNearLight);
+		const float NearBrickCellCm = Upload->NearVoxelSizeCm * float(BrickGIConstants::BrickVoxelDim);
+		const float NearMarginCm = Upload->NearVoxelSizeCm * 0.75f;
+		for (uint32 b = 0u; b < NumNearLight; ++b)
 		{
-			FBrickGILightGPU DummyLight;
-			DummyLight.Position_Radius = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
-			DummyLight.Color_Type = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
-			DummyLight.Direction_CosOuter = FVector4f(0.0f, 0.0f, -1.0f, 0.0f);
-			DummyLight.ExtraParams = FVector4f::Zero();
-			NearSafeLights.Add(DummyLight);
+			if (!bUsePerBrickLightMask || ActiveLightCount == 0)
+			{
+				NearLightMasks[b] = FUintVector2(0xFFFFFFFFu, 0xFFFFFFFFu);
+				continue;
+			}
+			const FIntVector3& BC = Upload->NearBricksToLight[b].BrickCoord;
+			const FVector3f BMin(
+				Upload->NearWorldOriginCm.X + float(BC.X) * NearBrickCellCm - NearMarginCm,
+				Upload->NearWorldOriginCm.Y + float(BC.Y) * NearBrickCellCm - NearMarginCm,
+				Upload->NearWorldOriginCm.Z + float(BC.Z) * NearBrickCellCm - NearMarginCm);
+			const FVector3f BMax(
+				Upload->NearWorldOriginCm.X + float(BC.X + 1) * NearBrickCellCm + NearMarginCm,
+				Upload->NearWorldOriginCm.Y + float(BC.Y + 1) * NearBrickCellCm + NearMarginCm,
+				Upload->NearWorldOriginCm.Z + float(BC.Z + 1) * NearBrickCellCm + NearMarginCm);
+
+			uint32 MaskLo = 0u;
+			uint32 MaskHi = 0u;
+			for (int32 li = 0; li < ActiveLightCount; ++li)
+			{
+				const FBrickGILightGPU& L = Upload->Lights[li];
+				const uint32 LightType = uint32(L.Color_Type.W + 0.5f) & 3u;
+				bool bTouches = (LightType == 0u);
+				if (!bTouches)
+				{
+					const float Radius = FMath::Max(L.Position_Radius.W, 1.0f);
+					const float Cx = FMath::Clamp(L.Position_Radius.X, BMin.X, BMax.X) - L.Position_Radius.X;
+					const float Cy = FMath::Clamp(L.Position_Radius.Y, BMin.Y, BMax.Y) - L.Position_Radius.Y;
+					const float Cz = FMath::Clamp(L.Position_Radius.Z, BMin.Z, BMax.Z) - L.Position_Radius.Z;
+					bTouches = (Cx * Cx + Cy * Cy + Cz * Cz) <= (Radius * Radius);
+				}
+				if (bTouches)
+				{
+					if (li < 32) { MaskLo |= (1u << uint32(li)); }
+					else         { MaskHi |= (1u << uint32(li - 32)); }
+				}
+			}
+			NearLightMasks[b] = FUintVector2(MaskLo, MaskHi);
 		}
-		FRDGBufferRef NearLightsBuf = CreateStructuredBuffer(
-			GraphBuilder, TEXT("BrickGI.NearSceneLights"),
-			sizeof(FBrickGILightGPU), NearSafeLights.Num(),
-			NearSafeLights.GetData(), NearSafeLights.Num() * sizeof(FBrickGILightGPU));
-		TArray<FUintVector2> AllMasks;
-		AllMasks.Init(FUintVector2(0xFFFFFFFFu, 0xFFFFFFFFu), int32(NumNearLight));
 		FRDGBufferRef NearMasksBuf = CreateStructuredBuffer(
 			GraphBuilder, TEXT("BrickGI.NearBrickLightMasks"),
 			sizeof(FUintVector2), NumNearLight,
-			AllMasks.GetData(), NumNearLight * sizeof(FUintVector2));
+			NearLightMasks.GetData(), NumNearLight * sizeof(FUintVector2));
+
+		const bool bUseAsyncNearLighting = (CVarBrickGIAsyncComputeLighting.GetValueOnRenderThread() != 0) && GSupportsEfficientAsyncCompute;
+		const ERDGPassFlags NearLightingFlags = bUseAsyncNearLighting ? ERDGPassFlags::AsyncCompute : ERDGPassFlags::Compute;
 
 		FRDGBufferRef NearFacesBuf = GraphBuilder.CreateBuffer(
 			FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector2), MaxNearFaces), TEXT("BrickGI.NearLightingFaces"));
@@ -1703,7 +1779,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1), TEXT("BrickGI.NearLightingFaceCounter"));
 		FRDGBufferRef NearIndirectBuf = GraphBuilder.CreateBuffer(
 			FRDGBufferDesc::CreateIndirectDesc<FRHIDispatchIndirectParameters>(2), TEXT("BrickGI.NearLightingIndirectArgs"));
-		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(NearCounterBuf, PF_R32_UINT), 0u);
+		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(NearCounterBuf, PF_R32_UINT), 0u, NearLightingFlags);
 
 		{
 			auto* Params = GraphBuilder.AllocParameters<FBrickCompactLightingFacesCS::FParameters>();
@@ -1716,7 +1792,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			Params->NumLightingBricks = NumNearLight;
 			Params->MaxLightingFaces = MaxNearFaces;
 			TShaderMapRef<FBrickCompactLightingFacesCS> CS(ShaderMap);
-			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("NearCompactLightingFaces"), CS, Params,
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("NearCompactLightingFaces"), NearLightingFlags, CS, Params,
 				FIntVector(2, 2, int32(NumNearLight * 2u)));
 		}
 		{
@@ -1725,7 +1801,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			Params->RWIndirectDispatchArgs = GraphBuilder.CreateUAV(NearIndirectBuf, PF_R32_UINT);
 			Params->MaxLightingFaces = MaxNearFaces;
 			TShaderMapRef<FBrickBuildIndirectArgsCS> CS(ShaderMap);
-			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("NearBuildIndirectArgs"), CS, Params, FIntVector(1, 1, 1));
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("NearBuildIndirectArgs"), NearLightingFlags, CS, Params, FIntVector(1, 1, 1));
 		}
 		{
 			FRDGBufferRef NearStagingBuf = GraphBuilder.CreateBuffer(
@@ -1736,7 +1812,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			Params->IndirectArgs = NearIndirectBuf;
 			Params->LightingFacesSRV = GraphBuilder.CreateSRV(NearFacesBuf);
 			Params->LightingFaceCounterSRV = GraphBuilder.CreateSRV(NearCounterBuf, PF_R32_UINT);
-			Params->SceneLights = GraphBuilder.CreateSRV(NearLightsBuf);
+			Params->SceneLights = GraphBuilder.CreateSRV(SharedLightsBuf);
 			Params->LightingBrickLightMasks = GraphBuilder.CreateSRV(NearMasksBuf);
 			Params->BrickGroupBitMask = GraphBuilder.CreateSRV(BrickGroupBitMask);
 			Params->BrickTexture = BrickTexture;
@@ -1769,8 +1845,8 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			SetBrickGISkyCubemapParameters(GraphBuilder, ViewInfo, Params->SkyLightCubemap, Params->SkyLightCubemapSampler, Params->SkyLightCubemapMip, Params->SkyLightCubemapValid);
 			Params->NumLightingBricks = NumNearLight;
 			Params->MaxLightingFaces = MaxNearFaces;
-			Params->NumLights = uint32(FMath::Min(Upload->Lights.Num(), 64));
-			Params->UsePerBrickLightMask = 0u;
+			Params->NumLights = uint32(ActiveLightCount);
+			Params->UsePerBrickLightMask = bUsePerBrickLightMask ? 1u : 0u;
 			Params->StochasticDirectLights = (CVarBrickGIStochasticDirectLights.GetValueOnRenderThread() != 0) ? 1u : 0u;
 			Params->EnableFoliageTranslucency = (CVarBrickGIFoliageTranslucency.GetValueOnRenderThread() != 0) ? 1u : 0u;
 			Params->NumRadiosityRays = NumRadiosityRays;
@@ -1780,7 +1856,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			Perm.Set<FBrickUnifiedLightingCS::FUseVoxelRTHDDADim>(bUseVoxelRTHDDA);
 			Perm.Set<FBrickUnifiedLightingCS::FUse8RaysDim>(NumRadiosityRays == 8u);
 			TShaderMapRef<FBrickUnifiedLightingCS> CS(ShaderMap, Perm);
-			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("NearUnifiedLighting"), CS, Params, NearIndirectBuf, sizeof(FRHIDispatchIndirectParameters));
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("NearUnifiedLighting"), NearLightingFlags, CS, Params, NearIndirectBuf, sizeof(FRHIDispatchIndirectParameters));
 
 			auto* ScatParams = GraphBuilder.AllocParameters<FBrickRadiosityScatterCS::FParameters>();
 			ScatParams->IndirectArgs = NearIndirectBuf;
@@ -1790,7 +1866,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			ScatParams->RWBrickVisFacesLightingOut = GraphBuilder.CreateUAV(VisFacesLighting);
 			ScatParams->MaxLightingFaces = MaxNearFaces;
 			TShaderMapRef<FBrickRadiosityScatterCS> ScatCS(ShaderMap);
-			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("NearRadiosityScatter"), ScatCS, ScatParams, NearIndirectBuf, 0);
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("NearRadiosityScatter"), NearLightingFlags, ScatCS, ScatParams, NearIndirectBuf, 0);
 		}
 	}
 
@@ -2244,7 +2320,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			Params->VoxelSizeCm = Upload->VoxelSizeCm;
 			Params->NearWorldOriginCm = Upload->NearWorldOriginCm;
 			Params->NearVoxelSizeCm = Upload->NearVoxelSizeCm;
-			Params->HasNearCascade = (bNeedNearCascade && Upload->TotalActiveNearBricks > 0) ? 1u : 0u;
+			Params->HasNearCascade = (bNeedNearCascade && Upload->TotalActiveNearBricks > 0) ? (1u | ((CVarBrickGICascadeDither.GetValueOnRenderThread() != 0) ? 2u : 0u)) : 0u;
 			Params->SkyAmbientColor = SkyCol;
 			Params->SkyIntensity = SkyIntensity;
 			Params->View = ViewInfo.ViewUniformBuffer;
@@ -2354,7 +2430,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 					Params->CapsuleShadowData[c * 2u]      = FVector4f(W0.X - CamOriginWorld.X, W0.Y - CamOriginWorld.Y, W0.Z - CamOriginWorld.Z, W0.W);
 					Params->CapsuleShadowData[c * 2u + 1u] = FVector4f(W1.X - CamOriginWorld.X, W1.Y - CamOriginWorld.Y, W1.Z - CamOriginWorld.Z, W1.W);
 				}
-				for (uint32 c = NumCapsules * 2u; c < 64u; ++c)
+				for (uint32 c = NumCapsules * 2u; c < 128u; ++c)
 				{
 					Params->CapsuleShadowData[c] = FVector4f::Zero();
 				}
@@ -2439,7 +2515,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				Params->VoxelSizeCm = Upload->VoxelSizeCm;
 				Params->NearWorldOriginCm = Upload->NearWorldOriginCm;
 				Params->NearVoxelSizeCm = Upload->NearVoxelSizeCm;
-				Params->HasNearCascade = (bNeedNearCascade && Upload->TotalActiveNearBricks > 0) ? 1u : 0u;
+				Params->HasNearCascade = (bNeedNearCascade && Upload->TotalActiveNearBricks > 0) ? (1u | ((CVarBrickGICascadeDither.GetValueOnRenderThread() != 0) ? 2u : 0u)) : 0u;
 				Params->SkyAmbientColor = SkyCol;
 				Params->SkyIntensity = SkyIntensity;
 				Params->NeuralMirrorMaxRoughness = NeuralMirrorMaxR;

@@ -1356,7 +1356,7 @@ public:
 		// Spec 021 (Pack 14): Analytical NPC/character capsule indirect shadows (0 extra SRVs! 64 x float4 = 1 KB CBuf)
 		SHADER_PARAMETER(uint32, NumShadowCapsules)
 		SHADER_PARAMETER(float, CapsuleShadowStrength)
-		SHADER_PARAMETER_ARRAY(FVector4f, CapsuleShadowData, [64])
+		SHADER_PARAMETER_ARRAY(FVector4f, CapsuleShadowData, [128])
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }

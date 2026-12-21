@@ -128,6 +128,8 @@ struct FBrickGIGPUPool
 	bool bHasLegacyHDDA = false;
 	bool bHasNearCascade = false;
 	int32 LastPoolPreset = 0;
+	uint32 LastSteadyLightHash = 0u;
+	uint32 SteadyLightingFrames = 0u;
 
 	void ReleaseAllHistories(uint64 ActiveGraphId = 0)
 	{

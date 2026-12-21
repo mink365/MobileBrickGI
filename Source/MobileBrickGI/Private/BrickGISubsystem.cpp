@@ -286,11 +286,23 @@ TAutoConsoleVariable<int32> CVarBrickGIHwVoxPerBrickFilter(
 
 TAutoConsoleVariable<int32> CVarBrickGICapsuleShadows(
 	TEXT("r.BrickGI.CapsuleShadows"), 1,
-	TEXT("Spec 021 (Pack 14): 0=Off, 1=Analytical cone-capsule indirect soft shadowing for up to 32 nearby SkeletalMesh NPCs/characters (0 extra SRVs, 1 KB CBuf)."), ECVF_RenderThreadSafe);
+	TEXT("Spec 021/022 (Pack 14/15): 0=Off, 1=Tile-culled analytical cone-capsule indirect soft shadowing for up to 64 nearby SkeletalMesh NPCs/characters (0 extra SRVs, 2 KB CBuf)."), ECVF_RenderThreadSafe);
 
 TAutoConsoleVariable<float> CVarBrickGICapsuleShadowStrength(
 	TEXT("r.BrickGI.CapsuleShadowStrength"), 0.75f,
 	TEXT("Spec 021 (Pack 14): Attenuation strength [0..1.5] for analytical NPC capsule indirect shadows."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIAdaptiveRelight(
+	TEXT("r.BrickGI.AdaptiveRelight"), 1,
+	TEXT("Spec 022 (Pack 15): 1=Alternate Far/Near cascade relighting on steady frames when lights and geometry are unchanged (-50% steady lighting passes, 0 latency on changes), 0=both every frame."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGICascadeDither(
+	TEXT("r.BrickGI.CascadeDither"), 1,
+	TEXT("Spec 022 (Pack 15): 1=12% outer border spatiotemporal IGN dither between Cascade 0 Near and Cascade 1 Far to eliminate hard cascade seams, 0=hard clipmap cutoff."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIStaticRescanInterval(
+	TEXT("r.BrickGI.StaticRescanInterval"), 180,
+	TEXT("Spec 022 (Pack 15): Frame interval between full-world static actor rescans (default 180 frames; movable primitives and lights still update every frame)."), ECVF_Default);
 
 static TAutoConsoleVariable<int32> CVarBrickGILightChangePriority(
 	TEXT("r.BrickGI.LightChangePriority"), 0,
@@ -2164,7 +2176,8 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		}
 	};
 
-	const bool bDoFullRescan = bNeedsFullActorRescan || TrackedPrimitives.IsEmpty() || (++StaticRescanCounter >= 60);
+	const int32 RescanInterval = FMath::Max(15, CVarBrickGIStaticRescanInterval.GetValueOnGameThread());
+	const bool bDoFullRescan = bNeedsFullActorRescan || TrackedPrimitives.IsEmpty() || (++StaticRescanCounter >= RescanInterval);
 	if (bDoFullRescan)
 	{
 		bNeedsFullActorRescan = false;
@@ -2231,6 +2244,10 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 					FBrickGIPrimitiveState NewState;
 					NewState.WorldBounds = WorldBounds;
 					NewState.WorldTransform = CurXform;
+					UStaticMesh* StaticMesh = Comp->GetStaticMesh();
+					NewState.CachedMeshTris = (StaticMesh && StaticMesh->GetRenderData() && !StaticMesh->GetRenderData()->LODResources.IsEmpty())
+						? StaticMesh->GetRenderData()->LODResources[0].GetNumTriangles()
+						: 128;
 					NewState.bSeenThisFrame = true;
 					if (bIsInstancedComp)
 					{
@@ -2630,15 +2647,16 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 			const FBox BrickBox = GetGlobalBrickBounds(GlobalCoord).ExpandBy(5.0);
 			for (const auto& Pair : TrackedPrimitives)
 			{
-				UStaticMeshComponent* Comp = Pair.Key.Get();
-				UStaticMesh* Mesh = Comp ? Comp->GetStaticMesh() : nullptr;
-				if (!Comp || !Comp->IsVisible() || !Mesh || !Pair.Value.WorldBounds.Intersect(BrickBox))
+				if (!Pair.Value.WorldBounds.Intersect(BrickBox))
 				{
 					continue;
 				}
-				const int32 MeshTris = (Mesh->GetRenderData() && !Mesh->GetRenderData()->LODResources.IsEmpty())
-					? Mesh->GetRenderData()->LODResources[0].GetNumTriangles()
-					: 128;
+				UStaticMeshComponent* Comp = Pair.Key.Get();
+				if (!Comp || !Comp->IsVisible())
+				{
+					continue;
+				}
+				const int32 MeshTris = Pair.Value.CachedMeshTris;
 				if (Pair.Value.bIsInstanced)
 				{
 					int32 InstOverlaps = 0;

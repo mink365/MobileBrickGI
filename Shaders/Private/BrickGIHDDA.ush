@@ -923,10 +923,29 @@ FBrickGIHit TraceBrickHDDA_Cascaded(
 	Texture3D<float>  BrickOpacityAtlasTex,
 	Texture3D<uint>   BrickMappingAtlasTex,
 	Texture2D<uint>   BrickPageTableTex,
-	bool   bSkipInvalidStart = false)
+	bool   bSkipInvalidStart = false,
+	float  CascadeDitherRand = 0.0)
 {
 	float FarOffsetCm = 0.0;
-	if (HasNearCascade != 0u)
+	const bool bEnableNear   = (HasNearCascade & 1u) != 0u;
+	const bool bEnableDither = (HasNearCascade & 2u) != 0u;
+	bool bTraceNear = bEnableNear;
+	if (bTraceNear && bEnableDither)
+	{
+		// Spec 022 (Pack 15): 12% outer transition band spatiotemporal dither smoothly feathers Cascade 0 -> Cascade 1
+		float3 NearHalfExtCm = float3(
+			float(NEAR_BRICKS_XY * BRICK_VOXEL_DIM) * 0.5,
+			float(NEAR_BRICKS_XY * BRICK_VOXEL_DIM) * 0.5,
+			float(NEAR_BRICKS_Z  * BRICK_VOXEL_DIM) * 0.5) * NearVoxelSizeCm;
+		float3 NearCenterCm  = NearBoxOriginCm + NearHalfExtCm;
+		float3 NormDist      = abs(WorldOriginRayCm - NearCenterCm) * rcp(max(NearHalfExtCm, float3(1.0, 1.0, 1.0)));
+		float  EdgeFrac      = max(NormDist.x, max(NormDist.y, NormDist.z));
+		if (EdgeFrac > 0.88 + 0.12 * CascadeDitherRand)
+		{
+			bTraceNear = false;
+		}
+	}
+	if (bTraceNear)
 	{
 		FBrickGIHit NearHit = TraceBrickHDDA_Near(
 			WorldOriginRayCm, RayDir, MaxDistCm,
