@@ -196,9 +196,19 @@ void BrickGIComposite2x2CS(
 			}
 			else
 			{
-				IndirectIrradiance = GsHalfIndir[ly][lx];
+				// Low-weight fallback: pick the closest-depth valid half-res texel in the 2x2 LDS footprint
+				float BestE = (D00 > 0.0) ? abs(FullDepth - D00) : 1e20;
+				uint  BestX = lx;
+				uint  BestY = ly;
+				float E10   = (D10 > 0.0) ? abs(FullDepth - D10) : 1e20;
+				float E01   = (D01 > 0.0) ? abs(FullDepth - D01) : 1e20;
+				float E11   = (D11 > 0.0) ? abs(FullDepth - D11) : 1e20;
+				if (E10 < BestE) { BestE = E10; BestX = lx + 1u; BestY = ly; }
+				if (E01 < BestE) { BestE = E01; BestX = lx;      BestY = ly + 1u; }
+				if (E11 < BestE) {              BestX = lx + 1u; BestY = ly + 1u; }
+				IndirectIrradiance = GsHalfIndir[BestY][BestX];
 #if BRICKGI_SPECULAR_GI
-				SpecRad = GsHalfSpec[ly][lx];
+				SpecRad = GsHalfSpec[BestY][BestX];
 #endif
 			}
 #else
@@ -210,23 +220,21 @@ void BrickGIComposite2x2CS(
 
 			bhalf3 BaseColor = (HasGBufferC != 0u) ? bhalf3(GBufferCTex.Load(int3(PixelPos, 0)).rgb) : bhalf3(0.65, 0.65, 0.65);
 			bhalf  Metallic  = bhalf(0.0);
+			bhalf  SpecularP = bhalf(0.5);
 #if BRICKGI_SPECULAR_GI
-			bhalf  SpecularP = bhalf(0.5);
 			bhalf  Roughness = bhalf(0.5);
-			if (HasGBufferB != 0u)
-			{
-				bhalf3 GBB = bhalf3(GBufferBTex.Load(int3(PixelPos, 0)).rgb);
-				Metallic   = GBB.r;
-				SpecularP  = GBB.g;
-				Roughness  = GBB.b;
-			}
-#else
-			bhalf  SpecularP = bhalf(0.5);
-			if (HasGBufferB != 0u)
-			{
-				Metallic = bhalf(GBufferBTex.Load(int3(PixelPos, 0)).r);
-			}
 #endif
+			float  GBufferBA = 0.0;
+			if (HasGBufferB != 0u)
+			{
+				float4 GBB = GBufferBTex.Load(int3(PixelPos, 0));
+				Metallic   = bhalf(GBB.r);
+#if BRICKGI_SPECULAR_GI
+				SpecularP  = bhalf(GBB.g);
+				Roughness  = bhalf(GBB.b);
+#endif
+				GBufferBA  = GBB.a;
+			}
 			if (HasCompactMobileGBuffer != 0u)
 			{
 				uint ShadingModelID = uint(round(GBufferATex.Load(int3(PixelPos, 0)).b * 1023.0)) & 0x0Fu;
@@ -236,6 +244,16 @@ void BrickGIComposite2x2CS(
 				}
 				else if (ShadingModelID == 9u)
 				{
+					Metallic  = bhalf(0.0);
+					SpecularP = bhalf(0.5);
+				}
+			}
+			else if (HasGBufferB != 0u)
+			{
+				uint ShadingModelID = uint(round(GBufferBA * 255.0)) & 0x0Fu;
+				if (ShadingModelID == 9u)
+				{
+					Metallic  = bhalf(0.0);
 					SpecularP = bhalf(0.5);
 				}
 			}

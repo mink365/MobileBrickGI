@@ -129,7 +129,7 @@ uint     MaxActiveTraceProbes;
 uint     ProbesPerGroupParam;
 uint     NeuralAdaptiveMode;
 uint     NeuralBudgetPercent;
-uint     LightChangeBurst;
+float4   LightChangeBurstSphere;
 uint     TraceQueueIndex;
 float    PreExposure;
 float    IndirectIntensity;
@@ -195,11 +195,9 @@ Texture2D<float>    PrevIndirectHistoryDepthTex;
 Texture2D<float>    HalfResLinearDepthTex;
 Texture2D<float>    MiniHZBMip1Tex;
 Texture2D<float3>   PrevSpecularHistoryTex;
-Texture2D<float>    PrevSpecularHitDistTex;
 RWTexture2D<float3> RWIndirectHistoryOut;
 RWTexture2D<float>  RWIndirectHistoryDepthOut;
 RWTexture2D<float3> RWSpecularHistoryOut;
-RWTexture2D<float>  RWSpecularHitDistOut;
 
 // ============================================================================
 // Shared Geometry & Encoding Helpers (bit-exact match with BrickGIScreenProbe.usf)
@@ -313,15 +311,15 @@ groupshared uint GsNeuralGenBase[2];
 groupshared uint GsNeuralPriority[12];
 groupshared uint GsTempHotCount;
 
-uint NeuralBudgetClass(uint2 Coord, bool HasHistory, bool Scheduled, FBrickGINeuralLatent L)
+uint NeuralBudgetClass(uint2 Coord, bool HasHistory, bool Scheduled, bool bInBurst, FBrickGINeuralLatent L)
 {
 	if (!HasHistory) return 0u;
 	// HistAge is the effective number of samples, not elapsed time. Split each
-	// 2x2 phase into two staggered deadlines, or cover all Scheduled probes during a light-change burst.
-	bool Deadline = Scheduled && ((LightChangeBurst != 0u) || ((((Coord.x ^ Coord.y) >> 1u) ^ (FrameIndex >> 2u)) & 1u) == 0u);
+	// 2x2 phase into two staggered deadlines, or cover all Scheduled probes inside a local/global light-step burst.
+	bool Deadline = Scheduled && (bInBurst || ((((Coord.x ^ Coord.y) >> 1u) ^ (FrameIndex >> 2u)) & 1u) == 0u);
 	float Y = max(float(L.z0.x) * BRICKGI_INV_SQRT_PI, 0.02);
 	bool TempHot = L.aux.z > bhalf(0.20) || L.aux.w < bhalf(2.0);
-	if (TempHot)
+	if (bInBurst || TempHot)
 	{
 		InterlockedAdd(GsTempHotCount, 1u);
 	}
@@ -367,11 +365,12 @@ bool SelectNeuralProbe(uint Priority, uint GroupIndex, uint2 Tile, out uint Queu
 	}
 
 	// One token = 8 rays. Never omit a disoccluded or overdue probe even if
-	// that exceeds the target. During a lighting change burst or tile-wide temporal
-	// transient, prioritize full N8 spatial coverage over N16 upgrades.
+	// that exceeds the target. During a global lighting step burst or local/tile-wide
+	// transient, prioritize full N8 spatial coverage over N16 upgrades while keeping
+	// unaffected screen tiles free to upgrade hot probes to N16.
 	uint Tokens = max(Mandatory, (SurfaceCount * NeuralBudgetPercent + 399u) / 400u);
 	uint Upgrades = 0u;
-	const bool bSuppressUpgrades = (LightChangeBurst != 0u) || (GsTempHotCount >= 3u);
+	const bool bSuppressUpgrades = (LightChangeBurstSphere.w < 0.0) || (GsTempHotCount >= 3u);
 	if (NeuralAdaptiveMode >= 2u && !bSuppressUpgrades)
 	{
 		// Upgrading a mandatory probe costs one extra token, any other hot
@@ -529,7 +528,11 @@ void GenerateAndReprojectNeuralProbesCS(
 			StoreProbeLatent(RWProbeLatent, RWProbeLatentAux, ProbeCoord, OutL);
 
 #if BRICKGI_NEURAL_ADAPTIVE_BUDGET
-			Priority = NeuralBudgetClass(ProbeCoord, bHasValidHist, bScheduledTrace, OutL);
+			float3 ProbeWorldPos = CameraWorldPosCm + RelPos;
+			float3 ToBurstCenter = ProbeWorldPos - LightChangeBurstSphere.xyz;
+			bool bInBurst = (LightChangeBurstSphere.w < 0.0) ||
+				(LightChangeBurstSphere.w > 0.0 && dot(ToBurstCenter, ToBurstCenter) <= LightChangeBurstSphere.w * LightChangeBurstSphere.w);
+			Priority = NeuralBudgetClass(ProbeCoord, bHasValidHist, bScheduledTrace, bInBurst, OutL);
 #else
 			bEmitTrace = bScheduledTrace || !bHasValidHist;
 			if (bEmitTrace)
@@ -1907,6 +1910,7 @@ void TraceNeuralMirrorSpecCS(
 	float3 RelPos             = float3(0.0, 0.0, 0.0);
 	float3 WorldPos           = float3(0.0, 0.0, 0.0);
 	float3 WorldNorm          = float3(0.0, 0.0, 1.0);
+	float3 ViewDirRay         = float3(0.0, 0.0, 1.0);
 	float3 R                  = float3(0.0, 0.0, 1.0);
 	uint   MyFlag             = 0u;
 
@@ -1919,6 +1923,7 @@ void TraceNeuralMirrorSpecCS(
 		MyNormH          = NeuralDecodeSceneNormalHalf(PixelPos, RelPos);
 		WorldNorm        = float3(MyNormH);
 		float3 V         = (-RelPos) * rsqrt(max(dot(RelPos, RelPos), 1e-4));
+		ViewDirRay       = -V;
 		R                = reflect(-V, WorldNorm);
 		if (dot(R, WorldNorm) < 0.04)
 		{
@@ -2208,11 +2213,13 @@ void TraceNeuralMirrorSpecCS(
 
 	if (bCheckerSkip)
 	{
-		// Checkerboard odd-pixel reconstruction: Parallax-Aware Virtual Reflection Reprojection clamped to traced 3x3 LDS box!
-		RefinedRad = SmoothRad;
-		float3 VirtualPos = WorldPos + R * clamp(EstHitDist, 10.0, 8000.0);
+		// Checkerboard odd-pixel reconstruction: exact planar virtual reflection reprojection (WorldPos + ViewDirRay * HitDist)
+		// lies along the incoming view ray behind the mirror -> 0.0 px static error at any oblique angle & exact planar parallax!
+		float3 VirtualPos = WorldPos + ViewDirRay * clamp(EstHitDist, 10.0, 8000.0);
 		float4 PrevClip   = mul(float4(VirtualPos, 1.0), WorldToPrevClip);
-		if (PrevClip.w > 1e-4 && AccW > bhalf(1e-4))
+		bool   bGotPrev   = false;
+		bhalf3 PrevSpec   = bhalf3(0.0, 0.0, 0.0);
+		if (PrevClip.w > 1e-4)
 		{
 			float  PInvW  = rcp(PrevClip.w);
 			float2 PrevUV = float2((PrevClip.x * PInvW) * 0.5 + 0.5, 0.5 - (PrevClip.y * PInvW) * 0.5);
@@ -2221,11 +2228,35 @@ void TraceNeuralMirrorSpecCS(
 				float2 PrevSampleUV = (HalfResShift != 0u)
 					? (((PrevUV * float2(ViewSize) - 0.5) * 0.5 + 0.5) / float2(GIMapSize))
 					: PrevUV;
-				bhalf3 PrevSpec = bhalf3(PrevSpecularHistoryTex.SampleLevel(LinearClampSampler, PrevSampleUV, 0));
-				bhalf3 Pad      = (BoxMax - BoxMin) * bhalf(0.15) + bhalf3(0.01, 0.01, 0.01);
-				bhalf3 Clamped  = clamp(PrevSpec, max(BoxMin - Pad, bhalf3(0.0, 0.0, 0.0)), BoxMax + Pad);
-				RefinedRad      = lerp(Clamped, SmoothRad, bhalf(0.18));
+				PrevSpec = bhalf3(PrevSpecularHistoryTex.SampleLevel(LinearClampSampler, PrevSampleUV, 0));
+				bGotPrev = true;
 			}
+		}
+
+		if (AccW > bhalf(1e-4))
+		{
+			RefinedRad = SmoothRad;
+			if (bGotPrev)
+			{
+				bhalf3 Pad     = (BoxMax - BoxMin) * bhalf(0.15) + bhalf3(0.01, 0.01, 0.01);
+				bhalf3 Clamped = clamp(PrevSpec, max(BoxMin - Pad, bhalf3(0.0, 0.0, 0.0)), BoxMax + Pad);
+				RefinedRad     = lerp(Clamped, SmoothRad, bhalf(0.18));
+			}
+		}
+		else if (bGotPrev)
+		{
+			// Isolated 1px mirror pixel with 0 traced neighbors in 3x3: reuse reprojected previous frame directly (never write black!)
+			RefinedRad = PrevSpec;
+		}
+		else
+		{
+			// Disoccluded isolated 1px mirror pixel: fall back to Model C Neural Specular (never write black!)
+			if (!bHasBaseNeuralSpec)
+			{
+				BaseNeuralSpec     = EvalMirrorBaseNeuralSpec(GroupCenterProbe, LocalFullPx, LinearDepth, RelPos, WorldNorm, MyNormH, R, Roughness);
+				bHasBaseNeuralSpec = true;
+			}
+			RefinedRad = BaseNeuralSpec;
 		}
 	}
 	else
@@ -2237,7 +2268,7 @@ void TraceNeuralMirrorSpecCS(
 
 		if (UseMirrorTemporalReuse != 0u && HasPrevSpecularHistory != 0u)
 		{
-			float3 VirtualPos = WorldPos + R * clamp(MyHitDist, 10.0, 8000.0);
+			float3 VirtualPos = WorldPos + ViewDirRay * clamp(MyHitDist, 10.0, 8000.0);
 			float4 PrevClip   = mul(float4(VirtualPos, 1.0), WorldToPrevClip);
 			if (PrevClip.w > 1e-4)
 			{
@@ -2269,8 +2300,4 @@ void TraceNeuralMirrorSpecCS(
 		OutSpec = lerp(BaseNeuralSpec, RefinedRad, bhalf(MirrorWeight));
 	}
 	RWSpecularHistoryOut[GIPx] = float3(OutSpec);
-	if (UseMirrorTemporalReuse != 0u)
-	{
-		RWSpecularHitDistOut[GIPx] = clamp(bCheckerSkip ? EstHitDist : MyHitDist, 0.0, 65000.0);
-	}
 }

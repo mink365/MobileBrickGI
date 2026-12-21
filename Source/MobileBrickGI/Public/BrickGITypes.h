@@ -174,8 +174,10 @@ struct FBrickGIFrameUpload
 	bool bSceneStatic = false;
 	// True when BricksToLight contains priority relight work (e.g. post-streaming occlusion relight) that must not be skipped by LightingUpdateInterval.
 	bool bHasPriorityLighting = false;
-	// Countdown frames (>0 right after a light change) during which Neural Adaptive Budget prioritizes full N8 coverage over N16 upgrades.
+	// Countdown frames (>0 right after a step light change) during which Neural Adaptive Budget prioritizes full N8 coverage over N16 upgrades.
 	uint32 LightChangeBurstFrames = 0;
+	// xyz = changed local lights center (cm), w > 0 = local burst radius (cm), w < 0 = global burst, w == 0 = inactive.
+	FVector4f LightChangeBurstSphere = FVector4f::Zero();
 };
 
 // Console variables exposed to runtime & benchmark commands

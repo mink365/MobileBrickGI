@@ -25,13 +25,14 @@ struct FBrickGIViewHistory
 	FVector PrevCameraOrigin = FVector::ZeroVector;
 	FVector PrevCameraForward = FVector::ForwardVector;
 	uint32 RenderFrameCounter = 0;
+	uint32 MirrorFeedbackParityCount[2] = { 0u, 0u };
+	uint64 LastExtractedGraphId = 0;
 	bool bHasValidHistory = false;
 	bool bLastL1SH = false;
 	bool bLastOcta = false;
 	bool bLastNeuralProbe = false;
 	bool bLastAdaptiveProbes = false;
 	bool bLastSpecularGI = false;
-	bool bLastMirrorTemporalReuse = false;
 	bool bHasTranslucencyVolume = false;
 	FIntVector3 LastTranslucencyVolumeCell = FIntVector3::ZeroValue;
 	float LastTranslucencyVolumeExtentCm = 0.0f;
@@ -46,7 +47,6 @@ struct FBrickGIViewHistory
 	TRefCountPtr<IPooledRenderTarget> PrevIndirectHistory;
 	TRefCountPtr<IPooledRenderTarget> PrevIndirectHistoryDepth;
 	TRefCountPtr<IPooledRenderTarget> PrevSpecularHistory;
-	TRefCountPtr<IPooledRenderTarget> PrevSpecularHitDist;
 	TRefCountPtr<IPooledRenderTarget> PrevSceneColor;
 	TRefCountPtr<IPooledRenderTarget> PrevTranslucencyVolume;
 
@@ -62,13 +62,33 @@ struct FBrickGIViewHistory
 		PrevIndirectHistory.SafeRelease();
 		PrevIndirectHistoryDepth.SafeRelease();
 		PrevSpecularHistory.SafeRelease();
-		PrevSpecularHitDist.SafeRelease();
 		PrevSceneColor.SafeRelease();
 		PrevTranslucencyVolume.SafeRelease();
+		LastExtractedGraphId = 0;
+		MirrorFeedbackParityCount[0] = 0u;
+		MirrorFeedbackParityCount[1] = 0u;
 		bHasValidHistory = false;
-		bLastMirrorTemporalReuse = false;
 		bHasTranslucencyVolume = false;
 	}
+};
+
+struct FBrickGIPoolRDGTextures
+{
+	FRDGBufferRef  BrickGroupBitMask = nullptr;
+	FRDGTextureRef BrickTexture = nullptr;
+	FRDGTextureRef BrickBitMask = nullptr;
+	FRDGTextureRef BrickVoxelBitMask = nullptr;
+	FRDGTextureRef BrickOpacityAtlas = nullptr;
+	FRDGTextureRef BrickMappingAtlas = nullptr;
+	FRDGTextureRef BrickPageTableTex = nullptr;
+	FRDGTextureRef VisFacesAlbedo = nullptr;
+	FRDGTextureRef VisFacesNormal = nullptr;
+	FRDGTextureRef VisFacesLighting = nullptr;
+	FRDGBufferRef  ZeroUintBuffer = nullptr;
+	FRDGBufferRef  PersistentTraceIndirectArgs = nullptr;
+	FRDGBufferRef  PersistentNeuralTraceCounter = nullptr;
+
+	void Reset() { *this = FBrickGIPoolRDGTextures{}; }
 };
 
 /**
@@ -92,8 +112,10 @@ struct FBrickGIGPUPool
 	TRefCountPtr<FRDGPooledBuffer>    PersistentTraceIndirectArgs; // 3 x 12 B, base trace, mirror, promoted N16 trace
 	TRefCountPtr<FRDGPooledBuffer>    PersistentNeuralTraceCounter; // 2 x 4 B, base and promoted probe counts
 
-	// Per-view isolated temporal history (prevents Editor thumbnails / secondary views from wiping main viewport history!)
-	TMap<const void*, FBrickGIViewHistory> ViewHistories;
+	// Per-view heap-stable temporal history (prevents TMap rehash or mid-graph resets from invalidating queued RDG extraction addresses!)
+	TMap<const void*, TSharedPtr<FBrickGIViewHistory>> ViewHistories;
+	TArray<TSharedPtr<FBrickGIViewHistory>> RetiredGraphHistories;
+	uint64 GraphSequenceId = 0;
 	FIntPoint LastViewSize = FIntPoint::ZeroValue;
 	FIntPoint LastProbeGridSize = FIntPoint::ZeroValue;
 
@@ -102,11 +124,22 @@ struct FBrickGIGPUPool
 	bool bHasLegacyHDDA = false;
 	int32 LastPoolPreset = 0;
 
-	void ReleaseAllHistories()
+	void ReleaseAllHistories(uint64 ActiveGraphId = 0)
 	{
 		for (auto& Pair : ViewHistories)
 		{
-			Pair.Value.Release();
+			if (Pair.Value.IsValid())
+			{
+				if (ActiveGraphId != 0 && Pair.Value->LastExtractedGraphId == ActiveGraphId)
+				{
+					// Defer destruction until next FRDGBuilder so queued extraction targets stay valid through Execute().
+					RetiredGraphHistories.Add(Pair.Value);
+				}
+				else
+				{
+					Pair.Value->Release();
+				}
+			}
 		}
 		ViewHistories.Empty();
 	}
@@ -126,7 +159,15 @@ struct FBrickGIGPUPool
 		ZeroUintBuffer.SafeRelease();
 		PersistentTraceIndirectArgs.SafeRelease();
 		PersistentNeuralTraceCounter.SafeRelease();
-		ReleaseAllHistories();
+		ReleaseAllHistories(0);
+		for (TSharedPtr<FBrickGIViewHistory>& Hist : RetiredGraphHistories)
+		{
+			if (Hist.IsValid())
+			{
+				Hist->Release();
+			}
+		}
+		RetiredGraphHistories.Empty();
 		bInitialized = false;
 		bHasLegacyHDDA = false;
 		LastPoolPreset = 0;
@@ -242,24 +283,7 @@ private:
 		FRDGTextureRef GBufferCTex,
 		uint32 NormalDecodeMode);
 
-	struct FPoolRDGTextures
-	{
-		FRDGBufferRef  BrickGroupBitMask = nullptr;
-		FRDGTextureRef BrickTexture = nullptr;
-		FRDGTextureRef BrickBitMask = nullptr;
-		FRDGTextureRef BrickVoxelBitMask = nullptr;
-		FRDGTextureRef BrickOpacityAtlas = nullptr;
-		FRDGTextureRef BrickMappingAtlas = nullptr;
-		FRDGTextureRef BrickPageTableTex = nullptr;
-		FRDGTextureRef VisFacesAlbedo = nullptr;
-		FRDGTextureRef VisFacesNormal = nullptr;
-		FRDGTextureRef VisFacesLighting = nullptr;
-		FRDGBufferRef  ZeroUintBuffer = nullptr;
-		FRDGBufferRef  PersistentTraceIndirectArgs = nullptr;
-		FRDGBufferRef  PersistentNeuralTraceCounter = nullptr;
-	};
-
-	FPoolRDGTextures AcquirePoolTextures(FRDGBuilder& GraphBuilder, bool bForceClear, bool bNeedLegacyHDDA, int32 PoolPreset);
+	FBrickGIPoolRDGTextures AcquirePoolTextures(FRDGBuilder& GraphBuilder, bool bForceClear, bool bNeedLegacyHDDA, int32 PoolPreset);
 
 	struct FPageCursorReadbackSlot
 	{

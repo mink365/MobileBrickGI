@@ -3686,9 +3686,12 @@ bhalf3 DecodeGBufferNormalSimpleHalf(uint2 PixelPos)
 	return (lenSq > bhalf(1e-4)) ? (N * rsqrt(lenSq)) : bhalf3(0.0, 0.0, 1.0);
 }
 
-// UE 5.9 DeferredShadingCommon.ush:844-903: on compact Mobile Deferred (!MOBILE_EXTENDED_GBUFFER && MOBILE_SHADINGMODEL_SUPPORT),
-// Subsurface/Skin/TwoSidedFoliage/Cloth store SubsurfaceColor.B in GBufferB.r (no Metallic), and Eye stores IrisNormal_Oct.y in GBufferB.g (Specular=0.5).
-void ApplyCompactMobileGBufferMaterialFix(uint2 PixelPos, inout bhalf Metallic, inout bhalf SpecularP)
+// UE 5.9 DeferredShadingCommon.ush & ShadingModelsMaterial.ush:
+// - Compact Mobile Deferred (!MOBILE_EXTENDED_GBUFFER && MOBILE_SHADINGMODEL_SUPPORT):
+//   Subsurface/Skin/TwoSidedFoliage/Cloth (2,3,6,8) store SubsurfaceColor.B in GBufferB.r (no Metallic).
+// - All Deferred paths (Compact Mobile, Extended Mobile & Desktop):
+//   SHADINGMODELID_EYE (9) packs CausticNormalDelta / IrisDistance in GBufferB.r and IrisNormal in GBufferB.g (Metallic=0, Specular=0.5).
+void ApplyGBufferShadingModelMaterialFix(uint2 PixelPos, float GBufferBA, inout bhalf Metallic, inout bhalf SpecularP)
 {
 	if (HasCompactMobileGBuffer != 0u)
 	{
@@ -3699,6 +3702,16 @@ void ApplyCompactMobileGBufferMaterialFix(uint2 PixelPos, inout bhalf Metallic, 
 		}
 		else if (ShadingModelID == 9u)
 		{
+			Metallic  = bhalf(0.0);
+			SpecularP = bhalf(0.5);
+		}
+	}
+	else if (HasGBufferB != 0u)
+	{
+		uint ShadingModelID = uint(round(GBufferBA * 255.0)) & 0x0Fu;
+		if (ShadingModelID == 9u)
+		{
+			Metallic  = bhalf(0.0);
 			SpecularP = bhalf(0.5);
 		}
 	}
@@ -3743,8 +3756,18 @@ FHalfResBilateralSample ComputeHalfResBilateralSample(uint2 LocalPx, float Devic
 	}
 	else
 	{
+		// Low-weight fallback: snap directly to the closest-depth valid half-res texel center (zero cross-depth bilinear bleed!)
+		float E00 = (D4.w > 0.0) ? abs(FullDepth - D4.w) : 1e20;
+		float E10 = (D4.z > 0.0) ? abs(FullDepth - D4.z) : 1e20;
+		float E01 = (D4.x > 0.0) ? abs(FullDepth - D4.x) : 1e20;
+		float E11 = (D4.y > 0.0) ? abs(FullDepth - D4.y) : 1e20;
+		float  BestE   = E00;
+		float2 BestOff = float2(0.0, 0.0);
+		if (E10 < BestE) { BestE = E10; BestOff = float2(1.0, 0.0); }
+		if (E01 < BestE) { BestE = E01; BestOff = float2(0.0, 1.0); }
+		if (E11 < BestE) { BestOff = float2(1.0, 1.0); }
 		Out.W          = bhalf4(1.0, 0.0, 0.0, 0.0);
-		Out.BiUV       = (float2(BaseH) + 0.5 + float2(Frac)) * InvGIMapSize;
+		Out.BiUV       = (float2(BaseH) + BestOff + 0.5) * InvGIMapSize;
 		Out.bExact4Tap = false;
 	}
 	return Out;
@@ -3814,9 +3837,19 @@ bhalf3 SampleHalfResIndirectGI(uint2 LocalPx, float DeviceZ)
 	bhalf W11 = (D4.y > 0.0 ? bhalf(1.0) : bhalf(0.0)) * max(Frac.x    * Frac.y   , bhalf(0.05)) * rcp(bhalf(1.0) + D11 * D11 * bhalf(1600.0));
 
 	bhalf WSum = W00 + W10 + W01 + W11;
-	return (WSum > bhalf(1e-4))
-		? ((C00 * W00 + C10 * W10 + C01 * W01 + C11 * W11) * rcp(WSum))
-		: C00;
+	if (WSum > bhalf(1e-4))
+	{
+		return (C00 * W00 + C10 * W10 + C01 * W01 + C11 * W11) * rcp(WSum);
+	}
+	float  BestE = (D4.w > 0.0) ? abs(FullDepth - D4.w) : 1e20;
+	bhalf3 BestC = C00;
+	float  E10   = (D4.z > 0.0) ? abs(FullDepth - D4.z) : 1e20;
+	float  E01   = (D4.x > 0.0) ? abs(FullDepth - D4.x) : 1e20;
+	float  E11   = (D4.y > 0.0) ? abs(FullDepth - D4.y) : 1e20;
+	if (E10 < BestE) { BestE = E10; BestC = C10; }
+	if (E01 < BestE) { BestE = E01; BestC = C01; }
+	if (E11 < BestE) { BestC = C11; }
+	return BestC;
 #endif
 }
 #endif
@@ -3894,7 +3927,19 @@ bhalf3 SampleHalfResSpecularGI(uint2 LocalPx, float DeviceZ)
 	bhalf W01 = (D4.x > 0.0 ? bhalf(1.0) : bhalf(0.0)) * max(OneMinusX * Frac.y   , bhalf(0.05)) * rcp(bhalf(1.0) + D01 * D01 * bhalf(1600.0));
 	bhalf W11 = (D4.y > 0.0 ? bhalf(1.0) : bhalf(0.0)) * max(Frac.x    * Frac.y   , bhalf(0.05)) * rcp(bhalf(1.0) + D11 * D11 * bhalf(1600.0));
 	bhalf WSum = W00 + W10 + W01 + W11;
-	return (WSum > bhalf(1e-4)) ? ((C00 * W00 + C10 * W10 + C01 * W01 + C11 * W11) * rcp(WSum)) : C00;
+	if (WSum > bhalf(1e-4))
+	{
+		return (C00 * W00 + C10 * W10 + C01 * W01 + C11 * W11) * rcp(WSum);
+	}
+	float  BestE = (D4.w > 0.0) ? abs(FullDepth - D4.w) : 1e20;
+	bhalf3 BestC = C00;
+	float  E10   = (D4.z > 0.0) ? abs(FullDepth - D4.z) : 1e20;
+	float  E01   = (D4.x > 0.0) ? abs(FullDepth - D4.x) : 1e20;
+	float  E11   = (D4.y > 0.0) ? abs(FullDepth - D4.y) : 1e20;
+	if (E10 < BestE) { BestE = E10; BestC = C10; }
+	if (E01 < BestE) { BestE = E01; BestC = C01; }
+	if (E11 < BestE) { BestC = C11; }
+	return BestC;
 #endif
 #else
 	return bhalf3(SpecularHistoryTex.Load(int3(LocalPx, 0)));
@@ -3922,9 +3967,14 @@ bhalf4 BrickGICompositePS(
 	bhalf3 IndirectIrradiance = bhalf3(PrevIndirectHistoryTex.Load(int3(LocalPx, 0)));
 #endif
 	bhalf3 BaseColor = (HasGBufferC != 0u) ? bhalf3(GBufferCTex.Load(int3(PixelPos, 0)).rgb) : bhalf3(0.65, 0.65, 0.65);
-	bhalf  Metallic  = (HasGBufferB != 0u) ? bhalf(GBufferBTex.Load(int3(PixelPos, 0)).r) : bhalf(0.0);
+	bhalf  Metallic  = bhalf(0.0);
 	bhalf  UnusedSpec = bhalf(0.5);
-	ApplyCompactMobileGBufferMaterialFix(PixelPos, Metallic, UnusedSpec);
+	if (HasGBufferB != 0u)
+	{
+		float4 GBB = GBufferBTex.Load(int3(PixelPos, 0));
+		Metallic = bhalf(GBB.r);
+		ApplyGBufferShadingModelMaterialFix(PixelPos, GBB.a, Metallic, UnusedSpec);
+	}
 	return bhalf4(bhalf3(float3(BaseColor * (bhalf(1.0) - Metallic) * IndirectIrradiance) * PreExposureOverPi), bhalf(0.0));
 }
 #elif !BRICKGI_DEBUG_VIEW && BRICKGI_SPECULAR_GI
@@ -3958,11 +4008,11 @@ bhalf4 BrickGICompositePS(
 	bhalf  Roughness = bhalf(0.5);
 	if (HasGBufferB != 0u)
 	{
-		bhalf3 GBB = bhalf3(GBufferBTex.Load(int3(PixelPos, 0)).rgb);
-		Metallic   = GBB.r;
-		SpecularP  = GBB.g;
-		Roughness  = GBB.b;
-		ApplyCompactMobileGBufferMaterialFix(PixelPos, Metallic, SpecularP);
+		float4 GBB = GBufferBTex.Load(int3(PixelPos, 0));
+		Metallic   = bhalf(GBB.r);
+		SpecularP  = bhalf(GBB.g);
+		Roughness  = bhalf(GBB.b);
+		ApplyGBufferShadingModelMaterialFix(PixelPos, GBB.a, Metallic, SpecularP);
 	}
 
 	float3 IndirectOut = float3(BaseColor * (bhalf(1.0) - Metallic) * IndirectIrradiance) * PreExposureOverPi;
@@ -4067,7 +4117,7 @@ float4 BrickGICompositePS(
 		float4 GBB = GBufferBTex.Load(int3(PixelPos, 0));
 		bhalf MetallicH = bhalf(GBB.r);
 		bhalf SpecH     = bhalf(GBB.g);
-		ApplyCompactMobileGBufferMaterialFix(PixelPos, MetallicH, SpecH);
+		ApplyGBufferShadingModelMaterialFix(PixelPos, GBB.a, MetallicH, SpecH);
 		Metallic  = float(MetallicH);
 		SpecularP = float(SpecH);
 		Roughness = GBB.b;
@@ -4094,9 +4144,14 @@ float4 BrickGICompositePS(
 	}
 	return float4(IndirectOut, 0.0);
 #else
-	bhalf MetallicH = (HasGBufferB != 0u) ? bhalf(GBufferBTex.Load(int3(PixelPos, 0)).r) : bhalf(0.0);
+	bhalf MetallicH = bhalf(0.0);
 	bhalf UnusedSpecH = bhalf(0.5);
-	ApplyCompactMobileGBufferMaterialFix(PixelPos, MetallicH, UnusedSpecH);
+	if (HasGBufferB != 0u)
+	{
+		float4 GBB = GBufferBTex.Load(int3(PixelPos, 0));
+		MetallicH = bhalf(GBB.r);
+		ApplyGBufferShadingModelMaterialFix(PixelPos, GBB.a, MetallicH, UnusedSpecH);
+	}
 	return float4(float3(BaseColor) * (1.0 - float(MetallicH)) * float3(IndirectIrradiance) * PreExposureOverPi, 0.0);
 #endif
 }

@@ -911,7 +911,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, PrevIndirectHistoryTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, PrevSpecularHistoryTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, PrevIndirectHistoryDepthTex)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, PrevSpecularHitDistTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, HalfResLinearDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, MiniHZBMip1Tex)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(ByteAddressBuffer, BrickGroupBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickTexture)
@@ -922,7 +922,6 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickPageTableTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesLighting)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWSpecularHistoryOut)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, RWSpecularHitDistOut)
 		SHADER_PARAMETER_SAMPLER(SamplerState, LinearClampSampler)
 		SHADER_PARAMETER(FMatrix44f, ClipToWorld)
 		SHADER_PARAMETER(FMatrix44f, WorldToClip)
@@ -1080,7 +1079,7 @@ public:
 		SHADER_PARAMETER(uint32, ProbesPerGroupParam)
 		SHADER_PARAMETER(uint32, NeuralAdaptiveMode)
 		SHADER_PARAMETER(uint32, NeuralBudgetPercent)
-		SHADER_PARAMETER(uint32, LightChangeBurst)
+		SHADER_PARAMETER(FVector4f, LightChangeBurstSphere)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -1309,7 +1308,6 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, HalfResLinearDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, MiniHZBMip1Tex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, PrevSpecularHistoryTex)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, PrevSpecularHitDistTex)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(ByteAddressBuffer, BrickGroupBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
@@ -1319,7 +1317,6 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickPageTableTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesLighting)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWSpecularHistoryOut)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, RWSpecularHitDistOut)
 		SHADER_PARAMETER_SAMPLER(SamplerState, LinearClampSampler)
 		SHADER_PARAMETER(FMatrix44f, ClipToCamRelWorld)
 		SHADER_PARAMETER(FMatrix44f, WorldToClip)
@@ -1376,13 +1373,9 @@ public:
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, HalfResLinearDepthTex)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, RWMiniHZBMip0)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, RWMiniHZBMip1)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, RWMiniHZBMip2)
 		SHADER_PARAMETER(FIntPoint, GIMapSize)
-		SHADER_PARAMETER(FIntPoint, Mip0Size)
 		SHADER_PARAMETER(FIntPoint, Mip1Size)
-		SHADER_PARAMETER(FIntPoint, Mip2Size)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }

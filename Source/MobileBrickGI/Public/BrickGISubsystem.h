@@ -111,6 +111,7 @@ private:
 	float LastSkyIntensity = 1.0f;
 	uint32 PriorityTick = 0;
 	int32 MarkChangedLights(const FBrickGIFrameUpload& Current, bool& bGlobal);
+	bool DetectLightStepChange(const FBrickGIFrameUpload& Current, FVector4f& OutBurstSphere) const;
 	bool UpdateHitFeedback(int32 Mode, bool& bStale, FStressStats& Stats);
 
 	bool bInitializedOrigin = false;
@@ -161,6 +162,8 @@ private:
 	bool bHasLightsHash = false;
 	int32 ChangeHoldFrames = 0;
 	int32 LightChangeBurstFrames = 0;
+	int32 StepLightPriorityFrames = 0;
+	FVector4f LightChangeBurstSphere = FVector4f::Zero();
 	bool bLastSceneStatic = false;
 	const TCHAR* LastChangeReason = TEXT("startup");
 

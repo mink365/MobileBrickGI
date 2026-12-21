@@ -371,6 +371,8 @@ void UBrickGISubsystem::ResetBrickScene()
 	bHasLightsHash = false;
 	ChangeHoldFrames = 0;
 	LightChangeBurstFrames = 0;
+	StepLightPriorityFrames = 0;
+	LightChangeBurstSphere = FVector4f::Zero();
 	NextAllocationGen = 1;
 	++ResetGeneration;
 	TotalReclaimedPages = 0;
@@ -1128,6 +1130,117 @@ int32 UBrickGISubsystem::MarkChangedLights(const FBrickGIFrameUpload& Current, b
 	}
 	bPendingLightChanges |= Count > 0;
 	return Count;
+}
+
+bool UBrickGISubsystem::DetectLightStepChange(const FBrickGIFrameUpload& Current, FVector4f& OutBurstSphere) const
+{
+	OutBurstSphere = FVector4f::Zero();
+	const TSharedPtr<FBrickGIFrameUpload> Previous = GetLatestFrameUpload();
+	if (!Previous || Previous->ResetGen != ResetGeneration)
+	{
+		return false;
+	}
+
+	auto ColorLum = [](const FVector3f& C) -> float
+	{
+		return 0.2126f * C.X + 0.7152f * C.Y + 0.0722f * C.Z;
+	};
+	const float CurSkyInt = CVarBrickGISkyIntensity.GetValueOnGameThread();
+	const float PrevSkyLum = ColorLum(FVector3f(Previous->SkyAmbientColor.R, Previous->SkyAmbientColor.G, Previous->SkyAmbientColor.B) * LastSkyIntensity);
+	const float CurSkyLum  = ColorLum(FVector3f(Current.SkyAmbientColor.R,  Current.SkyAmbientColor.G,  Current.SkyAmbientColor.B)  * CurSkyInt);
+	const bool bSkyStep = FMath::Abs(CurSkyLum - PrevSkyLum) > FMath::Max(0.03f, 0.12f * FMath::Max(PrevSkyLum, CurSkyLum));
+
+	bool bGlobalStep = bSkyStep;
+	FBox3f LocalBounds(ForceInit);
+	bool bHasLocalStep = false;
+
+	// Pair lights greedily by type + nearest position so smooth continuous sun/point drift (< 12% intensity/tick)
+	// does NOT trigger a burst, while toggles, spawns/removals, big moves, or step brightness jumps DO!
+	uint64 Matched = 0ull;
+	auto IsDirectional = [](const FBrickGILightGPU& L) { return (uint32(L.Color_Type.W + 0.5f) & 3u) == 0u; };
+	auto AccumLocal = [&](const FBrickGILightGPU& L)
+	{
+		const FVector3f P(L.Position_Radius.X, L.Position_Radius.Y, L.Position_Radius.Z);
+		// Expand beyond direct attenuation radius so 1st/2nd indirect bounce walls around the toggled light get full N8 burst
+		const float R = FMath::Max(L.Position_Radius.W * 1.6f, 350.0f) + 250.0f;
+		LocalBounds += FBox3f(P - FVector3f(R), P + FVector3f(R));
+		bHasLocalStep = true;
+	};
+
+	for (const FBrickGILightGPU& Old : Previous->Lights)
+	{
+		const bool bOldDir = IsDirectional(Old);
+		int32 BestIdx = -1;
+		float BestDistSq = FLT_MAX;
+		for (int32 i = 0; i < Current.Lights.Num() && i < 64; ++i)
+		{
+			if (Matched & (1ull << i)) continue;
+			const FBrickGILightGPU& Cur = Current.Lights[i];
+			if (IsDirectional(Cur) != bOldDir) continue;
+			if (bOldDir)
+			{
+				const FVector3f D0(Old.Position_Radius.X, Old.Position_Radius.Y, Old.Position_Radius.Z);
+				const FVector3f D1(Cur.Position_Radius.X, Cur.Position_Radius.Y, Cur.Position_Radius.Z);
+				const float Ang = 1.0f - FVector3f::DotProduct(D0.GetSafeNormal(), D1.GetSafeNormal());
+				if (Ang < BestDistSq) { BestDistSq = Ang; BestIdx = i; }
+			}
+			else
+			{
+				const FVector3f P0(Old.Position_Radius.X, Old.Position_Radius.Y, Old.Position_Radius.Z);
+				const FVector3f P1(Cur.Position_Radius.X, Cur.Position_Radius.Y, Cur.Position_Radius.Z);
+				const float DSq = FVector3f::DistSquared(P0, P1);
+				if (DSq < BestDistSq) { BestDistSq = DSq; BestIdx = i; }
+			}
+		}
+		if (BestIdx < 0)
+		{
+			if (bOldDir) bGlobalStep = true;
+			else AccumLocal(Old);
+		}
+		else
+		{
+			Matched |= (1ull << BestIdx);
+			const FBrickGILightGPU& Cur = Current.Lights[BestIdx];
+			const float OldLum = ColorLum(FVector3f(Old.Color_Type.X, Old.Color_Type.Y, Old.Color_Type.Z));
+			const float CurLum = ColorLum(FVector3f(Cur.Color_Type.X, Cur.Color_Type.Y, Cur.Color_Type.Z));
+			const float LumDiff = FMath::Abs(CurLum - OldLum);
+			if (bOldDir)
+			{
+				if (BestDistSq > 0.01f || LumDiff > FMath::Max(0.15f, 0.12f * FMath::Max(OldLum, CurLum)))
+				{
+					bGlobalStep = true;
+				}
+			}
+			else
+			{
+				if (BestDistSq > (25.0f * 25.0f) || LumDiff > FMath::Max(0.10f, 0.15f * FMath::Max(OldLum, CurLum)))
+				{
+					AccumLocal(Old);
+					AccumLocal(Cur);
+				}
+			}
+		}
+	}
+	for (int32 i = 0; i < Current.Lights.Num() && i < 64; ++i)
+	{
+		if (Matched & (1ull << i)) continue;
+		if (IsDirectional(Current.Lights[i])) bGlobalStep = true;
+		else AccumLocal(Current.Lights[i]);
+	}
+
+	if (bGlobalStep)
+	{
+		OutBurstSphere = FVector4f(0.0f, 0.0f, 0.0f, -1.0f); // w < 0 => global step burst
+		return true;
+	}
+	if (bHasLocalStep && LocalBounds.IsValid)
+	{
+		const FVector3f Center = LocalBounds.GetCenter();
+		const float Radius = LocalBounds.GetExtent().Size() + 400.0f;
+		OutBurstSphere = FVector4f(Center.X, Center.Y, Center.Z, Radius);
+		return true;
+	}
+	return false;
 }
 
 bool UBrickGISubsystem::UpdateHitFeedback(int32 Mode, bool& bStale, FStressStats& Stats)
@@ -1909,15 +2022,35 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		{
 			ChangedBricks = MarkChangedLights(*Upload, bGlobalChange);
 		}
+		bool bTriggeredStepBurst = false;
 		if (bHasLightsHash && bLightsChanged)
 		{
-			LightChangeBurstFrames = 8;
+			FVector4f StepSphere = FVector4f::Zero();
+			if (DetectLightStepChange(*Upload, StepSphere))
+			{
+				LightChangeBurstFrames = 8;
+				StepLightPriorityFrames = 64;
+				LightChangeBurstSphere = StepSphere;
+				bTriggeredStepBurst = true;
+			}
 		}
-		else if (LightChangeBurstFrames > 0)
+		if (!bTriggeredStepBurst)
 		{
-			--LightChangeBurstFrames;
+			if (LightChangeBurstFrames > 0)
+			{
+				--LightChangeBurstFrames;
+				if (LightChangeBurstFrames == 0)
+				{
+					LightChangeBurstSphere = FVector4f::Zero();
+				}
+			}
+			if (StepLightPriorityFrames > 0)
+			{
+				--StepLightPriorityFrames;
+			}
 		}
 		Upload->LightChangeBurstFrames = uint32(LightChangeBurstFrames);
+		Upload->LightChangeBurstSphere = LightChangeBurstSphere;
 		LastSkyIntensity = SkyIntensity;
 		LastLightsHash = LightsHash;
 		bHasLightsHash = true;
@@ -2017,18 +2150,70 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		// round-robin share even when the camera or a sun light moves continuously.
 		const int32 Available = MaxLightingBricks - Upload->BricksToLight.Num();
 		int32 GlobalReserve = 0;
+		FIntVector3 OldestGlobalKeys[4];
+		uint64 OldestGlobalAges[4] = { 0, 0, 0, 0 };
+		int32 NumOldestGlobal = 0;
 		if (bUseHints)
 		{
 			++PriorityTick;
-			// Keep Tier-1 visible frustum budget at least as high as Control (75%) once near-camera changed bricks settle:
-			// near-camera / hit-feedback hints may use up to 75% of Available, while off-screen changed bricks are capped at <= 1/6.
-			GlobalReserve = Available == 1 ? int32(PriorityTick % 3u == 0u) : 0;
+			// Pack 10 P1: Age-driven oldest-first GlobalReserve guarantees bounded worst-case brick staleness under
+			// continuous sun/weather animation (oldest < 280, 0 bricks > 400) while preserving 0-reserve near-camera
+			// priority during short step light switches!
+			uint64 OldestActiveAge = 0;
+			for (const FIntVector3& Key : ActiveBrickKeys)
+			{
+				const FBrickRecord* Rec = BricksTable.Find(Key);
+				if (Rec && Rec->bAllocated && Rec->bVoxelized && !Rec->bDirty && !ScheduledLighting.Contains(Key) && IsGlobalBrickInMapBox(Key))
+				{
+					const uint64 Age = FrameCounter - Rec->LastLitFrame;
+					OldestActiveAge = FMath::Max(OldestActiveAge, Age);
+					if (NumOldestGlobal < 4 || Age > OldestGlobalAges[NumOldestGlobal - 1])
+					{
+						int32 InsertIdx = (NumOldestGlobal < 4) ? NumOldestGlobal++ : 3;
+						while (InsertIdx > 0 && Age > OldestGlobalAges[InsertIdx - 1])
+						{
+							OldestGlobalAges[InsertIdx] = OldestGlobalAges[InsertIdx - 1];
+							OldestGlobalKeys[InsertIdx] = OldestGlobalKeys[InsertIdx - 1];
+							--InsertIdx;
+						}
+						OldestGlobalAges[InsertIdx] = Age;
+						OldestGlobalKeys[InsertIdx] = Key;
+					}
+				}
+			}
+			if (Available == 1)
+			{
+				GlobalReserve = int32(PriorityTick % 3u == 0u);
+			}
+			else if (OldestActiveAge >= 380u)
+			{
+				// Hard staleness safety floor: oldest-first guarantees no brick exceeds 400 frames even under continuous light spam
+				GlobalReserve = FMath::Min(2, FMath::Max(1, Available / 4));
+			}
+			else if (StepLightPriorityFrames > 0)
+			{
+				// Step light change (on/off/teleport): dedicate full near-camera budget through T90 convergence
+				GlobalReserve = 0;
+			}
+			else if (OldestActiveAge >= 200u)
+			{
+				GlobalReserve = FMath::Min(2, FMath::Max(1, Available / 4));
+			}
+			else if (OldestActiveAge >= 140u)
+			{
+				GlobalReserve = 1;
+			}
+			else
+			{
+				GlobalReserve = 0;
+			}
+			const int32 HintAvail = FMath::Max(0, Available - GlobalReserve);
 			const int32 NearHintBudget = Available == 1
 				? int32(PriorityTick % 3u == 1u)
-				: (bPendingLightChanges ? FMath::Max(1, (Available * 3) / 4) : FMath::Max(1, Available / 3));
+				: (bPendingLightChanges ? FMath::Min(HintAvail, FMath::Max(1, (Available * 3) / 4)) : FMath::Min(HintAvail, FMath::Max(1, Available / 3)));
 			const int32 FarHintBudget = Available == 1
 				? int32(PriorityTick % 3u == 1u)
-				: FMath::Max(1, Available / 6);
+				: FMath::Min(HintAvail, FMath::Max(1, Available / 6));
 			const bool bRecentFeedback = LatestHitFrame != 0 && FrameCounter - LatestHitFrame <= MaxHitAge;
 			if (NearHintBudget && (bPendingLightChanges || bRecentFeedback))
 			{
@@ -2227,8 +2412,16 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 			FrustumLightingCursor = LastMidIdx;
 		}
 
-		// Tier 3: Global round-robin across all active bricks (keeps off-screen rooms warm & absorbs any unused slots)
+		// Tier 3: Oldest-first fairness reserve + global round-robin across all active bricks
 		int32 LastRoundRobinIdx = LightingRoundRobinCursor;
+		const int32 BeforeRR = Upload->BricksToLight.Num();
+		for (int32 oi = 0; oi < NumOldestGlobal && (Upload->BricksToLight.Num() - BeforeRR) < GlobalReserve && Upload->BricksToLight.Num() < MaxLightingBricks; ++oi)
+		{
+			if (!ScheduledLighting.Contains(OldestGlobalKeys[oi]))
+			{
+				TryAddLightingBrick(OldestGlobalKeys[oi]);
+			}
+		}
 		for (int32 Step = 0; Step < NumKeys && Upload->BricksToLight.Num() < MaxLightingBricks; ++Step)
 		{
 			const int32 Idx = (LightingRoundRobinCursor + Step) % NumKeys;
@@ -2241,6 +2434,26 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 			TryAddLightingBrick(Key);
 		}
 		LightingRoundRobinCursor = LastRoundRobinIdx;
+		if (bPack7Stats)
+		{
+			int32 Eligible = 0;
+			int32 Stale400 = 0;
+			uint64 Oldest = 0;
+			for (const auto& Pair : BricksTable)
+			{
+				const FBrickRecord& Rec = Pair.Value;
+				if (!Rec.bAllocated || !Rec.bVoxelized || Rec.bDirty || !IsGlobalBrickInMapBox(Pair.Key))
+				{
+					continue;
+				}
+				++Eligible;
+				const uint64 Age = FrameCounter - Rec.LastLitFrame;
+				Oldest = FMath::Max(Oldest, Age);
+				Stale400 += int32(Age > 400u);
+			}
+			UE_LOG(LogMobileBrickGI, Display, TEXT("PACK10_FAIRNESS frame=%llu eligible=%d rr=%d reserve=%d priority=%d total=%d oldest=%llu stale400=%d burst=%u"),
+				FrameCounter, Eligible, Upload->BricksToLight.Num() - BeforeRR, GlobalReserve, PriorityLit, Upload->BricksToLight.Num(), Oldest, Stale400, Upload->LightChangeBurstFrames);
+		}
 	}
 
 	if (!CandidateBricks.IsEmpty())
