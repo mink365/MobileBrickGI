@@ -3552,7 +3552,8 @@ void IntegrateScreenProbesCS(
 			SceneDepthTex, GIPx, PixelPos, NDC, DeviceZ, ClampedDepth, RelPos, float3(WorldNormH),
 			ClipToCamRelWorld, ViewRectMinSize, PixelToNDCScaleBias, FrameIndex,
 			ShortRangeAORadius, ShortRangeAOIntensity, ShortAO, BentNormH);
-		CurGI = EvaluateScreenProbeGI(GIPx, LocalFullPx, PixelPos, GroupCenterProbe, ClampedDepth, RelPos, BentNormH) * ShortAO;
+		bhalf3 PxAlbedo = bhalf3(ReadSceneAlbedo(PixelPos));
+		CurGI = EvaluateScreenProbeGI(GIPx, LocalFullPx, PixelPos, GroupCenterProbe, ClampedDepth, RelPos, BentNormH) * BrickGIMultiBounceAO(ShortAO, PxAlbedo);
 #else
 		CurGI              = EvaluateScreenProbeGI(GIPx, LocalFullPx, PixelPos, GroupCenterProbe, ClampedDepth, RelPos, WorldNormH);
 #endif

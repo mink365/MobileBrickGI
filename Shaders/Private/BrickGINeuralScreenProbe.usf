@@ -129,6 +129,7 @@ uint     MaxActiveTraceProbes;
 uint     ProbesPerGroupParam;
 uint     NeuralAdaptiveMode;
 uint     NeuralBudgetPercent;
+uint     DepthBudgetTilt;
 float4   LightChangeBurstSphere;
 uint     TraceQueueIndex;
 float    PreExposure;
@@ -311,12 +312,9 @@ groupshared uint GsNeuralGenBase[2];
 groupshared uint GsNeuralPriority[12];
 groupshared uint GsTempHotCount;
 
-uint NeuralBudgetClass(uint2 Coord, bool HasHistory, bool Scheduled, bool bInBurst, FBrickGINeuralLatent L)
+uint NeuralBudgetClass(uint2 Coord, bool HasHistory, bool Scheduled, bool bInBurst, float LinearDepth, FBrickGINeuralLatent L)
 {
 	if (!HasHistory) return 0u;
-	// HistAge is the effective number of samples, not elapsed time. Split each
-	// 2x2 phase into two staggered deadlines, or cover all Scheduled probes inside a local/global light-step burst.
-	bool Deadline = Scheduled && (bInBurst || ((((Coord.x ^ Coord.y) >> 1u) ^ (FrameIndex >> 2u)) & 1u) == 0u);
 	float Y = max(float(L.z0.x) * BRICKGI_INV_SQRT_PI, 0.02);
 	bool TempHot = L.aux.z > bhalf(0.20) || L.aux.w < bhalf(2.0);
 	if (bInBurst || TempHot)
@@ -324,6 +322,11 @@ uint NeuralBudgetClass(uint2 Coord, bool HasHistory, bool Scheduled, bool bInBur
 		InterlockedAdd(GsTempHotCount, 1u);
 	}
 	bool Reactive = TempHot || float(L.aux.y) > 3.25 * Y * Y;
+	// Spec 018 (Pack 11): Depth-aware budget tilt relaxes calm distant probes (> 25m, low variance)
+	// from 8-frame to 16-frame cadence, freeing ray tokens for near-field N16 upgrades (0 extra passes!).
+	bool bDistantCalm = (DepthBudgetTilt != 0u) && !bInBurst && !TempHot && (LinearDepth > 2500.0) && (float(L.aux.y) <= 2.25 * Y * Y);
+	uint PhaseMix = ((Coord.x ^ Coord.y) >> 1u) ^ (FrameIndex >> 2u);
+	bool Deadline = Scheduled && (bInBurst || (bDistantCalm ? ((PhaseMix & 3u) == 0u) : ((PhaseMix & 1u) == 0u)));
 	return Deadline ? (Reactive ? 1u : 2u) : (Scheduled ? (Reactive ? 3u : 4u) : 5u);
 }
 
@@ -532,7 +535,7 @@ void GenerateAndReprojectNeuralProbesCS(
 			float3 ToBurstCenter = ProbeWorldPos - LightChangeBurstSphere.xyz;
 			bool bInBurst = (LightChangeBurstSphere.w < 0.0) ||
 				(LightChangeBurstSphere.w > 0.0 && dot(ToBurstCenter, ToBurstCenter) <= LightChangeBurstSphere.w * LightChangeBurstSphere.w);
-			Priority = NeuralBudgetClass(ProbeCoord, bHasValidHist, bScheduledTrace, bInBurst, OutL);
+			Priority = NeuralBudgetClass(ProbeCoord, bHasValidHist, bScheduledTrace, bInBurst, LinearDepth, OutL);
 #else
 			bEmitTrace = bScheduledTrace || !bHasValidHist;
 			if (bEmitTrace)
@@ -1625,9 +1628,16 @@ void IntegrateNeuralScreenProbesCS(
 				ClipToCamRelWorld, ViewRectMinSize, PixelToNDCScaleBias, FrameIndex,
 				ShortRangeAORadius, ShortRangeAOIntensity, ShortAO, EvalNormH);
 #endif
-			// Exact Model C 17D Neural Diffuse (evaluated once per probe in Pass 3) + 1st-order directional normal-map modulation!
+			// Exact Model C 17D Neural Diffuse (evaluated once per probe in Pass 3) + 1st-order directional Bent Normal modulation
+			// + Spec 018 Multi-Bounce Colored AO!
 			bhalf  DirBend      = clamp(bhalf(1.0) + dot(BlendedDir, EvalNormH - BlendedPNorm), bhalf(0.35), bhalf(1.85));
+#if BRICKGI_SHORT_RANGE_AO
+			bhalf3 PxAlbedo     = (HasGBufferC != 0u) ? bhalf3(GBufferCTex.Load(int3(PixelPos, 0)).rgb) : bhalf3(0.5, 0.5, 0.5);
+			bhalf3 ColoredAO    = BrickGIMultiBounceAO(ShortAO, PxAlbedo);
+			CurGI               = BaseDiffIrr * DirBend * ColoredAO * bhalf(IndirectIntensity);
+#else
 			CurGI               = BaseDiffIrr * DirBend * ShortAO * bhalf(IndirectIntensity);
+#endif
 			ProbeTempDelta      = AccDiff.a * InvW;
 
 #if BRICKGI_SPECULAR_GI
@@ -1656,11 +1666,20 @@ void IntegrateNeuralScreenProbesCS(
 				AccL.z3    *= InvW;
 				AccL.aux.x *= InvW;
 
-				float3 V     = (-RelPos) * rsqrt(max(dot(RelPos, RelPos), 1e-4));
-				float3 R     = reflect(-V, WorldNorm);
-				float  Bend  = PixelRoughness * PixelRoughness * 0.25;
-				float3 R_eff = normalize(lerp(R, WorldNorm, Bend));
-				CurSpec = EvalNeuralLatentRadiance(AccL, WorldNormH, bhalf3(R_eff), bhalf(clamp(PixelRoughness, 0.05, 0.95)), false);
+				float3 V        = (-RelPos) * rsqrt(max(dot(RelPos, RelPos), 1e-4));
+#if BRICKGI_SHORT_RANGE_AO
+				float3 SpecNorm = normalize(lerp(WorldNorm, float3(EvalNormH), saturate(PixelRoughness * 1.25)));
+				float3 R        = reflect(-V, SpecNorm);
+				float  Bend     = PixelRoughness * PixelRoughness * 0.25;
+				float3 R_eff    = normalize(lerp(R, SpecNorm, Bend));
+				bhalf  SpecOcc  = BrickGISpecularOcclusion(saturate(dot(WorldNormH, bhalf3(V))), ShortAO, bhalf(PixelRoughness));
+				CurSpec         = EvalNeuralLatentRadiance(AccL, bhalf3(SpecNorm), bhalf3(R_eff), bhalf(clamp(PixelRoughness, 0.05, 0.95)), false) * SpecOcc;
+#else
+				float3 R        = reflect(-V, WorldNorm);
+				float  Bend     = PixelRoughness * PixelRoughness * 0.25;
+				float3 R_eff    = normalize(lerp(R, WorldNorm, Bend));
+				CurSpec         = EvalNeuralLatentRadiance(AccL, WorldNormH, bhalf3(R_eff), bhalf(clamp(PixelRoughness, 0.05, 0.95)), false);
+#endif
 			}
 #endif
 		}

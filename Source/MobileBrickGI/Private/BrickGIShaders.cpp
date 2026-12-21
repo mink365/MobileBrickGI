@@ -13,6 +13,7 @@ IMPLEMENT_GLOBAL_SHADER(FBrickCompactLightingFacesCS, "/Plugin/MobileBrickGI/Pri
 IMPLEMENT_GLOBAL_SHADER(FBrickBuildIndirectArgsCS,    "/Plugin/MobileBrickGI/Private/BrickDirectLighting.usf",  "BrickBuildIndirectArgsCS",    SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBrickDirectLightingCS,       "/Plugin/MobileBrickGI/Private/BrickDirectLighting.usf",  "BrickDirectLightingCS",       SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBrickRadiosityCS,            "/Plugin/MobileBrickGI/Private/BrickRadiosity.usf",       "BrickRadiosityCS",            SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FBrickUnifiedLightingCS,      "/Plugin/MobileBrickGI/Private/BrickRadiosity.usf",       "BrickUnifiedLightingCS",      SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FBrickRadiosityScatterCS,     "/Plugin/MobileBrickGI/Private/BrickRadiosity.usf",       "BrickRadiosityScatterCS",     SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FGenerateScreenProbesCS,      "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf",   "GenerateScreenProbesCS",      SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FGenerateAndReprojectScreenProbesCS, "/Plugin/MobileBrickGI/Private/BrickGIScreenProbe.usf", "GenerateAndReprojectScreenProbesCS", SF_Compute);

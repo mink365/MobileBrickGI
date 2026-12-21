@@ -333,6 +333,71 @@ public:
 	}
 };
 
+class FBrickUnifiedLightingCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickUnifiedLightingCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickUnifiedLightingCS, FGlobalShader);
+
+	class FUseVoxelRTHDDADim : SHADER_PERMUTATION_BOOL("BRICKGI_VOXELRT_HDDA");
+	class FUse8RaysDim : SHADER_PERMUTATION_BOOL("BRICKGI_RADIOSITY_8_RAYS");
+	using FPermutationDomain = TShaderPermutationDomain<FUseVoxelRTHDDADim, FUse8RaysDim>;
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FLightingFaceItem>, LightingFacesSRV)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint32>, LightingFaceCounterSRV)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FBrickGILightGPU>, SceneLights)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FUintVector2>, LightingBrickLightMasks)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(ByteAddressBuffer, BrickGroupBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint2>, BrickVoxelBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<float>, BrickOpacityAtlas)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickMappingAtlas)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickPageTableTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVisFacesAlbedo)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVisFacesNormal)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, BrickVisFacesLightingPrev)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, SceneColorTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, GBufferBTex)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FUintVector2>, RWLightingStagingOut)
+		SHADER_PARAMETER(FMatrix44f, WorldToClip)
+		SHADER_PARAMETER(FVector4f, ViewRectMinSize)
+		SHADER_PARAMETER(FVector4f, InvDeviceZToWorldZTransform)
+		SHADER_PARAMETER(FVector3f, CameraWorldPosCm)
+		SHADER_PARAMETER(float, PreExposure)
+		SHADER_PARAMETER(uint32, HasSceneColorDirect)
+		SHADER_PARAMETER(uint32, HasGBufferB)
+		SHADER_PARAMETER(FVector3f, WorldOriginCm)
+		SHADER_PARAMETER(float, VoxelSizeCm)
+		SHADER_PARAMETER(FVector3f, SkyAmbientColor)
+		SHADER_PARAMETER(float, SkyIntensity)
+		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+		SHADER_PARAMETER_RDG_TEXTURE(TextureCube, SkyLightCubemap)
+		SHADER_PARAMETER_SAMPLER(SamplerState, SkyLightCubemapSampler)
+		SHADER_PARAMETER(float, SkyLightCubemapMip)
+		SHADER_PARAMETER(uint32, SkyLightCubemapValid)
+		SHADER_PARAMETER(uint32, NumLightingBricks)
+		SHADER_PARAMETER(uint32, MaxLightingFaces)
+		SHADER_PARAMETER(uint32, NumLights)
+		SHADER_PARAMETER(uint32, UsePerBrickLightMask)
+		SHADER_PARAMETER(uint32, StochasticDirectLights)
+		SHADER_PARAMETER(uint32, EnableFoliageTranslucency)
+		SHADER_PARAMETER(uint32, NumRadiosityRays)
+		SHADER_PARAMETER(uint32, EnableRadiosity)
+		SHADER_PARAMETER(uint32, FrameIndex)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		ConfigureBrickGIFP16Environment(Parameters, OutEnvironment);
+	}
+};
+
 class FBrickRadiosityScatterCS : public FGlobalShader
 {
 public:
@@ -836,6 +901,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickVisFacesNormal)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, PrevIndirectHistoryTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, PrevIndirectHistoryDepthTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, GBufferCTex)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWIndirectHistoryOut)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, RWIndirectHistoryDepthOut)
 		SHADER_PARAMETER(FMatrix44f, ClipToCamRelWorld)
@@ -861,6 +927,7 @@ public:
 		SHADER_PARAMETER(float, SkyLightCubemapMip)
 		SHADER_PARAMETER(uint32, SkyLightCubemapValid)
 		SHADER_PARAMETER(uint32, NormalDecodeMode)
+		SHADER_PARAMETER(uint32, HasGBufferC)
 		SHADER_PARAMETER(uint32, DebugViewMode)
 		SHADER_PARAMETER(uint32, FrameIndex)
 		SHADER_PARAMETER(float, IndirectIntensity)
@@ -1079,6 +1146,7 @@ public:
 		SHADER_PARAMETER(uint32, ProbesPerGroupParam)
 		SHADER_PARAMETER(uint32, NeuralAdaptiveMode)
 		SHADER_PARAMETER(uint32, NeuralBudgetPercent)
+		SHADER_PARAMETER(uint32, DepthBudgetTilt)
 		SHADER_PARAMETER(FVector4f, LightChangeBurstSphere)
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -1229,6 +1297,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepthTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, GBufferATex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, GBufferBTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, GBufferCTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint2>, ProbeGeoTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeNeuralDiffuseTex)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, ProbeLatentTex)
@@ -1254,6 +1323,7 @@ public:
 		SHADER_PARAMETER(uint32, HalfResShift)
 		SHADER_PARAMETER(uint32, NormalDecodeMode)
 		SHADER_PARAMETER(uint32, HasGBufferB)
+		SHADER_PARAMETER(uint32, HasGBufferC)
 		SHADER_PARAMETER(FVector3f, SkyAmbientColor)
 		SHADER_PARAMETER(float, SkyIntensity)
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)

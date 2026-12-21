@@ -1,0 +1,157 @@
+#pragma once
+#include "BrickGICommon.ush"
+
+// ============================================================================
+// BrickDirectLightCommon.ush (Spec 018 / Pack 11):
+// Shared unshadowed light evaluation (Directional, Point, Spot, RectLight +
+// backlit foliage transmission) and single-tap pre-GI SceneColor direct rescue
+// used by both legacy BrickDirectLightingCS and fused BrickUnifiedLightingCS.
+// ============================================================================
+
+bool EvalBrickLightUnshadowed(
+	FBrickGILightGPU Light,
+	float3 RayOrigin,
+	float3 Normal,
+	float3 FaceDir,
+	float  VoxelSizeCm,
+	bool   bSubsurface,
+	out uint   OutLightType,
+	out float3 OutL,
+	out float  OutMaxDist,
+	out float3 OutIrradiance,
+	out bool   OutIsBacklit)
+{
+	OutIsBacklit = false;
+	// Low 2 bits = light type; upper bits = 4 * FalloffExponent for lights without inverse-squared falloff (0 = inverse-squared).
+	uint LightPacked = uint(Light.Color_Type.w + 0.5);
+	OutLightType = LightPacked & 3u;
+	float FalloffExponent = float(LightPacked >> 2u);
+	OutMaxDist = 12000.0; // 120m directional shadow trace
+	float Atten = 1.0;
+
+	if (OutLightType == 0u)
+	{
+		// Directional sun light (pre-normalized on CPU in GatherSceneLights)
+		OutL = Light.Position_Radius.xyz;
+	}
+	else
+	{
+		float3 ToLight = Light.Position_Radius.xyz - RayOrigin;
+		float Dist = length(ToLight);
+		float Radius = max(Light.Position_Radius.w, 1.0);
+		if (Dist >= Radius || Dist < 1.0)
+		{
+			OutL = float3(0.0, 0.0, 1.0);
+			OutIrradiance = float3(0.0, 0.0, 0.0);
+			return false;
+		}
+		OutL = ToLight * rcp(Dist);
+		// Clear fixture self-shadowing within 1 voxel of the light bulb/panel
+		OutMaxDist = max(Dist - VoxelSizeCm * 1.05, 1.0);
+		float Ratio = Dist * rcp(Radius);
+		if (FalloffExponent < 0.5)
+		{
+			// Inverse-squared: Square(1 - (d/R)^4) / (d_cm^2 + AreaTerm)
+			float R2 = Ratio * Ratio;
+			float Window = saturate(1.0 - R2 * R2);
+			float AreaTerm = (OutLightType == 3u) ? max(Light.ExtraParams.z, 1.0) : 1.0;
+			Atten = Window * Window * rcp(Dist * Dist + AreaTerm);
+		}
+		else
+		{
+			// Legacy falloff: RadialAttenuation = (1 - (d/R)^2)^FalloffExponent, no inverse-square term
+			float Mask = saturate(1.0 - Ratio * Ratio);
+			Atten = pow(Mask, FalloffExponent);
+		}
+
+		if (OutLightType == 2u)
+		{
+			float CosAng   = dot(-OutL, Light.Direction_CosOuter.xyz);
+			float CosOuter = Light.Direction_CosOuter.w;
+			float SpotMask = saturate((CosAng - CosOuter) * Light.ExtraParams.y);
+			Atten *= SpotMask * SpotMask;
+		}
+		else if (OutLightType == 3u)
+		{
+			float CosEmit = saturate(dot(-OutL, Light.Direction_CosOuter.xyz));
+			Atten *= CosEmit;
+		}
+	}
+
+	float NdotL = max(dot(Normal, OutL), 0.0);
+	if (NdotL > 0.001 && dot(FaceDir, OutL) > -0.15)
+	{
+		OutIrradiance = Light.Color_Type.rgb * (NdotL * Atten);
+		return (max(OutIrradiance.r, max(OutIrradiance.g, OutIrradiance.b)) > 0.0005);
+	}
+	if (bSubsurface)
+	{
+		// Spec 016: Backlit transmission ONLY on tagged foliage/subsurface faces (never opaque walls -> 0 thin-wall leak!)
+		float BackNdotL = max(dot(-Normal, OutL), 0.0) * 0.55;
+		if (BackNdotL > 0.001)
+		{
+			OutIrradiance = Light.Color_Type.rgb * (BackNdotL * Atten);
+			OutIsBacklit = true;
+			return (max(OutIrradiance.r, max(OutIrradiance.g, OutIrradiance.b)) > 0.0005);
+		}
+	}
+	OutIrradiance = float3(0.0, 0.0, 0.0);
+	return false;
+}
+
+float3 ApplyBrickSceneColorDirectRescue(
+	float3 OutDirect,
+	float3 VoxelCenterCm,
+	float3 FaceDir,
+	float  VoxelSizeCm,
+	float3 CameraWorldPosCm,
+	float4x4 WorldToClip,
+	float4 ViewRectMinSize,
+	float4 InvDeviceZToWorldZTransform,
+	float  PreExposure,
+	uint   HasGBufferB,
+	Texture2D<float4> SceneColorTex,
+	Texture2D<float>  SceneDepthTex,
+	Texture2D<float4> GBufferBTex)
+{
+	float3 FaceCenterPos = VoxelCenterCm + FaceDir * (VoxelSizeCm * 0.45);
+	float3 ToCam = CameraWorldPosCm - FaceCenterPos;
+	float  CamDistSq = dot(ToCam, ToCam);
+	if (CamDistSq > 100.0 && dot(FaceDir, ToCam * rsqrt(CamDistSq)) > 0.02)
+	{
+		float4 ClipPos = mul(float4(FaceCenterPos, 1.0), WorldToClip);
+		if (ClipPos.w > 10.0)
+		{
+			float  InvW = rcp(ClipPos.w);
+			float2 UV   = float2((ClipPos.x * InvW) * 0.5 + 0.5, 0.5 - (ClipPos.y * InvW) * 0.5);
+			if (all(UV > 0.005) && all(UV < 0.995))
+			{
+				uint2 LocalPx = uint2(UV * ViewRectMinSize.zw);
+				uint2 Px      = uint2(ViewRectMinSize.xy) + min(LocalPx, uint2(ViewRectMinSize.zw) - 1u);
+				float DevZ    = SceneDepthTex.Load(int3(Px, 0)).r;
+				if (DevZ > 1e-6)
+				{
+					float ScreenLinZ = DevZ * InvDeviceZToWorldZTransform.x + InvDeviceZToWorldZTransform.y +
+					                   1.0 / (DevZ * InvDeviceZToWorldZTransform.z - InvDeviceZToWorldZTransform.w);
+					if (abs(ClipPos.w - ScreenLinZ) < VoxelSizeCm * 1.15)
+					{
+						float DiffuseW = 1.0;
+						if (HasGBufferB != 0u)
+						{
+							float Roughness = GBufferBTex.Load(int3(Px, 0)).b;
+							DiffuseW = smoothstep(0.10, 0.32, Roughness);
+						}
+						if (DiffuseW > 0.05)
+						{
+							float  InvPreExp = 1.0 / max(PreExposure, 1e-4);
+							float3 Col       = max(SceneColorTex.Load(int3(Px, 0)).rgb * InvPreExp, float3(0.0, 0.0, 0.0));
+							float3 SafeCol   = min(Col, float3(40.0, 40.0, 40.0) * InvPreExp);
+							OutDirect = max(OutDirect, SafeCol * DiffuseW);
+						}
+					}
+				}
+			}
+		}
+	}
+	return OutDirect;
+}

@@ -39,6 +39,16 @@ static TAutoConsoleVariable<int32> CVarBrickGIHitFeedbackInterval(
 	TEXT("Sample hit feedback once per 1..8 main-view frames. Mirror pixel phases advance per sample."),
 	ECVF_RenderThreadSafe);
 
+static TAutoConsoleVariable<int32> CVarBrickGIUnifiedLighting(
+	TEXT("r.BrickGI.UnifiedLighting"), 1,
+	TEXT("Spec 018 (Pack 11): 1=Fuse BrickDirectLighting + BrickRadiosity into a single 8-lane collaborative pass eliminating LightingDirectBuf DRAM round-trip & 1 GPU barrier (default), 0=legacy 2-pass."),
+	ECVF_RenderThreadSafe);
+
+static TAutoConsoleVariable<int32> CVarBrickGINeuralDepthBudgetTilt(
+	TEXT("r.BrickGI.NeuralDepthBudgetTilt"), 1,
+	TEXT("Spec 018 (Pack 11): 1=Relax distant calm probes (>25m, low variance) from 8-frame to 16-frame cadence to free tokens for near-field N16 upgrades (default), 0=uniform distance cadence."),
+	ECVF_RenderThreadSafe);
+
 struct FBrickGIGraphPoolState
 {
 	uint64 GraphId = 0;
@@ -1302,8 +1312,89 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 
 			const bool bUseVoxelRTHDDA = (CVarBrickGIHDDAOpt.GetValueOnRenderThread() != 0);
 			const bool bEnableRadiosity = (CVarBrickGIRadiosity.GetValueOnRenderThread() != 0);
+			const bool bUseUnifiedLighting = bEnableRadiosity && (CVarBrickGIUnifiedLighting.GetValueOnRenderThread() != 0);
 			const bool bDirectWriteAtlas = !bEnableRadiosity;
 
+			// When AsyncComputeLighting=1, skip current-frame SceneColor rescue so Stage 2 has 0 dependency on Graphics BasePass!
+			const bool bCanSampleSceneDirect = bAllowScreenDirectRescue && !bUseAsyncLighting &&
+				SceneColorTarget && SceneColorTarget->HasBeenProduced() &&
+				!EnumHasAnyFlags(SceneColorTarget->Desc.Flags, TexCreate_Memoryless) &&
+				SceneDepthTex && SceneDepthTex->HasBeenProduced() &&
+				!EnumHasAnyFlags(SceneDepthTex->Desc.Flags, TexCreate_Memoryless);
+			const FIntPoint DirectViewSize = ViewRect.Size();
+
+			if (bUseUnifiedLighting)
+			{
+				// Spec 018 (Pack 11): Fused BrickUnifiedLightingCS + Scatter (eliminates LightingDirectBuf + 1 pass & barrier!)
+				FRDGBufferRef LightingStagingBuf = GraphBuilder.CreateBuffer(
+					FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector2), MaxLightingFaces),
+					TEXT("BrickGI.LightingStaging"));
+
+				{
+					const uint32 NumRadiosityRays = uint32(FMath::Clamp(CVarBrickGIRadiosityRays.GetValueOnRenderThread(), 4, 32));
+					auto* Params = GraphBuilder.AllocParameters<FBrickUnifiedLightingCS::FParameters>();
+					Params->IndirectArgs = IndirectArgsBuf;
+					Params->LightingFacesSRV = GraphBuilder.CreateSRV(LightingFacesBuf);
+					Params->LightingFaceCounterSRV = GraphBuilder.CreateSRV(FaceCounterBuf, PF_R32_UINT);
+					Params->SceneLights = GraphBuilder.CreateSRV(LightsBuf);
+					Params->LightingBrickLightMasks = GraphBuilder.CreateSRV(BrickLightMasksBuf);
+					Params->BrickGroupBitMask = GraphBuilder.CreateSRV(BrickGroupBitMask);
+					Params->BrickTexture = BrickTexture;
+					Params->BrickBitMask = BrickBitMask;
+					Params->BrickVoxelBitMask = BrickVoxelBitMask;
+					Params->BrickOpacityAtlas = BrickOpacityAtlas;
+					Params->BrickMappingAtlas = BrickMappingAtlas;
+					Params->BrickPageTableTex = BrickPageTableTex;
+					Params->BrickVisFacesAlbedo = VisFacesAlbedo;
+					Params->BrickVisFacesNormal = VisFacesNormal;
+					Params->BrickVisFacesLightingPrev = VisFacesLighting;
+					Params->SceneColorTex = bCanSampleSceneDirect ? SceneColorTarget : GSystemTextures.GetBlackDummy(GraphBuilder);
+					Params->SceneDepthTex = bCanSampleSceneDirect ? SceneDepthTex : GSystemTextures.GetBlackDummy(GraphBuilder);
+					Params->GBufferBTex   = (bCanSampleSceneDirect && GBufferBTex) ? GBufferBTex : GSystemTextures.GetWhiteDummy(GraphBuilder);
+					Params->RWLightingStagingOut = GraphBuilder.CreateUAV(LightingStagingBuf);
+					Params->WorldToClip = FMatrix44f(ViewInfo.ViewMatrices.GetWorldToClip());
+					Params->ViewRectMinSize = FVector4f(float(ViewRect.Min.X), float(ViewRect.Min.Y), float(DirectViewSize.X), float(DirectViewSize.Y));
+					Params->InvDeviceZToWorldZTransform = FVector4f(ViewInfo.InvDeviceZToWorldZTransform);
+					Params->CameraWorldPosCm = FVector3f(ViewInfo.ViewMatrices.GetViewOrigin());
+					Params->PreExposure = ViewInfo.PreExposure;
+					Params->HasSceneColorDirect = bCanSampleSceneDirect ? 1u : 0u;
+					Params->HasGBufferB = (bCanSampleSceneDirect && GBufferBTex) ? 1u : 0u;
+					Params->WorldOriginCm = Upload->WorldOriginCm;
+					Params->VoxelSizeCm = Upload->VoxelSizeCm;
+					Params->SkyAmbientColor = SkyCol;
+					Params->SkyIntensity = SkyIntensity;
+					Params->View = ViewInfo.ViewUniformBuffer;
+					SetBrickGISkyCubemapParameters(GraphBuilder, ViewInfo, Params->SkyLightCubemap, Params->SkyLightCubemapSampler, Params->SkyLightCubemapMip, Params->SkyLightCubemapValid);
+					Params->NumLightingBricks = NumLightBricks;
+					Params->MaxLightingFaces = MaxLightingFaces;
+					Params->NumLights = uint32(ActiveLightCount);
+					Params->UsePerBrickLightMask = bUsePerBrickLightMask ? 1u : 0u;
+					Params->StochasticDirectLights = (CVarBrickGIStochasticDirectLights.GetValueOnRenderThread() != 0) ? 1u : 0u;
+					Params->EnableFoliageTranslucency = (CVarBrickGIFoliageTranslucency.GetValueOnRenderThread() != 0) ? 1u : 0u;
+					Params->NumRadiosityRays = NumRadiosityRays;
+					Params->EnableRadiosity = 1u;
+					Params->FrameIndex = uint32(Upload->FrameIndex);
+					FBrickUnifiedLightingCS::FPermutationDomain Perm;
+					Perm.Set<FBrickUnifiedLightingCS::FUseVoxelRTHDDADim>(bUseVoxelRTHDDA);
+					Perm.Set<FBrickUnifiedLightingCS::FUse8RaysDim>(NumRadiosityRays == 8u);
+					TShaderMapRef<FBrickUnifiedLightingCS> CS(ShaderMap, Perm);
+					FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("BrickUnifiedLighting"), LightingPassFlags, CS, Params, IndirectArgsBuf, sizeof(FRHIDispatchIndirectParameters));
+				}
+
+				{
+					auto* Params = GraphBuilder.AllocParameters<FBrickRadiosityScatterCS::FParameters>();
+					Params->IndirectArgs = IndirectArgsBuf;
+					Params->LightingFacesSRV = GraphBuilder.CreateSRV(LightingFacesBuf);
+					Params->LightingFaceCounterSRV = GraphBuilder.CreateSRV(FaceCounterBuf, PF_R32_UINT);
+					Params->LightingStagingSRV = GraphBuilder.CreateSRV(LightingStagingBuf);
+					Params->RWBrickVisFacesLightingOut = GraphBuilder.CreateUAV(VisFacesLighting);
+					Params->MaxLightingFaces = MaxLightingFaces;
+					TShaderMapRef<FBrickRadiosityScatterCS> CS(ShaderMap);
+					FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("BrickRadiosityScatter"), LightingPassFlags, CS, Params, IndirectArgsBuf, 0);
+				}
+			}
+			else
+			{
 			// Pack 4+5: Compact 8B FP16 LightingDirect buffer (omitted completely when Radiosity=0 -> direct write to VisFacesLighting!)
 			FRDGBufferRef LightingDirectBuf = bDirectWriteAtlas
 				? nullptr
@@ -1313,13 +1404,6 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 
 			// First Bounce Direct Lighting (HDDA ShadowRay + depth-validated on-screen SceneColor direct rescue)
 			{
-				// When AsyncComputeLighting=1, skip current-frame SceneColor rescue so Stage 2 has 0 dependency on Graphics BasePass!
-				const bool bCanSampleSceneDirect = bAllowScreenDirectRescue && !bUseAsyncLighting &&
-					SceneColorTarget && SceneColorTarget->HasBeenProduced() &&
-					!EnumHasAnyFlags(SceneColorTarget->Desc.Flags, TexCreate_Memoryless) &&
-					SceneDepthTex && SceneDepthTex->HasBeenProduced() &&
-					!EnumHasAnyFlags(SceneDepthTex->Desc.Flags, TexCreate_Memoryless);
-				const FIntPoint DirectViewSize = ViewRect.Size();
 				auto* Params = GraphBuilder.AllocParameters<FBrickDirectLightingCS::FParameters>();
 				Params->IndirectArgs = IndirectArgsBuf;
 				Params->LightingFacesSRV = GraphBuilder.CreateSRV(LightingFacesBuf);
@@ -1417,6 +1501,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 					TShaderMapRef<FBrickRadiosityScatterCS> CS(ShaderMap);
 					FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("BrickRadiosityScatter"), LightingPassFlags, CS, Params, IndirectArgsBuf, 0);
 				}
+			}
 			}
 		}
 	}
@@ -1809,6 +1894,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			Params->ProbesPerGroupParam = NeuralProbesPerGroup;
 			Params->NeuralAdaptiveMode = NeuralAdaptiveMode;
 			Params->NeuralBudgetPercent = NeuralBudgetPercent;
+			Params->DepthBudgetTilt = (CVarBrickGINeuralDepthBudgetTilt.GetValueOnRenderThread() != 0) ? 1u : 0u;
 			Params->LightChangeBurstSphere = (Upload->LightChangeBurstFrames > 0u) ? Upload->LightChangeBurstSphere : FVector4f::Zero();
 			FGenerateAndReprojectNeuralProbesCS::FPermutationDomain Perm;
 			Perm.Set<FGenerateAndReprojectNeuralProbesCS::FAdaptiveBudgetDim>(NeuralAdaptiveMode != 0u);
@@ -1918,10 +2004,12 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				: nullptr;
 
 			{
+				const bool bUseShortRangeAO = (CVarBrickGIShortRangeAO.GetValueOnRenderThread() != 0);
 				auto* Params = GraphBuilder.AllocParameters<FIntegrateNeuralScreenProbesCS::FParameters>();
 				Params->SceneDepthTex = SceneDepthTex;
 				Params->GBufferATex = SafeGBufferA;
 				Params->GBufferBTex = bUseNeuralSpecular ? SafeGBufferB : nullptr;
+				Params->GBufferCTex = bUseShortRangeAO ? SafeGBufferC : nullptr;
 				Params->ProbeGeoTex = ProbeGeo;
 				Params->ProbeNeuralDiffuseTex = ProbeNeuralDiffuse;
 				Params->ProbeLatentTex = bUseNeuralSpecular ? ProbeLatentFiltered : nullptr;
@@ -1947,11 +2035,11 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				Params->HalfResShift = HalfResShift;
 				Params->NormalDecodeMode = NormalDecodeMode;
 				Params->HasGBufferB = GBufferBTex ? 1u : 0u;
+				Params->HasGBufferC = (bUseShortRangeAO && GBufferCTex) ? 1u : 0u;
 				Params->SkyAmbientColor = SkyCol;
 				Params->SkyIntensity = SkyIntensity;
 				Params->View = ViewInfo.ViewUniformBuffer;
 				SetBrickGISkyCubemapParameters(GraphBuilder, ViewInfo, Params->SkyLightCubemap, Params->SkyLightCubemapSampler, Params->SkyLightCubemapMip, Params->SkyLightCubemapValid);
-				const bool bUseShortRangeAO = (CVarBrickGIShortRangeAO.GetValueOnRenderThread() != 0);
 				Params->IndirectIntensity = CVarBrickGIIndirectIntensity.GetValueOnRenderThread();
 				Params->TemporalAlpha = CVarBrickGITemporalAlpha.GetValueOnRenderThread();
 				Params->SpecularMaxRoughness = SpecularMaxRoughness;
@@ -2609,8 +2697,10 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 		Params->BrickPageTableTex = bIntegrateDebugView ? BrickPageTableTex : nullptr;
 		Params->BrickVisFacesLighting = bIntegrateDebugView ? VisFacesLighting : nullptr;
 		Params->BrickVisFacesNormal = bIntegrateDebugView ? VisFacesNormal : nullptr;
+		const bool bUseShortRangeAO = !bIntegrateDebugView && !bUseOcta && (CVarBrickGIShortRangeAO.GetValueOnRenderThread() != 0);
 		Params->PrevIndirectHistoryTex = PrevIndirect;
 		Params->PrevIndirectHistoryDepthTex = PrevIndirectDepth;
+		Params->GBufferCTex = bUseShortRangeAO ? SafeGBufferC : nullptr;
 		Params->RWIndirectHistoryOut = GraphBuilder.CreateUAV(IndirectHistoryOut);
 		Params->RWIndirectHistoryDepthOut = GraphBuilder.CreateUAV(IndirectHistoryDepthOut);
 		Params->ClipToCamRelWorld = ClipToCamRelWorld;
@@ -2631,9 +2721,9 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 		Params->View = ViewInfo.ViewUniformBuffer;
 		SetBrickGISkyCubemapParameters(GraphBuilder, ViewInfo, Params->SkyLightCubemap, Params->SkyLightCubemapSampler, Params->SkyLightCubemapMip, Params->SkyLightCubemapValid);
 		Params->NormalDecodeMode = NormalDecodeMode;
+		Params->HasGBufferC = (bUseShortRangeAO && GBufferCTex) ? 1u : 0u;
 		Params->DebugViewMode = DebugView;
 		Params->FrameIndex = ViewFrameIdx;
-		const bool bUseShortRangeAO = !bIntegrateDebugView && !bUseOcta && (CVarBrickGIShortRangeAO.GetValueOnRenderThread() != 0);
 		Params->IndirectIntensity = CVarBrickGIIndirectIntensity.GetValueOnRenderThread();
 		Params->TemporalAlpha = CVarBrickGITemporalAlpha.GetValueOnRenderThread();
 		Params->ShortRangeAORadius = FMath::Clamp(CVarBrickGIShortRangeAORadius.GetValueOnRenderThread(), 10.0f, 300.0f);
