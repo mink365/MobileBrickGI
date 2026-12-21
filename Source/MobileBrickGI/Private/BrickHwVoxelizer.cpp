@@ -370,11 +370,17 @@ void AddBrickHwVoxelizationPass(
 					continue;
 				}
 				const FBoxSphereBounds& Bounds = Scene->PrimitiveBounds[PrimIdx].BoxSphereBounds;
-				// Spec 019 (Pack 12): Allow large outdoor Landscape components (up to 2 km extent) while still skipping sky spheres
-				const bool bIsLandscapeProxy = PrimInfo->StaticMeshes[0].VertexFactory &&
-					PrimInfo->StaticMeshes[0].VertexFactory->GetType() &&
-					PrimInfo->StaticMeshes[0].VertexFactory->GetType()->GetFName().ToString().StartsWith(TEXT("FLandscape"));
-				if (Bounds.BoxExtent.GetMax() > (bIsLandscapeProxy ? 200000.0 : 20000.0))
+				// Spec 019 + 020: Allow large outdoor Landscape & ISM/HISM foliage components (up to 2 km extent) while still skipping sky spheres
+				const FName VFName = (PrimInfo->StaticMeshes[0].VertexFactory && PrimInfo->StaticMeshes[0].VertexFactory->GetType())
+					? PrimInfo->StaticMeshes[0].VertexFactory->GetType()->GetFName()
+					: NAME_None;
+				const bool bIsLargeWorldProxy =
+					VFName == FName(TEXT("FInstancedStaticMeshVertexFactory")) ||
+					VFName == FName(TEXT("FLandscapeVertexFactory")) ||
+					VFName == FName(TEXT("FLandscapeFixedGridVertexFactory")) ||
+					VFName == FName(TEXT("FLandscapeXYOffsetVertexFactory")) ||
+					PrimInfo->Proxy->SupportsInstanceDataBuffer();
+				if (Bounds.BoxExtent.GetMax() > (bIsLargeWorldProxy ? 200000.0 : 20000.0))
 				{
 					continue; // Skip sky sphere / huge background shell
 				}

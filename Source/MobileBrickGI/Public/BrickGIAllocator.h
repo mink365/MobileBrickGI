@@ -122,6 +122,8 @@ struct FBrickRecord
 	bool bAllocated = false;
 	bool bVoxelized = false;
 	bool bDirty = true;
+	bool bQueuedForVox = false;
+	bool bQueuedForInject = false;
 	bool bRemove = false;
 	uint64 LastLitFrame = 0;
 };

@@ -36,6 +36,17 @@ struct FBrickGIPrimitiveState
 	FLinearColor CachedAlbedo = FLinearColor(0.5f, 0.5f, 0.5f, 1.0f);
 	FLinearColor CachedEmissive = FLinearColor::Black;
 	bool bSeenThisFrame = false;
+
+	// Spec 020 (Pack 13): Per-instance world-space AABB + 16x16 XY CSR spatial grid for ISM & HISM
+	static constexpr int32 SpatialGridDim = 16;
+	bool bIsInstanced = false;
+	bool bIsHISM = false;
+	int32 CachedInstanceCount = 0;
+	TArray<FBox3f> InstanceWorldBoxes;
+	FVector2f GridMinXY = FVector2f::ZeroVector;
+	FVector2f GridInvCellXY = FVector2f::ZeroVector;
+	TArray<int32> SpatialCellHeads;   // Size = SpatialGridDim * SpatialGridDim + 1
+	TArray<int32> SpatialCellIndices; // Flat instance indices referenced by each XY cell
 };
 
 /**
@@ -80,6 +91,13 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "MobileBrickGI")
 	int32 GetActiveCascadeNearBrickCount() const { return NearActiveBrickKeys.Num(); }
 
+	/** Spec 020 (Pack 13): Returns active Cascade 1 (far) brick count and pending voxelization queue depth. */
+	UFUNCTION(BlueprintCallable, Category = "MobileBrickGI")
+	int32 GetActiveFarBrickCount() const { return ActiveBrickKeys.Num(); }
+
+	UFUNCTION(BlueprintCallable, Category = "MobileBrickGI")
+	int32 GetPendingCandidateBrickCount() const { return CandidateBricks.Num(); }
+
 private:
 	FVector3f GetCameraWorldPos() const;
 	FVector3f GetCameraForward() const;
@@ -102,6 +120,8 @@ private:
 	};
 	void GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, FLinearColor& OutSkyColor, bool bPreferDirectional, FStressStats* Stats) const;
 	void RecycleOutOfRangeBricks(TArray<FBrickGIClearBrickGPU>& OutClears);
+	static void BuildInstancedSpatialCache(UStaticMeshComponent* Comp, FBrickGIPrimitiveState& OutState);
+	static bool DoesInstancedStateIntersectBox(const FBrickGIPrimitiveState& State, const FBox& QueryBox, int32& OutOverlapCount);
 
 	// Indexed by atlas slot. Generation checks invalidate hints on reuse and re-voxelization.
 	struct FRelightHint
@@ -166,6 +186,14 @@ private:
 	TArray<FIntVector3> NearCandidateBricks;
 	TArray<FIntVector3> NearWaitForInjectBricks;
 	int32 NearLightingRoundRobinCursor = 0;
+
+	// Spec 020 (Pack 13): Lazy descending-sort cache for Far & Near CandidateBricks (eliminates per-frame O(N log N) sort!)
+	bool bFarCandidatesDirtySort = true;
+	FVector3f LastFarSortCamPos = FVector3f(FLT_MAX, FLT_MAX, FLT_MAX);
+	FVector3f LastFarSortCamFwd = FVector3f::ZeroVector;
+	bool bNearCandidatesDirtySort = true;
+	FVector3f LastNearSortCamPos = FVector3f(FLT_MAX, FLT_MAX, FLT_MAX);
+	FVector3f LastNearSortCamFwd = FVector3f::ZeroVector;
 	FDelegateHandle ActorSpawnedHandle;
 	bool bNeedsFullActorRescan = true;
 	int32 StaticRescanCounter = 0;
