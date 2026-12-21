@@ -2,6 +2,7 @@
 #include "MobileBrickGI.h"
 #include "BrickGIViewExtension.h"
 #include "Engine/World.h"
+#include "HAL/PlatformTime.h"
 #include "Misc/Crc.h"
 #include "Engine/StaticMesh.h"
 #include "StaticMeshResources.h"
@@ -203,6 +204,92 @@ TAutoConsoleVariable<float> CVarBrickGISpecularSkyScale(
 	TEXT("r.BrickGI.SpecularSkyScale"), 1.0f,
 	TEXT("Pack 6 P0-5: Independent sky-reflection exposure multiplier for Specular/Mirror GI sky fallback (leaves Diffuse GI & Indoor Radiosity untouched)."), ECVF_RenderThreadSafe);
 
+TAutoConsoleVariable<int32> CVarBrickGIMaxSceneLights(
+	TEXT("r.BrickGI.MaxSceneLights"), 16,
+	TEXT("Spec 015 (Pack 8): Maximum active dynamic scene lights injected into BrickGI (1..64; default 16 for backward compatibility, raise to 64 with PerBrickLightCulling + StochasticDirectLights)."), ECVF_Default);
+
+TAutoConsoleVariable<int32> CVarBrickGIPerBrickLightCulling(
+	TEXT("r.BrickGI.PerBrickLightCulling"), 1,
+	TEXT("Spec 015 (Pack 8): 1=Compute exact 64-bit Per-Brick Light Culling Mask (AABB vs Attenuation Sphere) so BrickDirectLighting skips non-overlapping lights via firstbitlow."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIStochasticDirectLights(
+	TEXT("r.BrickGI.StochasticDirectLights"), 0,
+	TEXT("Spec 015 (Pack 8, on-demand): 0=Exact shadow ray per active light in brick, 1=Unbiased 2-sample RIS (mini MegaLights for voxels) keeping shadow rays O(1) even with 64 overlapping local lights."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIShortRangeAO(
+	TEXT("r.BrickGI.ShortRangeAO"), 0,
+	TEXT("Spec 015 (Pack 8, on-demand): 0=Off (0.000 ms, compiled out), 1=Half-res 2-slice 16-bit Visibility Bitmask Short-Range AO + Bent Normal inside ScreenProbe Integrate."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<float> CVarBrickGIShortRangeAORadius(
+	TEXT("r.BrickGI.ShortRangeAORadius"), 60.0f,
+	TEXT("Spec 015 (Pack 8): World-space radius in cm for Visibility Bitmask Short-Range AO (targets <0.6m micro-contact shadows below the 16x16 probe grid)."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<float> CVarBrickGIShortRangeAOIntensity(
+	TEXT("r.BrickGI.ShortRangeAOIntensity"), 1.0f,
+	TEXT("Spec 015 (Pack 8): Strength of Visibility Bitmask Short-Range AO modulation [0..2]."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIHwVoxDominantAxis(
+	TEXT("r.BrickGI.HwVoxDominantAxis"), 1,
+	TEXT("Spec 016 (Pack 9): 1=Dominant-axis early discard before material evaluation + CPU flat-AABB axis pruning in 3-Axis HW Voxelizer (-40% to -60% atomics/material cost), 0=legacy 3-axis full eval."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIFoliageTranslucency(
+	TEXT("r.BrickGI.FoliageTranslucency"), 1,
+	TEXT("Spec 016 (Pack 9): 1=Inject TwoSidedFoliage/Subsurface backlit transmission flag (0 B extra VRAM) for dynamic foliage & curtain translucency GI, 0=off."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIComputeComposite(
+	TEXT("r.BrickGI.ComputeComposite"), 0,
+	TEXT("Spec 016 (Pack 9, on-demand): 0=Pixel Shader composite (default), 1=2x2 Quad-Shared LDS Compute Composite (-75% half-res bilateral depth fetches + wave-uniform matte skip when SceneColor supports UAV)."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGICompositeTileSplit(
+	TEXT("r.BrickGI.CompositeTileSplit"), 0,
+	TEXT("Spec 016 (Pack 9, on-demand): 0=Single full-screen PS (default), 1=Glossy-Tile Split PS routing matte 16x16 tiles to low-register DiffuseOnly PS (2x mobile occupancy) and glossy tiles to Specular PS."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIMiniHZB(
+	TEXT("r.BrickGI.MiniHZB"), 0,
+	TEXT("Spec 016 (Pack 9, on-demand): 0=Off (default), 1=Single-pass 3-mip Closest-Z Mini-HZB (~0.15 MB transient R16F) accelerating ScreenTrace in Mirror & Specular GI."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIMirrorTemporalReuse(
+	TEXT("r.BrickGI.MirrorTemporalReuse"), 0,
+	TEXT("Spec 016 (Pack 9, on-demand): 0=Full-rate per-frame Mirror trace (default), 1=Parallax-aware Virtual Reflection Motion Vectors + 50% Checkerboard alternating Mirror trace (-45% MirrorTrace cost)."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIAsyncComputeLighting(
+	TEXT("r.BrickGI.AsyncComputeLighting"), 0,
+	TEXT("Spec 016 (Pack 9, on-demand): 0=Graphics queue (default), 1=Dispatch Stage 2 BrickGI.LightingInjection on AsyncCompute queue overlapping Graphics work."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGITranslucencyVolumeGI(
+	TEXT("r.BrickGI.TranslucencyVolumeGI"), 0,
+	TEXT("Spec 016 (Pack 9, on-demand): 0=Off (0 B VRAM), 1=64 KB (32x32x16 R11G11B10F) camera-centered 3D multi-bounce GI volume for Volumetric Fog & Translucent surfaces (DebugView=7 visualizes)."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<float> CVarBrickGITranslucencyVolumeExtentCm(
+	TEXT("r.BrickGI.TranslucencyVolumeExtentCm"), 1600.0f,
+	TEXT("Spec 016 (Pack 9): Half-extent in cm of the 64 KB 3D Translucency/Fog GI volume (default 1600 cm = 32x32x16m coverage)."), ECVF_RenderThreadSafe);
+
+static TAutoConsoleVariable<int32> CVarBrickGILightChangePriority(
+	TEXT("r.BrickGI.LightChangePriority"), 0,
+	TEXT("Pack 7: prioritize bricks affected by changed lights within the periodic lighting budget, reserving light slots for directional lights (0=off, 1=on)."), ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarBrickGIPack7CpuStats(
+	TEXT("r.BrickGI.Pack7CpuStats"), 0,
+	TEXT("Log game-thread light gathering and scheduling time in microseconds (0=off, 1=on)."), ECVF_Default);
+
+namespace
+{
+	constexpr uint64 MaxHitAge = 12;
+
+	int32 GetBrickSlot(const FBrickRecord& Record)
+	{
+		return Record.AtlasBias.X + Record.AtlasBias.Y * BrickGIConstants::MappingAtlasBricksX;
+	}
+
+	float PackFalloff(const UPointLightComponent& Light)
+	{
+		// Keep the packed value below 2^23 so the shader's +0.5 preserves both type bits.
+		constexpr float MaxFalloff = float((1u << 21) - 1u);
+		return Light.bUseInverseSquaredFalloff ? 0.0f :
+			4.0f * FMath::RoundToFloat(FMath::Clamp(Light.LightFalloffExponent, 1.0f, MaxFalloff));
+	}
+}
+
 void UBrickGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
@@ -274,6 +361,17 @@ void UBrickGISubsystem::ResetBrickScene()
 	NearFrustumLightingCursor = 0;
 	FrustumLightingCursor = 0;
 	FramesSinceLightingSchedule = 0;
+	RelightHints.Reset();
+	bPendingLightChanges = false;
+	bLastLightPriority = false;
+	LastFeedbackMode = 0;
+	LatestFeedbackFrame = 0;
+	LatestHitFrame = 0;
+	PriorityTick = 0;
+	bHasLightsHash = false;
+	ChangeHoldFrames = 0;
+	LightChangeBurstFrames = 0;
+	NextAllocationGen = 1;
 	++ResetGeneration;
 	TotalReclaimedPages = 0;
 	bInitializedOrigin = false;
@@ -833,12 +931,14 @@ void UBrickGISubsystem::GatherWorldTrianglesForBrick(const FIntVector3& GlobalBr
 	}
 }
 
-void UBrickGISubsystem::GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, FLinearColor& OutSkyColor) const
+void UBrickGISubsystem::GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, FLinearColor& OutSkyColor, bool bPreferDirectional, FStressStats* Stats) const
 {
 	OutLights.Reset();
 	OutSkyColor = FLinearColor::Black;
 
-	// Spec 008: Iterate cached TrackedLights (2-16 components) instead of per-frame full-world TActorIterator<AActor>!
+	const int32 MaxLights = FMath::Clamp(CVarBrickGIMaxSceneLights.GetValueOnGameThread(), 1, 64);
+
+	// Spec 008/015: Iterate cached TrackedLights (up to 64 components) instead of per-frame full-world TActorIterator<AActor>!
 	for (const TWeakObjectPtr<ULightComponentBase>& WeakLight : TrackedLights)
 	{
 		ULightComponentBase* BaseComp = WeakLight.Get();
@@ -859,9 +959,27 @@ void UBrickGISubsystem::GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, F
 			continue;
 		}
 
-		if (OutLights.Num() >= 16)
+		if (Stats && (BaseComp->IsA<UDirectionalLightComponent>() || BaseComp->IsA<UPointLightComponent>() || BaseComp->IsA<URectLightComponent>()))
 		{
-			continue;
+			++Stats->Tracked;
+		}
+		if (OutLights.Num() >= MaxLights)
+		{
+			// Preserve the existing ordering until a directional light would be dropped.
+			if (!bPreferDirectional || !BaseComp->IsA<UDirectionalLightComponent>())
+			{
+				continue;
+			}
+			const int32 Local = OutLights.FindLastByPredicate([](const FBrickGILightGPU& L) { return L.Color_Type.W != 0.0f; });
+			if (Local == INDEX_NONE)
+			{
+				continue;
+			}
+			OutLights.RemoveAt(Local, 1, EAllowShrinking::No);
+			if (Stats)
+			{
+				++Stats->Promoted;
+			}
 		}
 
 		if (UDirectionalLightComponent* Dir = Cast<UDirectionalLightComponent>(BaseComp))
@@ -889,7 +1007,7 @@ void UBrickGISubsystem::GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, F
 			FBrickGILightGPU L;
 			L.Position_Radius = FVector4f(Pos.X, Pos.Y, Pos.Z, Spot->AttenuationRadius);
 			// Low 2 bits = light type; upper bits = 4 * FalloffExponent when the light has no inverse-squared falloff.
-			const float FalloffPack = Spot->bUseInverseSquaredFalloff ? 0.0f : 4.0f * FMath::Max(Spot->LightFalloffExponent, 1.0f);
+			const float FalloffPack = PackFalloff(*Spot);
 			L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 2.0f + FalloffPack);
 			L.Direction_CosOuter = FVector4f(Forward.X, Forward.Y, Forward.Z, CosOuter);
 			L.ExtraParams = FVector4f(CosInner, InvCosDiff, 0.0f, 0.0f);
@@ -917,13 +1035,152 @@ void UBrickGISubsystem::GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, F
 			const FLinearColor Col = Point->GetColoredLightBrightness() * Point->IndirectLightingIntensity;
 			FBrickGILightGPU L;
 			L.Position_Radius = FVector4f(Pos.X, Pos.Y, Pos.Z, Point->AttenuationRadius);
-			const float FalloffPack = Point->bUseInverseSquaredFalloff ? 0.0f : 4.0f * FMath::Max(Point->LightFalloffExponent, 1.0f);
+			const float FalloffPack = PackFalloff(*Point);
 			L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 1.0f + FalloffPack);
 			L.Direction_CosOuter = FVector4f(0.0f, 0.0f, -1.0f, -1.0f);
 			L.ExtraParams = FVector4f::Zero();
 			OutLights.Add(L);
 		}
 	}
+}
+
+int32 UBrickGISubsystem::MarkChangedLights(const FBrickGIFrameUpload& Current, bool& bGlobal)
+{
+	const TSharedPtr<FBrickGIFrameUpload> Previous = GetLatestFrameUpload();
+	if (!Previous || Previous->ResetGen != ResetGeneration)
+	{
+		return 0; // Initial and reset uploads already queue all new geometry.
+	}
+
+	bGlobal = Previous->SkyAmbientColor != Current.SkyAmbientColor ||
+		LastSkyIntensity != CVarBrickGISkyIntensity.GetValueOnGameThread();
+	TArray<FVector4f, TInlineAllocator<32>> Spheres;
+	auto AddInfluence = [&](const FBrickGILightGPU& Light)
+	{
+		if (Light.Color_Type.W == 0.0f)
+		{
+			bGlobal = true;
+		}
+		else
+		{
+			Spheres.AddUnique(Light.Position_Radius);
+		}
+	};
+
+	// Compare multisets of up to 64 lights. Ignore reordering but
+	// account for duplicate lights, removals, and both ends of a moving light.
+	uint64 Matched = 0ull;
+	for (const FBrickGILightGPU& Old : Previous->Lights)
+	{
+		bool bFound = false;
+		for (int32 I = 0; I < Current.Lights.Num() && I < 64; ++I)
+		{
+			if (!(Matched & (1ull << I)) && FMemory::Memcmp(&Old, &Current.Lights[I], sizeof(Old)) == 0)
+			{
+				Matched |= 1ull << I;
+				bFound = true;
+				break;
+			}
+		}
+		if (!bFound)
+		{
+			AddInfluence(Old);
+		}
+	}
+	for (int32 I = 0; I < Current.Lights.Num() && I < 64; ++I)
+	{
+		if (!(Matched & (1ull << I)))
+		{
+			AddInfluence(Current.Lights[I]);
+		}
+	}
+	if (!bGlobal && Spheres.IsEmpty())
+	{
+		return 0;
+	}
+
+	int32 Count = 0;
+	const float BrickSize = Current.VoxelSizeCm * BrickGIConstants::BrickVoxelDim;
+	// Local shadow rays start 0.62 voxels from the voxel center, up to 0.12 outside the brick.
+	const FVector3f Extent(0.5f * BrickSize + 0.125f * Current.VoxelSizeCm);
+	for (const auto& Pair : BricksTable)
+	{
+		const FBrickRecord& Rec = Pair.Value;
+		if (!Rec.bAllocated || !Rec.bVoxelized)
+		{
+			continue;
+		}
+		if (!bGlobal)
+		{
+			const FVector3f Center = (FVector3f(Pair.Key) + FVector3f(0.5f)) * BrickSize;
+			const FBox3f Box(Center - Extent, Center + Extent);
+			if (!Spheres.ContainsByPredicate([&](const FVector4f& S)
+				{ return Box.ComputeSquaredDistanceToPoint(FVector3f(S.X, S.Y, S.Z)) <= FMath::Square(FMath::Max(S.W, 1.0f)); }))
+			{
+				continue;
+			}
+		}
+		FRelightHint& Hint = RelightHints[GetBrickSlot(Rec)];
+		Hint.ChangedGen = Rec.AllocationGen;
+		// Spec 016: 2-bounce priority pulse (Direct + 2nd bounce) focused on camera-frustum bricks first!
+		Hint.ChangedBounces = 2;
+		++Count;
+	}
+	bPendingLightChanges |= Count > 0;
+	return Count;
+}
+
+bool UBrickGISubsystem::UpdateHitFeedback(int32 Mode, bool& bStale, FStressStats& Stats)
+{
+	if (Mode != LastFeedbackMode)
+	{
+		FeedbackStartFrame = FrameCounter;
+		LatestFeedbackFrame = 0;
+		LatestHitFrame = 0;
+		LastFeedbackMode = Mode;
+	}
+	if (Mode == 0)
+	{
+		return false;
+	}
+	const auto Extension = FMobileBrickGIModule::Get().GetViewExtension();
+	FBrickGIHitFeedback Feedback;
+	if (!Extension || !Extension->ConsumeHitFeedback(GetWorld(), Feedback))
+	{
+		return false;
+	}
+	if (Feedback.ResetGen != ResetGeneration || Feedback.FrameIndex < FeedbackStartFrame ||
+		Feedback.FrameIndex <= LatestFeedbackFrame || Feedback.FrameIndex > FrameCounter ||
+		FrameCounter - Feedback.FrameIndex > MaxHitAge)
+	{
+		bStale = true;
+		return false;
+	}
+	LatestFeedbackFrame = Feedback.FrameIndex;
+	for (uint32 Word = 0; Word < FBrickGIHitFeedback::NumWords; ++Word)
+	{
+		uint32 Bits = Feedback.Mirror[Word] | (Mode == 2 ? Feedback.Diffuse[Word] : 0u);
+		if (Bits)
+		{
+			LatestHitFrame = Feedback.FrameIndex;
+		}
+		while (Bits)
+		{
+			const uint32 Bit = FMath::CountTrailingZeros(Bits);
+			FRelightHint& Hint = RelightHints[Word * 32u + Bit];
+			Bits &= Bits - 1u;
+			if (Feedback.MaxAllocationGen < Hint.OccupantGen)
+			{
+				// The submitted hit refers to the previous owner of a recycled slot.
+				++Stats.StaleSlots;
+				continue;
+			}
+			Hint.HitFrame = Feedback.FrameIndex;
+			Hint.HitMaxGen = Feedback.MaxAllocationGen;
+			Hint.bMirror = (Feedback.Mirror[Word] & (1u << Bit)) != 0;
+		}
+	}
+	return true;
 }
 
 void UBrickGISubsystem::RecycleOutOfRangeBricks(TArray<FBrickGIClearBrickGPU>& OutClears)
@@ -956,6 +1213,13 @@ void UBrickGISubsystem::RecycleOutOfRangeBricks(TArray<FBrickGIClearBrickGPU>& O
 		}
 		BricksTable.Remove(Key);
 		ActiveBrickKeys.RemoveSingleSwap(Key);
+		BricksLitWhileVoxelizing.Remove(Key);
+	}
+	if (!ToRemove.IsEmpty())
+	{
+		auto Removed = [this](const FIntVector3& Coord) { return !BricksTable.Contains(Coord); };
+		CandidateBricks.RemoveAllSwap(Removed, EAllowShrinking::No);
+		WaitForInjectBricks.RemoveAll(Removed);
 	}
 }
 
@@ -1012,6 +1276,7 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 	if (!FMath::IsNearlyEqual(CurrentVoxelSize, LastVoxelSizeCm) ||
 		bUseHwVox != bLastHwVoxelize ||
 		CurrentPoolPreset != LastPoolPreset ||
+		NextAllocationGen > TNumericLimits<uint32>::Max() - BrickGIConstants::MaxActiveBricks ||
 		CVarBrickGIForceReset.GetValueOnGameThread() != 0)
 	{
 		LastVoxelSizeCm = CurrentVoxelSize;
@@ -1022,6 +1287,26 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 	}
 
 	++FrameCounter;
+	const bool bLightPriority = CVarBrickGILightChangePriority.GetValueOnGameThread() != 0;
+	const int32 FeedbackMode = FMath::Clamp(CVarBrickGIHitFeedback.GetValueOnGameThread(), 0, 2);
+	const bool bUseHints = bLightPriority || FeedbackMode != 0;
+	const bool bPack7Stats = CVarBrickGIPack7Stats.GetValueOnGameThread() != 0;
+	FStressStats Stress;
+	if ((bUseHints || bPack7Stats) && RelightHints.IsEmpty())
+	{
+		RelightHints.SetNum(BrickGIConstants::MaxActiveBricks);
+		for (const auto& Pair : BricksTable)
+		{
+			if (Pair.Value.bAllocated)
+			{
+				RelightHints[GetBrickSlot(Pair.Value)].OccupantGen = Pair.Value.AllocationGen;
+			}
+		}
+	}
+	else if (!bUseHints && !bPack7Stats && !RelightHints.IsEmpty())
+	{
+		RelightHints.Empty();
+	}
 	TSharedPtr<FBrickGIFrameUpload> Upload = MakeShared<FBrickGIFrameUpload>();
 	Upload->FrameIndex = FrameCounter;
 	Upload->VoxelSizeCm = CurrentVoxelSize;
@@ -1089,27 +1374,31 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 
 	// 1. Scan StaticMeshComponents for added, moved, or removed geometry (Spec 008: split Static vs Movable + cached Lights)
 	TSet<FIntVector3> DirtyBrickSet;
-	auto MarkBoundsDirty = [&](const FBox& Box)
+	const FIntVector3 MapMax = MapBoxMinGlobalBrick + FIntVector3(
+		BrickGIConstants::WorldBricksXY - 1, BrickGIConstants::WorldBricksXY - 1, BrickGIConstants::WorldBricksZ - 1);
+	auto MarkRangeDirty = [&](const FIntVector3& BMin, const FIntVector3& BMax)
 	{
-		if (!Box.IsValid)
+		if ((BMax - BMin).GetMin() < 0)
 		{
 			return;
 		}
-		const FIntVector3 BMin = WorldToGlobalBrick(FVector3f(Box.Min));
-		const FIntVector3 BMax = WorldToGlobalBrick(FVector3f(Box.Max));
 		for (int32 z = BMin.Z; z <= BMax.Z; ++z)
 		{
 			for (int32 y = BMin.Y; y <= BMax.Y; ++y)
 			{
 				for (int32 x = BMin.X; x <= BMax.X; ++x)
 				{
-					const FIntVector3 Coord(x, y, z);
-					if (IsGlobalBrickInMapBox(Coord))
-					{
-						DirtyBrickSet.Add(Coord);
-					}
+					DirtyBrickSet.Add(FIntVector3(x, y, z));
 				}
 			}
+		}
+	};
+	auto MarkBoundsDirty = [&](const FBox& Box)
+	{
+		if (Box.IsValid)
+		{
+			MarkRangeDirty(WorldToGlobalBrick(FVector3f(Box.Min)).ComponentMax(MapBoxMinGlobalBrick),
+				WorldToGlobalBrick(FVector3f(Box.Max)).ComponentMin(MapMax));
 		}
 	};
 
@@ -1241,6 +1530,44 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 				}
 			}
 		}
+	}
+
+	// Reprojection only reuses the overlap. Walk the cached bounds in the
+	// newly exposed slabs, clipping each processed axis to avoid double visits.
+	int32 EnteredBricks = 0;
+	if (Upload->Reprojection.bNeedsReprojection)
+	{
+		const int32 Before = DirtyBrickSet.Num();
+		const FIntVector3 OldMin = MapBoxMinGlobalBrick - Upload->Reprojection.BrickShift;
+		const FIntVector3 OldMax = MapMax - Upload->Reprojection.BrickShift;
+		for (const auto& Pair : TrackedPrimitives)
+		{
+			const FBox& Box = Pair.Value.WorldBounds;
+			if (!Box.IsValid || !Pair.Key.IsValid())
+			{
+				continue;
+			}
+			FIntVector3 Lo = WorldToGlobalBrick(FVector3f(Box.Min)).ComponentMax(MapBoxMinGlobalBrick);
+			FIntVector3 Hi = WorldToGlobalBrick(FVector3f(Box.Max)).ComponentMin(MapMax);
+			for (int32 Axis = 0; Axis < 3 && (Hi - Lo).GetMin() >= 0; ++Axis)
+			{
+				if (Lo[Axis] < OldMin[Axis])
+				{
+					FIntVector3 End = Hi;
+					End[Axis] = FMath::Min(Hi[Axis], OldMin[Axis] - 1);
+					MarkRangeDirty(Lo, End);
+					Lo[Axis] = OldMin[Axis];
+				}
+				if (Hi[Axis] > OldMax[Axis])
+				{
+					FIntVector3 Start = Lo;
+					Start[Axis] = FMath::Max(Lo[Axis], OldMax[Axis] + 1);
+					MarkRangeDirty(Start, Hi);
+					Hi[Axis] = OldMax[Axis];
+				}
+			}
+		}
+		EnteredBricks = DirtyBrickSet.Num() - Before;
 	}
 
 	// Re-queue any bricks whose HW voxelization fell back to WorldGridMaterial while on-demand shaders compiled
@@ -1425,7 +1752,8 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 			DesiredPages = BrickGIConstants::PagesPerBrick; // 12 pages = 768 faces
 		}
 
-		if (!Rec->bAllocated)
+		const bool bNewAllocation = !Rec->bAllocated;
+		if (bNewAllocation)
 		{
 			if (!BrickAllocator.Allocate(Rec->AtlasBias))
 			{
@@ -1469,6 +1797,28 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		}
 
 		Rec->AllocationGen = ++NextAllocationGen;
+		if (!RelightHints.IsEmpty())
+		{
+			FRelightHint& Hint = RelightHints[GetBrickSlot(*Rec)];
+			if (bNewAllocation)
+			{
+				if (Hint.OccupantGen != 0)
+				{
+					++Stress.Reused;
+					// Invalidate an unexpired hint for the old owner before the priority queue sees it.
+					if (FeedbackMode && FeedbackMode == LastFeedbackMode && Hint.HitFrame >= FeedbackStartFrame &&
+						Hint.HitFrame != 0 && FrameCounter - Hint.HitFrame <= MaxHitAge &&
+						Hint.HitMaxGen < Rec->AllocationGen)
+					{
+						++Stress.StaleSlots;
+					}
+				}
+				Hint.OccupantGen = Rec->AllocationGen;
+			}
+			Hint.HitFrame = 0;
+			Hint.ChangedGen = 0;
+			Hint.ChangedBounces = 0;
+		}
 
 		FBrickGIDispatchBrickGPU Cmd;
 		Cmd.BrickCoord = GlobalToLocalBrick(GlobalCoord);
@@ -1517,7 +1867,28 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 
 	// 3. Gather lights & sky + update scene-static gate BEFORE lighting scheduling so GameThread and RenderThread
 	//    share the exact same EffectiveLightInterval (prevents discarding half of GT's cursor steps when Interval > 1).
-	GatherSceneLights(Upload->Lights, Upload->SkyAmbientColor);
+	const bool bMeasureCpu = CVarBrickGIPack7CpuStats.GetValueOnGameThread() != 0;
+	const uint64 StartCycles = bMeasureCpu ? FPlatformTime::Cycles64() : 0;
+	const TCHAR* StaticLogReason = nullptr;
+	if (!bUseHints)
+	{
+		PriorityTick = 0;
+	}
+	if (bLastLightPriority && !bLightPriority)
+	{
+		for (FRelightHint& Hint : RelightHints)
+		{
+			Hint.ChangedGen = 0;
+			Hint.ChangedBounces = 0;
+		}
+		bPendingLightChanges = false;
+	}
+	bLastLightPriority = bLightPriority;
+	bool bStaleFeedback = false;
+	const bool bGotFeedback = UpdateHitFeedback(FeedbackMode, bStaleFeedback, Stress);
+	int32 ChangedBricks = 0;
+	bool bGlobalChange = false;
+	GatherSceneLights(Upload->Lights, Upload->SkyAmbientColor, bLightPriority, bPack7Stats ? &Stress : nullptr);
 
 	Upload->ResetGen = ResetGeneration;
 	Upload->TotalActiveBricks = BrickAllocator.GetAllocatedCount();
@@ -1531,7 +1902,23 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 	{
 		uint32 LightsHash = FCrc::MemCrc32(Upload->Lights.GetData(), Upload->Lights.Num() * sizeof(FBrickGILightGPU));
 		LightsHash = FCrc::MemCrc32(&Upload->SkyAmbientColor, sizeof(FLinearColor), LightsHash);
-		const bool bLightsChanged = !bHasLightsHash || (LightsHash != LastLightsHash);
+		const float SkyIntensity = CVarBrickGISkyIntensity.GetValueOnGameThread();
+		const bool bLightsChanged = !bHasLightsHash || (LightsHash != LastLightsHash) ||
+			(bLightPriority && SkyIntensity != LastSkyIntensity);
+		if (bLightPriority && bLightsChanged)
+		{
+			ChangedBricks = MarkChangedLights(*Upload, bGlobalChange);
+		}
+		if (bHasLightsHash && bLightsChanged)
+		{
+			LightChangeBurstFrames = 8;
+		}
+		else if (LightChangeBurstFrames > 0)
+		{
+			--LightChangeBurstFrames;
+		}
+		Upload->LightChangeBurstFrames = uint32(LightChangeBurstFrames);
+		LastSkyIntensity = SkyIntensity;
 		LastLightsHash = LightsHash;
 		bHasLightsHash = true;
 		const bool bGeometryChanged = !Upload->BricksToVoxelize.IsEmpty() || !Upload->BricksToClear.IsEmpty() || Upload->bResetAll;
@@ -1554,9 +1941,7 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		Upload->bSceneStatic = bCamStatic && (ChangeHoldFrames == 0);
 		if (Upload->bSceneStatic != bLastSceneStatic && CVarBrickGIAdaptiveLightingInterval.GetValueOnGameThread() > 1)
 		{
-			UE_LOG(LogMobileBrickGI, Display, TEXT("AdaptiveLighting: static=%d frame=%llu (%s)"),
-				Upload->bSceneStatic ? 1 : 0, FrameCounter,
-				Upload->bSceneStatic ? TEXT("camera+scene settled") : (!bCamStatic ? TEXT("camera moved") : LastChangeReason));
+			StaticLogReason = Upload->bSceneStatic ? TEXT("camera+scene settled") : (!bCamStatic ? TEXT("camera moved") : LastChangeReason);
 		}
 		bLastSceneStatic = Upload->bSceneStatic;
 	}
@@ -1581,27 +1966,42 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 
 	TSet<FIntVector3> ScheduledLighting;
 	ScheduledLighting.Reserve(MaxLightingBricks);
+	int32 MirrorCandidates = 0, DiffuseCandidates = 0, PriorityLit = 0;
+	uint64 MaxAge = 0;
+	auto TryAddLightingBrick = [&](const FIntVector3& Key)
+	{
+		FBrickRecord* Rec = BricksTable.Find(Key);
+		if (!Rec || !Rec->bAllocated || !Rec->bVoxelized || !IsGlobalBrickInMapBox(Key))
+		{
+			return;
+		}
+		FBrickGIDispatchBrickGPU LitCmd{};
+		LitCmd.BrickCoord = GlobalToLocalBrick(Key);
+		LitCmd.AtlasBiasPacked = uint32(Rec->AtlasBias.X) | (uint32(Rec->AtlasBias.Y) << 16);
+		LitCmd.PageCount = uint32(Rec->PageList.Num());
+		Upload->BricksToLight.Add(LitCmd);
+		ScheduledLighting.Add(Key);
+		Rec->LastLitFrame = FrameCounter;
+		if (bUseHints)
+		{
+			FRelightHint& Hint = RelightHints[GetBrickSlot(*Rec)];
+			if (Hint.ChangedGen == Rec->AllocationGen && Hint.ChangedBounces > 1)
+			{
+				--Hint.ChangedBounces;
+			}
+			else
+			{
+				Hint.ChangedGen = 0;
+				Hint.ChangedBounces = 0;
+			}
+		}
+	};
 
 	// (a) Prioritize newly voxelized / occlusion-relight bricks first (O(N) single bulk erase instead of per-element shift)
 	int32 DrainedInject = 0;
 	while (DrainedInject < WaitForInjectBricks.Num() && Upload->BricksToLight.Num() < MaxLightingBricks)
 	{
-		const FIntVector3 GlobalCoord = WaitForInjectBricks[DrainedInject++];
-		if (const FBrickRecord* Rec = BricksTable.Find(GlobalCoord))
-		{
-			if (Rec->bAllocated && Rec->bVoxelized && IsGlobalBrickInMapBox(GlobalCoord))
-			{
-				FBrickGIDispatchBrickGPU LitCmd;
-				LitCmd.BrickCoord = GlobalToLocalBrick(GlobalCoord);
-				LitCmd.AtlasBiasPacked = uint32(Rec->AtlasBias.X) | (uint32(Rec->AtlasBias.Y) << 16);
-				LitCmd.TriStart = 0;
-				LitCmd.TriCount = 0;
-				LitCmd.PageTableStart = 0;
-				LitCmd.PageCount = uint32(Rec->PageList.Num());
-				Upload->BricksToLight.Add(LitCmd);
-				ScheduledLighting.Add(GlobalCoord);
-			}
-		}
+		TryAddLightingBrick(WaitForInjectBricks[DrainedInject++]);
 	}
 	if (DrainedInject > 0)
 	{
@@ -1613,34 +2013,150 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 	const int32 NumKeys = ActiveBrickKeys.Num();
 	if (bPeriodicLightingDue && Upload->BricksToLight.Num() < MaxLightingBricks && NumKeys > 0)
 	{
+		// Consume at most half the remaining budget for hints. Keep a global
+		// round-robin share even when the camera or a sun light moves continuously.
+		const int32 Available = MaxLightingBricks - Upload->BricksToLight.Num();
+		int32 GlobalReserve = 0;
+		if (bUseHints)
+		{
+			++PriorityTick;
+			// Keep Tier-1 visible frustum budget at least as high as Control (75%) once near-camera changed bricks settle:
+			// near-camera / hit-feedback hints may use up to 75% of Available, while off-screen changed bricks are capped at <= 1/6.
+			GlobalReserve = Available == 1 ? int32(PriorityTick % 3u == 0u) : 0;
+			const int32 NearHintBudget = Available == 1
+				? int32(PriorityTick % 3u == 1u)
+				: (bPendingLightChanges ? FMath::Max(1, (Available * 3) / 4) : FMath::Max(1, Available / 3));
+			const int32 FarHintBudget = Available == 1
+				? int32(PriorityTick % 3u == 1u)
+				: FMath::Max(1, Available / 6);
+			const bool bRecentFeedback = LatestHitFrame != 0 && FrameCounter - LatestHitFrame <= MaxHitAge;
+			if (NearHintBudget && (bPendingLightChanges || bRecentFeedback))
+			{
+				const float BrickCellCmHint = GetBrickCellSizeCm();
+				// Match Tier-1 frustum bounds tightly (4.5m sphere / 9.5m forward cone) so visible-room walls relight first.
+				const float NearSphereSqHint = 450.0f * 450.0f;
+				const float NearFrustumSqHint = 950.0f * 950.0f;
+				const bool bHasCamFwdHint = CamForward.SizeSquared() > 0.25f;
+
+				struct FCandidate
+				{
+					FIntVector3 Key;
+					uint64 LastLit;
+					int32 Rank;
+				};
+				auto Worse = [](const FCandidate& A, const FCandidate& B)
+				{
+					return A.Rank != B.Rank ? A.Rank < B.Rank : A.LastLit > B.LastLit;
+				};
+				TArray<FCandidate, TInlineAllocator<16>> BestNear;
+				TArray<FCandidate, TInlineAllocator<8>> BestFar;
+				bPendingLightChanges = false;
+				for (const auto& Pair : BricksTable)
+				{
+					const FBrickRecord& Rec = Pair.Value;
+					if (!Rec.bAllocated || !Rec.bVoxelized || Rec.bDirty || Rec.LastLitFrame == FrameCounter)
+					{
+						continue;
+					}
+					const FRelightHint& Hint = RelightHints[GetBrickSlot(Rec)];
+					const bool bChanged = bLightPriority && Hint.ChangedGen == Rec.AllocationGen && Hint.ChangedBounces > 0;
+					const bool bHit = bRecentFeedback && Hint.HitFrame >= FeedbackStartFrame &&
+						Hint.HitFrame > Rec.LastLitFrame && FrameCounter - Hint.HitFrame <= MaxHitAge &&
+						Rec.AllocationGen <= Hint.HitMaxGen;
+					if (!bChanged && !bHit)
+					{
+						continue;
+					}
+					bPendingLightChanges |= bChanged;
+					MirrorCandidates += int32(bHit && Hint.bMirror);
+					DiffuseCandidates += int32(bHit && !Hint.bMirror);
+					MaxAge = FMath::Max(MaxAge, FrameCounter - Rec.LastLitFrame);
+
+					bool bNearCam = false;
+					if (bHasCamFwdHint)
+					{
+						const FVector3f Center(
+							(float(Pair.Key.X) + 0.5f) * BrickCellCmHint,
+							(float(Pair.Key.Y) + 0.5f) * BrickCellCmHint,
+							(float(Pair.Key.Z) + 0.5f) * BrickCellCmHint);
+						const FVector3f ToBrick = Center - CamPos;
+						const float DistSq = ToBrick.SizeSquared();
+						if (DistSq <= NearSphereSqHint)
+						{
+							bNearCam = true;
+						}
+						else if (DistSq <= NearFrustumSqHint)
+						{
+							bNearCam = FVector3f::DotProduct(ToBrick * FMath::InvSqrt(DistSq), CamForward) >= 0.25f;
+						}
+					}
+
+					const bool bIsNearOrMirror = (bChanged && bNearCam) || (bHit && (Hint.bMirror || bNearCam));
+					int32 Rank = 0;
+					if (bChanged && bNearCam)
+					{
+						Rank = 16 + int32(Hint.ChangedBounces) * 4 + (bHit ? (Hint.bMirror ? 3 : 2) : 0);
+					}
+					else if (bHit && (Hint.bMirror || bNearCam))
+					{
+						Rank = (Hint.bMirror ? 10 : 8) + (bChanged ? 2 : 0);
+					}
+					else if (bChanged)
+					{
+						Rank = 4 + (bHit ? 1 : 0);
+					}
+					else
+					{
+						Rank = 1;
+					}
+
+					const FCandidate Candidate{Pair.Key, Rec.LastLitFrame, Rank};
+					if (bIsNearOrMirror)
+					{
+						if (BestNear.Num() == NearHintBudget)
+						{
+							if (!Worse(BestNear.HeapTop(), Candidate))
+							{
+								continue;
+							}
+							BestNear.HeapPopDiscard(Worse, EAllowShrinking::No);
+						}
+						BestNear.HeapPush(Candidate, Worse);
+					}
+					else
+					{
+						if (BestFar.Num() == FarHintBudget)
+						{
+							if (!Worse(BestFar.HeapTop(), Candidate))
+							{
+								continue;
+							}
+							BestFar.HeapPopDiscard(Worse, EAllowShrinking::No);
+						}
+						BestFar.HeapPush(Candidate, Worse);
+					}
+				}
+				for (const FCandidate& Candidate : BestNear)
+				{
+					TryAddLightingBrick(Candidate.Key);
+				}
+				const int32 FarAllow = FMath::Min(BestFar.Num(), FMath::Max(0, NearHintBudget - BestNear.Num()));
+				for (int32 fi = 0; fi < FarAllow; ++fi)
+				{
+					TryAddLightingBrick(BestFar[fi].Key);
+				}
+				PriorityLit = BestNear.Num() + FarAllow;
+			}
+		}
+
 		const int32 RemainingBudget = MaxLightingBricks - Upload->BricksToLight.Num();
-		const int32 NearFrustumTarget = Upload->BricksToLight.Num() + FMath::Max(1, (RemainingBudget * 3) / 4);
-		const int32 MidFrustumTarget  = FMath::Min(MaxLightingBricks, NearFrustumTarget + FMath::Max(1, RemainingBudget / 6));
+		const int32 FrustumLimit = MaxLightingBricks - GlobalReserve;
+		const int32 NearFrustumTarget = FMath::Min(FrustumLimit, Upload->BricksToLight.Num() + FMath::Max(1, (RemainingBudget * 3) / 4));
+		const int32 MidFrustumTarget = FMath::Min(FrustumLimit, NearFrustumTarget + FMath::Max(1, RemainingBudget / 6));
 		const float BrickCellCm = GetBrickCellSizeCm();
 		const float NearSphereDistSq = 450.0f * 450.0f;
 		const float NearFrustumDistSq = 950.0f * 950.0f;
 		const float MidFrustumDistSq = 4000.0f * 4000.0f;
-
-		auto TryAddLightingBrick = [&](const FIntVector3& Key) -> bool
-		{
-			if (const FBrickRecord* Rec = BricksTable.Find(Key))
-			{
-				if (Rec->bAllocated && Rec->bVoxelized)
-				{
-					FBrickGIDispatchBrickGPU LitCmd;
-					LitCmd.BrickCoord = GlobalToLocalBrick(Key);
-					LitCmd.AtlasBiasPacked = uint32(Rec->AtlasBias.X) | (uint32(Rec->AtlasBias.Y) << 16);
-					LitCmd.TriStart = 0;
-					LitCmd.TriCount = 0;
-					LitCmd.PageTableStart = 0;
-					LitCmd.PageCount = uint32(Rec->PageList.Num());
-					Upload->BricksToLight.Add(LitCmd);
-					ScheduledLighting.Add(Key);
-					return true;
-				}
-			}
-			return false;
-		};
 
 		if (CamForward.SizeSquared() > 0.25f)
 		{
@@ -1735,6 +2251,32 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		}
 	}
 
+	Upload->HitMaxAllocationGen = NextAllocationGen;
+	if (bMeasureCpu)
+	{
+		const double ElapsedUs = FPlatformTime::ToSeconds64(FPlatformTime::Cycles64() - StartCycles) * 1.0e6;
+		UE_LOG(LogMobileBrickGI, Display, TEXT("[Pack7.Cpu] frame=%llu us=%.3f"), FrameCounter, ElapsedUs);
+	}
+	if (StaticLogReason)
+	{
+		UE_LOG(LogMobileBrickGI, Display, TEXT("AdaptiveLighting: static=%d frame=%llu (%s)"),
+			Upload->bSceneStatic ? 1 : 0, FrameCounter, StaticLogReason);
+	}
+	if (bPack7Stats)
+	{
+		int32 Directional = 0;
+		for (const FBrickGILightGPU& Light : Upload->Lights)
+		{
+			Directional += int32(Light.Color_Type.W == 0.0f);
+		}
+		UE_LOG(LogMobileBrickGI, Display, TEXT("[Pack7.StressGT] frame=%llu tracked=%d uploaded=%d directional=%d promoted=%d reused=%d rejected=%d staleSlot=%d scroll=%d entered=%d active=%d pending=%d reset=%llu"),
+			FrameCounter, Stress.Tracked, Upload->Lights.Num(), Directional, Stress.Promoted, Stress.Reused,
+			Stress.StaleSlots + int32(bStaleFeedback), Stress.StaleSlots, int32(Upload->Reprojection.bNeedsReprojection),
+			EnteredBricks, Upload->TotalActiveBricks, Upload->PendingCandidateBricks, ResetGeneration);
+		UE_LOG(LogMobileBrickGI, Display, TEXT("[Pack7.Schedule] frame=%llu mode=%d priority=%d feedback=%d stale=%d mirror=%d diffuse=%d changed=%d global=%d priorityLit=%d total=%d budget=%d maxAge=%llu"),
+			FrameCounter, FeedbackMode, int32(bLightPriority), int32(bGotFeedback), int32(bStaleFeedback), MirrorCandidates, DiffuseCandidates,
+			ChangedBricks, int32(bGlobalChange), PriorityLit, Upload->BricksToLight.Num(), MaxLightingBricks, MaxAge);
+	}
 	{
 		FScopeLock Lock(&UploadLock);
 		LatestUpload = Upload;

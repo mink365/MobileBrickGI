@@ -81,8 +81,37 @@ private:
 	FLinearColor SampleTextureAverageLinearColor(UTexture2D* Tex2D) const;
 	const FBrickGICachedMeshTriangles* GetOrCacheMeshTriangles(UStaticMesh* Mesh);
 	void GatherWorldTrianglesForBrick(const FIntVector3& GlobalBrick, TArray<FBrickGITriangleGPU>& OutTriangles);
-	void GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, FLinearColor& OutSkyColor) const;
+	struct FStressStats
+	{
+		int32 Tracked = 0;
+		int32 Promoted = 0;
+		int32 Reused = 0;
+		int32 StaleSlots = 0;
+	};
+	void GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, FLinearColor& OutSkyColor, bool bPreferDirectional, FStressStats* Stats) const;
 	void RecycleOutOfRangeBricks(TArray<FBrickGIClearBrickGPU>& OutClears);
+
+	// Indexed by atlas slot. Generation checks invalidate hints on reuse and re-voxelization.
+	struct FRelightHint
+	{
+		uint64 HitFrame = 0;
+		uint32 HitMaxGen = 0;
+		uint32 ChangedGen = 0;
+		uint32 OccupantGen = 0; // First allocation of this occupant, unchanged on in-place re-voxelization.
+		uint8  ChangedBounces = 0; // Spec 016: multi-bounce priority pulse (Direct + Bounce 1 + Bounce 2)
+		bool bMirror = false;
+	};
+	TArray<FRelightHint> RelightHints;
+	uint64 FeedbackStartFrame = 0;
+	uint64 LatestFeedbackFrame = 0;
+	uint64 LatestHitFrame = 0;
+	int32 LastFeedbackMode = 0;
+	bool bLastLightPriority = false;
+	bool bPendingLightChanges = false;
+	float LastSkyIntensity = 1.0f;
+	uint32 PriorityTick = 0;
+	int32 MarkChangedLights(const FBrickGIFrameUpload& Current, bool& bGlobal);
+	bool UpdateHitFeedback(int32 Mode, bool& bStale, FStressStats& Stats);
 
 	bool bInitializedOrigin = false;
 	bool bPendingFullReset = true;
@@ -131,6 +160,7 @@ private:
 	uint32 LastLightsHash = 0;
 	bool bHasLightsHash = false;
 	int32 ChangeHoldFrames = 0;
+	int32 LightChangeBurstFrames = 0;
 	bool bLastSceneStatic = false;
 	const TCHAR* LastChangeReason = TEXT("startup");
 

@@ -1,0 +1,17 @@
+#include "/Engine/Public/Platform.ush"
+
+Texture2D<float3> ResponseGI;
+RWStructuredBuffer<float> RWResponseSamples;
+int2 ResponseGISize;
+
+// One group, row-major cell centres on the Test scene's back wall above the sphere.
+// Indirect history is view-local linear irradiance before albedo and exposure.
+[numthreads(8, 8, 1)]
+void BrickGIResponseCS(uint3 ThreadId : SV_GroupThreadID, uint GroupIndex : SV_GroupIndex)
+{
+    float2 T = (float2(ThreadId.xy) + 0.5) * (1.0 / 8.0);
+    float2 UV = lerp(float2(0.41, 0.09), float2(0.59, 0.22), T);
+    int2 Pixel = min(int2(UV * float2(ResponseGISize)), ResponseGISize - 1);
+    float3 GI = ResponseGI.Load(int3(Pixel, 0));
+    RWResponseSamples[GroupIndex] = dot(GI, float3(0.2126, 0.7152, 0.0722));
+}
