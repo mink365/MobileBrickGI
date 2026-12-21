@@ -23,4 +23,6 @@ void AddBrickHwVoxelizationPass(
 	FRDGBufferRef TempBrickFacesBuf,
 	FRDGBufferRef TempBrickSolidMaskBuf,
 	bool bSkipEmptyWrites,
-	TArray<FIntVector3>* OutFallbackGlobalBricks = nullptr);
+	TArray<FIntVector3>* OutFallbackGlobalBricks = nullptr,
+	const TArray<uint32>* LargeProxyPrimIds = nullptr,
+	const TArray<uint64>* BrickBigProxyMasks = nullptr);

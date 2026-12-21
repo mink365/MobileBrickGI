@@ -126,4 +126,5 @@ struct FBrickRecord
 	bool bQueuedForInject = false;
 	bool bRemove = false;
 	uint64 LastLitFrame = 0;
+	uint64 AllocatedFrame = 0; // Spec 021 (Pack 14): Residency timestamp for LRU eviction hysteresis
 };

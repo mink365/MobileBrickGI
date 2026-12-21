@@ -280,7 +280,9 @@ void AddBrickHwVoxelizationPass(
 	FRDGBufferRef TempBrickFacesBuf,
 	FRDGBufferRef TempBrickSolidMaskBuf,
 	bool bSkipEmptyWrites,
-	TArray<FIntVector3>* OutFallbackGlobalBricks)
+	TArray<FIntVector3>* OutFallbackGlobalBricks,
+	const TArray<uint32>* LargeProxyPrimIds,
+	const TArray<uint64>* BrickBigProxyMasks)
 {
 	const uint32 NumDispatchBricks = uint32(DispatchBricks.Num());
 	if (!Scene || NumDispatchBricks == 0u)
@@ -312,6 +314,9 @@ void AddBrickHwVoxelizationPass(
 
 	const bool bDominantAxis       = (CVarBrickGIHwVoxDominantAxis.GetValueOnRenderThread() != 0);
 	const bool bFoliageTranslucency = (CVarBrickGIFoliageTranslucency.GetValueOnRenderThread() != 0);
+	const bool bPerBrickFilter     = (CVarBrickGIHwVoxPerBrickFilter.GetValueOnRenderThread() != 0)
+		&& LargeProxyPrimIds != nullptr && !LargeProxyPrimIds->IsEmpty()
+		&& BrickBigProxyMasks != nullptr && BrickBigProxyMasks->Num() == DispatchBricks.Num();
 
 	FBrickVoxelPassUniformParameters* UniformParams = GraphBuilder.AllocParameters<FBrickVoxelPassUniformParameters>();
 	UniformParams->NumDispatchBricks = NumDispatchBricks;
@@ -339,6 +344,14 @@ void AddBrickHwVoxelizationPass(
 		UnionBox += Box;
 	}
 
+	TArray<uint32> LocalLargeProxyIds;
+	TArray<uint64> LocalBrickBigMasks;
+	if (bPerBrickFilter)
+	{
+		LocalLargeProxyIds = *LargeProxyPrimIds;
+		LocalBrickBigMasks = *BrickBigProxyMasks;
+	}
+
 	const FVector3f PreViewTrans(ViewInfo.ViewMatrices.GetPreViewTranslation());
 	const FIntRect RasterRect(0, 0, RasterDim, RasterDim);
 	const FIntVector3 OriginGlobalBrick(
@@ -355,12 +368,31 @@ void AddBrickHwVoxelizationPass(
 		RDG_EVENT_NAME("HwVoxelize3AxisRaster"),
 		RasterRect,
 		ERDGPassFlags::Raster | ERDGPassFlags::NeverMerge,
-		[Scene, &ViewInfo, DispatchBricks, BrickBoxes = MoveTemp(BrickBoxes), UnionBox, WorldOriginCm, PreViewTrans, BrickSizeCm, VoxelSizeCm, bDominantAxis, OriginGlobalBrick, OutFallbackGlobalBricks](FDynamicPassMeshDrawListContext* DynamicMeshPassContext)
+		[Scene, &ViewInfo, DispatchBricks, BrickBoxes = MoveTemp(BrickBoxes), UnionBox, WorldOriginCm, PreViewTrans, BrickSizeCm, VoxelSizeCm, bDominantAxis, bPerBrickFilter, LocalLargeProxyIds = MoveTemp(LocalLargeProxyIds), LocalBrickBigMasks = MoveTemp(LocalBrickBigMasks), OriginGlobalBrick, OutFallbackGlobalBricks](FDynamicPassMeshDrawListContext* DynamicMeshPassContext)
 		{
 			FBrickHwVoxelMeshProcessor Processor(Scene, Scene->GetFeatureLevel(), &ViewInfo, DynamicMeshPassContext);
 
-			// Shortlist scene primitives intersecting the union of all dirty bricks
-			TArray<int32> CandidatePrimIndices;
+			// Spec 021 (Pack 14): Map tracked large-proxy FPrimitiveComponentId -> bit index [0..63] once per pass
+			TMap<uint32, int32> LargeProxyBitMap;
+			if (bPerBrickFilter)
+			{
+				LargeProxyBitMap.Reserve(LocalLargeProxyIds.Num());
+				for (int32 Bit = 0; Bit < LocalLargeProxyIds.Num() && Bit < BrickGIConstants::MaxLargeProxies; ++Bit)
+				{
+					LargeProxyBitMap.Add(LocalLargeProxyIds[Bit], Bit);
+				}
+			}
+
+			// Spec 021 (Pack 14): Pre-cache TargetLODIdx, AxisMask (incl. Landscape Z-only pruning), and BigProxyBitIndex ONCE!
+			struct FCandidatePrimEntry
+			{
+				int32 PrimIdx = 0;
+				int32 TargetLODIdx = 0;
+				uint32 AxisMask = 7u;
+				int32 BigProxyBitIndex = -1;
+			};
+
+			TArray<FCandidatePrimEntry> CandidatePrims;
 			const int32 NumPrims = Scene->Primitives.Num();
 			for (int32 PrimIdx = 0; PrimIdx < NumPrims; ++PrimIdx)
 			{
@@ -374,11 +406,13 @@ void AddBrickHwVoxelizationPass(
 				const FName VFName = (PrimInfo->StaticMeshes[0].VertexFactory && PrimInfo->StaticMeshes[0].VertexFactory->GetType())
 					? PrimInfo->StaticMeshes[0].VertexFactory->GetType()->GetFName()
 					: NAME_None;
-				const bool bIsLargeWorldProxy =
-					VFName == FName(TEXT("FInstancedStaticMeshVertexFactory")) ||
+				const bool bIsLandscapeVF =
 					VFName == FName(TEXT("FLandscapeVertexFactory")) ||
 					VFName == FName(TEXT("FLandscapeFixedGridVertexFactory")) ||
-					VFName == FName(TEXT("FLandscapeXYOffsetVertexFactory")) ||
+					VFName == FName(TEXT("FLandscapeXYOffsetVertexFactory"));
+				const bool bIsLargeWorldProxy =
+					bIsLandscapeVF ||
+					VFName == FName(TEXT("FInstancedStaticMeshVertexFactory")) ||
 					PrimInfo->Proxy->SupportsInstanceDataBuffer();
 				if (Bounds.BoxExtent.GetMax() > (bIsLargeWorldProxy ? 200000.0 : 20000.0))
 				{
@@ -392,55 +426,39 @@ void AddBrickHwVoxelizationPass(
 				{
 					continue;
 				}
-				CandidatePrimIndices.Add(PrimIdx);
-			}
 
-			for (int32 BrickIdx = 0; BrickIdx < DispatchBricks.Num(); ++BrickIdx)
-			{
-				const FBrickGIDispatchBrickGPU& Cmd = DispatchBricks[BrickIdx];
-				const FBox& BrickBox = BrickBoxes[BrickIdx];
-				const FVector3f BrickOriginTranslatedCm(
-					WorldOriginCm.X + float(Cmd.BrickCoord.X) * BrickSizeCm + PreViewTrans.X,
-					WorldOriginCm.Y + float(Cmd.BrickCoord.Y) * BrickSizeCm + PreViewTrans.Y,
-					WorldOriginCm.Z + float(Cmd.BrickCoord.Z) * BrickSizeCm + PreViewTrans.Z);
-				bool bBrickUsedFallback = false;
-
-				for (int32 PrimIdx : CandidatePrimIndices)
+				const FPrimitiveSceneProxy* Proxy = PrimInfo->Proxy;
+				const int32 FirstLODIdx = Proxy->GetCurrentFirstLODIdx_RenderThread();
+				int32 MaxAvailLOD = FirstLODIdx;
+				for (int32 MIdx = 0; MIdx < PrimInfo->StaticMeshes.Num(); ++MIdx)
 				{
-					const FBoxSphereBounds& Bounds = Scene->PrimitiveBounds[PrimIdx].BoxSphereBounds;
-					if (!Bounds.GetBox().Intersect(BrickBox))
+					const int32 BatchLOD = PrimInfo->StaticMeshRelevances[MIdx].GetLODIndex();
+					if (BatchLOD >= FirstLODIdx && BatchLOD > MaxAvailLOD)
 					{
-						continue;
+						MaxAvailLOD = BatchLOD;
 					}
+				}
+				const int32 DesiredLOD = FMath::Min(MaxAvailLOD, FirstLODIdx + 2);
+				int32 TargetLODIdx = FirstLODIdx;
+				for (int32 MIdx = 0; MIdx < PrimInfo->StaticMeshes.Num(); ++MIdx)
+				{
+					const int32 BatchLOD = PrimInfo->StaticMeshRelevances[MIdx].GetLODIndex();
+					if (BatchLOD >= FirstLODIdx && BatchLOD <= DesiredLOD && BatchLOD > TargetLODIdx)
+					{
+						TargetLODIdx = BatchLOD;
+					}
+				}
 
-					const FPrimitiveSceneInfo* PrimInfo = Scene->Primitives[PrimIdx];
-					const FPrimitiveSceneProxy* Proxy = PrimInfo->Proxy;
-					const int32 FirstLODIdx = Proxy->GetCurrentFirstLODIdx_RenderThread();
-					// Spec 008: Voxelizer RT is 16x16! Pick coarse available LOD (+2 when present) to cut
-					// vertex shading & FS atomic contention by 70-90% with identical 25-50cm voxel silhouettes.
-					int32 MaxAvailLOD = FirstLODIdx;
-					for (int32 MIdx = 0; MIdx < PrimInfo->StaticMeshes.Num(); ++MIdx)
+				// Spec 016 + 021: Flat-AABB + Landscape Z-axis pruning (-67% redundant orthogonal draws!)
+				uint32 AxisMask = 7u;
+				if (bDominantAxis)
+				{
+					if (bIsLandscapeVF)
 					{
-						const int32 BatchLOD = PrimInfo->StaticMeshRelevances[MIdx].GetLODIndex();
-						if (BatchLOD >= FirstLODIdx && BatchLOD > MaxAvailLOD)
-						{
-							MaxAvailLOD = BatchLOD;
-						}
+						// Heightfield terrain is predominantly Z-facing -> Z-axis projection captures continuous ground surface at 1/3 draw cost!
+						AxisMask = 4u;
 					}
-					const int32 DesiredLOD = FMath::Min(MaxAvailLOD, FirstLODIdx + 2);
-					int32 TargetLODIdx = FirstLODIdx;
-					for (int32 MIdx = 0; MIdx < PrimInfo->StaticMeshes.Num(); ++MIdx)
-					{
-						const int32 BatchLOD = PrimInfo->StaticMeshRelevances[MIdx].GetLODIndex();
-						if (BatchLOD >= FirstLODIdx && BatchLOD <= DesiredLOD && BatchLOD > TargetLODIdx)
-						{
-							TargetLODIdx = BatchLOD;
-						}
-					}
-
-					// Spec 016: CPU Flat-AABB Axis Pruning — thin floors/ceilings/walls skip 2 redundant orthogonal axes (-67% draws)!
-					uint32 AxisMask = 7u;
-					if (bDominantAxis)
+					else
 					{
 						const FVector Ext = Bounds.BoxExtent;
 						const double ThinThresh = double(VoxelSizeCm) * 0.25;
@@ -448,11 +466,57 @@ void AddBrickHwVoxelizationPass(
 						else if (Ext.Y < ThinThresh && Ext.Y < 0.08 * FMath::Min(Ext.X, Ext.Z)) { AxisMask = 2u; }
 						else if (Ext.Z < ThinThresh && Ext.Z < 0.08 * FMath::Min(Ext.X, Ext.Y)) { AxisMask = 4u; }
 					}
+				}
+
+				int32 BigBit = -1;
+				if (bPerBrickFilter && bIsLargeWorldProxy)
+				{
+					if (const int32* FoundBit = LargeProxyBitMap.Find(PrimInfo->PrimitiveComponentId.PrimIDValue))
+					{
+						BigBit = *FoundBit;
+					}
+				}
+
+				FCandidatePrimEntry Entry;
+				Entry.PrimIdx = PrimIdx;
+				Entry.TargetLODIdx = TargetLODIdx;
+				Entry.AxisMask = AxisMask;
+				Entry.BigProxyBitIndex = BigBit;
+				CandidatePrims.Add(Entry);
+			}
+
+			for (int32 BrickIdx = 0; BrickIdx < DispatchBricks.Num(); ++BrickIdx)
+			{
+				const FBrickGIDispatchBrickGPU& Cmd = DispatchBricks[BrickIdx];
+				const FBox& BrickBox = BrickBoxes[BrickIdx];
+				const uint64 BrickBigMask = bPerBrickFilter ? LocalBrickBigMasks[BrickIdx] : ~0ull;
+				const FVector3f BrickOriginTranslatedCm(
+					WorldOriginCm.X + float(Cmd.BrickCoord.X) * BrickSizeCm + PreViewTrans.X,
+					WorldOriginCm.Y + float(Cmd.BrickCoord.Y) * BrickSizeCm + PreViewTrans.Y,
+					WorldOriginCm.Z + float(Cmd.BrickCoord.Z) * BrickSizeCm + PreViewTrans.Z);
+				bool bBrickUsedFallback = false;
+
+				for (const FCandidatePrimEntry& Entry : CandidatePrims)
+				{
+					// Spec 021 (Pack 14): O(1) exact GameThread CSR / HeightBand filter skips non-intersecting HISM/ISM & Landscape quadrants!
+					if (Entry.BigProxyBitIndex >= 0 && (BrickBigMask & (1ull << uint32(Entry.BigProxyBitIndex))) == 0ull)
+					{
+						continue;
+					}
+
+					const FBoxSphereBounds& Bounds = Scene->PrimitiveBounds[Entry.PrimIdx].BoxSphereBounds;
+					if (!Bounds.GetBox().Intersect(BrickBox))
+					{
+						continue;
+					}
+
+					const FPrimitiveSceneInfo* PrimInfo = Scene->Primitives[Entry.PrimIdx];
+					const FPrimitiveSceneProxy* Proxy = PrimInfo->Proxy;
 
 					for (int32 MeshIdx = 0; MeshIdx < PrimInfo->StaticMeshes.Num(); ++MeshIdx)
 					{
 						const FStaticMeshBatchRelevance& Rel = PrimInfo->StaticMeshRelevances[MeshIdx];
-						if (Rel.GetLODIndex() != TargetLODIdx)
+						if (Rel.GetLODIndex() != Entry.TargetLODIdx)
 						{
 							continue;
 						}
@@ -460,7 +524,7 @@ void AddBrickHwVoxelizationPass(
 						// Submit active orthogonal axes (X, Y, Z) with zero Geometry Shader!
 						for (uint32 Axis = 0u; Axis < 3u; ++Axis)
 						{
-							if ((AxisMask & (1u << Axis)) == 0u)
+							if ((Entry.AxisMask & (1u << Axis)) == 0u)
 							{
 								continue;
 							}

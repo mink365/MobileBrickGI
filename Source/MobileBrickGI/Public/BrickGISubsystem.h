@@ -8,6 +8,7 @@
 
 class UStaticMesh;
 class UStaticMeshComponent;
+class USkeletalMeshComponent;
 class ULightComponentBase;
 class UTexture2D;
 
@@ -47,6 +48,15 @@ struct FBrickGIPrimitiveState
 	FVector2f GridInvCellXY = FVector2f::ZeroVector;
 	TArray<int32> SpatialCellHeads;   // Size = SpatialGridDim * SpatialGridDim + 1
 	TArray<int32> SpatialCellIndices; // Flat instance indices referenced by each XY cell
+};
+
+// Spec 021 (Pack 14): Cached 16x16 terrain height grid per ULandscapeComponent (eliminates runtime physics LineTraces!)
+struct FBrickGILandscapeHeightCache
+{
+	static constexpr int32 GridDim = 16;
+	FBox WorldBounds = FBox(ForceInit);
+	TArray<float> HeightsZ; // GridDim * GridDim sampled Z (FLT_MAX = unhit)
+	bool bHasValidHits = false;
 };
 
 /**
@@ -120,8 +130,12 @@ private:
 	};
 	void GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, FLinearColor& OutSkyColor, bool bPreferDirectional, FStressStats* Stats) const;
 	void RecycleOutOfRangeBricks(TArray<FBrickGIClearBrickGPU>& OutClears);
+	bool EvictFurthestFarBricks(int32 NeededBrickSlots, int32 NeededPageSlots, float NewBrickScore, const FVector3f& CamPos, const FVector3f& CamForward, TArray<FBrickGIClearBrickGPU>& OutClears, bool bForceForNear);
 	static void BuildInstancedSpatialCache(UStaticMeshComponent* Comp, FBrickGIPrimitiveState& OutState);
 	static bool DoesInstancedStateIntersectBox(const FBrickGIPrimitiveState& State, const FBox& QueryBox, int32& OutOverlapCount);
+	static void BuildLandscapeHeightCache(UWorld* World, UPrimitiveComponent* LandComp, const FBox& LandBounds, FBrickGILandscapeHeightCache& OutCache);
+	static bool DoesLandscapeCacheIntersectBox(const FBrickGILandscapeHeightCache& Cache, const FBox& QueryBox, float PadZCm);
+	void GatherNearbyShadowCapsules(const FVector3f& CamPos, TArray<FVector4f>& OutCapsules) const;
 
 	// Indexed by atlas slot. Generation checks invalidate hints on reuse and re-voxelization.
 	struct FRelightHint
@@ -173,8 +187,9 @@ private:
 
 	// Tracked scene primitives for incremental dynamic dirty detection (Spec 008: split Static vs Movable + cached Lights)
 	TMap<TWeakObjectPtr<UStaticMeshComponent>, FBrickGIPrimitiveState> TrackedPrimitives;
-	TMap<TWeakObjectPtr<UPrimitiveComponent>, FBox> TrackedLandscapeComps;
+	TMap<TWeakObjectPtr<UPrimitiveComponent>, FBrickGILandscapeHeightCache> TrackedLandscapeComps;
 	TArray<TWeakObjectPtr<UStaticMeshComponent>> MovablePrimitives;
+	TArray<TWeakObjectPtr<USkeletalMeshComponent>> TrackedSkeletalComps;
 	TArray<TWeakObjectPtr<ULightComponentBase>> TrackedLights;
 	TArray<FBox> PendingEmissiveDirtyBounds;
 
@@ -218,6 +233,11 @@ private:
 	FVector4f LightChangeBurstSphere = FVector4f::Zero();
 	bool bLastSceneStatic = false;
 	const TCHAR* LastChangeReason = TEXT("startup");
+
+	// Spec 021 (Pack 14): O(1)-bounded strided LRU eviction cursor & stationary cooldown
+	int32 EvictScanCursor = 0;
+	uint64 LastFailedFarEvictFrame = 0;
+	FVector3f LastFailedFarEvictCamPos = FVector3f(FLT_MAX, FLT_MAX, FLT_MAX);
 
 	mutable FCriticalSection UploadLock;
 	TSharedPtr<FBrickGIFrameUpload> LatestUpload;

@@ -37,6 +37,10 @@ namespace BrickGIConstants
 	static constexpr int32 ScreenProbeTileSize = 16; // 16x16 pixels per Screen Probe (shift >> 4)
 	static constexpr int32 ScreenProbeTileShift = 4;
 	static constexpr int32 ScreenProbeOctDim = 8;    // 8x8 = 64 directions per Screen Probe
+
+	// Spec 021 (Pack 14): Per-brick HwVox large-proxy bitmask & analytical NPC capsule indirect shadows
+	static constexpr int32 MaxLargeProxies = 64;
+	static constexpr int32 MaxShadowCapsules = 32;
 }
 
 // GPU-aligned structs (match BrickGICommon.ush byte-for-byte)
@@ -196,6 +200,14 @@ struct FBrickGIFrameUpload
 	TArray<uint32> NearBrickPageTable;
 	TArray<FBrickGIDispatchBrickGPU> NearBricksToLight;
 	int32 TotalActiveNearBricks = 0;
+
+	// Spec 021 (Pack 14): Per-brick 64-bit large-proxy mask (HISM/ISM + Landscape) for HwVoxelize3AxisRaster
+	TArray<uint32> LargeProxyPrimIds;
+	TArray<uint64> FarBrickBigProxyMasks;
+	TArray<uint64> NearBrickBigProxyMasks;
+
+	// Spec 021 (Pack 14): Up to 32 nearby NPC/character capsules (2 x FVector4f each: [P0.xyz, R], [P1.xyz, Opacity]) in World Space (cm)
+	TArray<FVector4f> ShadowCapsules;
 };
 
 // Console variables exposed to runtime & benchmark commands
@@ -260,3 +272,8 @@ extern TAutoConsoleVariable<int32> CVarBrickGIAsyncComputeLighting;
 extern TAutoConsoleVariable<int32> CVarBrickGITranslucencyVolumeGI;
 extern TAutoConsoleVariable<float> CVarBrickGITranslucencyVolumeExtentCm;
 extern TAutoConsoleVariable<int32> CVarBrickGICascadeNear;
+extern TAutoConsoleVariable<int32> CVarBrickGILRUEviction;
+extern TAutoConsoleVariable<int32> CVarBrickGICascadeNearReserve;
+extern TAutoConsoleVariable<int32> CVarBrickGIHwVoxPerBrickFilter;
+extern TAutoConsoleVariable<int32> CVarBrickGICapsuleShadows;
+extern TAutoConsoleVariable<float> CVarBrickGICapsuleShadowStrength;

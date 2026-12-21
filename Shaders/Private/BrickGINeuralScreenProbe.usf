@@ -137,6 +137,9 @@ float    IndirectIntensity;
 float    TemporalAlpha;
 float    ShortRangeAORadius;
 float    ShortRangeAOIntensity;
+uint     NumShadowCapsules;
+float    CapsuleShadowStrength;
+float4   CapsuleShadowData[64];
 float    SpecularMaxRoughness;
 float    NeuralMirrorMaxRoughness;
 float    SpecularSkyScale;
@@ -1451,6 +1454,59 @@ void NeuralKPCNFilterAndMipmapCS(
 	}
 }
 
+// Spec 021 (Pack 14): Analytical cone-capsule indirect shadowing for up to 32 nearby NPCs/characters.
+// Evaluates in camera-relative space along BentNormal with smooth self-shadow fade (0 extra SRVs).
+bhalf ComputeBrickGICapsuleIndirectOcclusion(float3 RelPos, float3 BentNormal, float Strength)
+{
+	if (NumShadowCapsules == 0u || Strength <= 0.001)
+	{
+		return bhalf(1.0);
+	}
+	uint Count = min(NumShadowCapsules, 32u);
+	float Vis = 1.0;
+	[loop]
+	for (uint i = 0u; i < Count; ++i)
+	{
+		float4 C0 = CapsuleShadowData[i * 2u];
+		float4 C1 = CapsuleShadowData[i * 2u + 1u];
+		float3 P0 = C0.xyz;
+		float3 P1 = C1.xyz;
+		float  R  = C0.w;
+		float  Op = C1.w;
+
+		float3 Seg   = P1 - P0;
+		float  SegSq = max(dot(Seg, Seg), 1e-4);
+		float  t     = saturate(dot(RelPos - P0, Seg) * rcp(SegSq));
+		float3 Q     = P0 + Seg * t;
+		float3 ToCap = Q - RelPos;
+		float  DistSq = dot(ToCap, ToCap);
+		float  MaxRange = R * 9.0 + 180.0;
+		if (DistSq > MaxRange * MaxRange)
+		{
+			continue;
+		}
+
+		float Dist = sqrt(max(DistSq, 1e-4));
+		// Smooth self-shadow guard: pixels inside/on the NPC's own capsule fade cleanly to 0 occlusion!
+		float SelfFade = smoothstep(R * 0.90, R * 1.15, Dist);
+		if (SelfFade <= 0.001)
+		{
+			continue;
+		}
+
+		float3 Dir = ToCap * rcp(Dist);
+		float  CosTheta = dot(BentNormal, Dir);
+		if (CosTheta > -0.25)
+		{
+			float SinAlphaSq = saturate((R * R) * rcp(max(DistSq, R * R)));
+			float Facing     = saturate((CosTheta + 0.25) * 0.80);
+			float Occ        = saturate(SinAlphaSq * Facing * 1.45) * Op * SelfFade;
+			Vis *= (1.0 - Occ * Strength);
+		}
+	}
+	return bhalf(clamp(Vis, 0.18, 1.0));
+}
+
 // ============================================================================
 // Pass 5: IntegrateNeuralScreenProbesCS (2-3 UAVs <= ES3_1 8-UAV limit)
 // 3x3 LDS probe preload (-28.4x DRAM!) -> blends single 17D Neural Latent per pixel
@@ -1637,15 +1693,18 @@ void IntegrateNeuralScreenProbesCS(
 				ClipToCamRelWorld, ViewRectMinSize, PixelToNDCScaleBias, FrameIndex,
 				ShortRangeAORadius, ShortRangeAOIntensity, ShortAO, EvalNormH);
 #endif
+			// Spec 021 (Pack 14): Analytical NPC/character capsule indirect soft shadowing along BentNormal
+			bhalf  CapsuleOcc   = ComputeBrickGICapsuleIndirectOcclusion(RelPos, float3(EvalNormH), CapsuleShadowStrength);
+			bhalf  CombinedAO   = ShortAO * CapsuleOcc;
 			// Exact Model C 17D Neural Diffuse (evaluated once per probe in Pass 3) + 1st-order directional Bent Normal modulation
 			// + Spec 018 Multi-Bounce Colored AO!
 			bhalf  DirBend      = clamp(bhalf(1.0) + dot(BlendedDir, EvalNormH - BlendedPNorm), bhalf(0.35), bhalf(1.85));
 #if BRICKGI_SHORT_RANGE_AO
 			bhalf3 PxAlbedo     = (HasGBufferC != 0u) ? bhalf3(GBufferCTex.Load(int3(PixelPos, 0)).rgb) : bhalf3(0.5, 0.5, 0.5);
-			bhalf3 ColoredAO    = BrickGIMultiBounceAO(ShortAO, PxAlbedo);
+			bhalf3 ColoredAO    = BrickGIMultiBounceAO(CombinedAO, PxAlbedo);
 			CurGI               = BaseDiffIrr * DirBend * ColoredAO * bhalf(IndirectIntensity);
 #else
-			CurGI               = BaseDiffIrr * DirBend * ShortAO * bhalf(IndirectIntensity);
+			CurGI               = BaseDiffIrr * DirBend * CombinedAO * bhalf(IndirectIntensity);
 #endif
 			ProbeTempDelta      = AccDiff.a * InvW;
 
@@ -1681,13 +1740,13 @@ void IntegrateNeuralScreenProbesCS(
 				float3 R        = reflect(-V, SpecNorm);
 				float  Bend     = PixelRoughness * PixelRoughness * 0.25;
 				float3 R_eff    = normalize(lerp(R, SpecNorm, Bend));
-				bhalf  SpecOcc  = BrickGISpecularOcclusion(saturate(dot(WorldNormH, bhalf3(V))), ShortAO, bhalf(PixelRoughness));
+				bhalf  SpecOcc  = min(BrickGISpecularOcclusion(saturate(dot(WorldNormH, bhalf3(V))), ShortAO, bhalf(PixelRoughness)), CapsuleOcc);
 				CurSpec         = EvalNeuralLatentRadiance(AccL, bhalf3(SpecNorm), bhalf3(R_eff), bhalf(clamp(PixelRoughness, 0.05, 0.95)), false) * SpecOcc;
 #else
 				float3 R        = reflect(-V, WorldNorm);
 				float  Bend     = PixelRoughness * PixelRoughness * 0.25;
 				float3 R_eff    = normalize(lerp(R, WorldNorm, Bend));
-				CurSpec         = EvalNeuralLatentRadiance(AccL, WorldNormH, bhalf3(R_eff), bhalf(clamp(PixelRoughness, 0.05, 0.95)), false);
+				CurSpec         = EvalNeuralLatentRadiance(AccL, WorldNormH, bhalf3(R_eff), bhalf(clamp(PixelRoughness, 0.05, 0.95)), false) * CapsuleOcc;
 #endif
 			}
 #endif

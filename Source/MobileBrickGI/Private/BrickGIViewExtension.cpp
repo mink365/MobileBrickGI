@@ -1027,7 +1027,9 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 					TempFacesA,
 					TempBrickSolidMaskBuf,
 					bUseTempSolidMask,
-					&FallbackGlobalBricks);
+					&FallbackGlobalBricks,
+					&Mut->LargeProxyPrimIds,
+					&Mut->FarBrickBigProxyMasks);
 				if (ViewWorld && !FallbackGlobalBricks.IsEmpty())
 				{
 					FScopeLock Lock(&DataLock);
@@ -1217,7 +1219,8 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				AddBrickHwVoxelizationPass(
 					GraphBuilder, RenderScene, ViewInfo,
 					Mut->NearBricksToVoxelize, Mut->NearWorldOriginCm, Mut->NearVoxelSizeCm,
-					NearTempA, NearSolidMask, false, nullptr);
+					NearTempA, NearSolidMask, false, nullptr,
+					&Mut->LargeProxyPrimIds, &Mut->NearBrickBigProxyMasks);
 
 				{
 					auto* Params = GraphBuilder.AllocParameters<FBrickFixHolesCS::FParameters>();
@@ -2338,6 +2341,23 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				Params->FrameIndex = ViewFrameIdx;
 				Params->ShortRangeAORadius = FMath::Clamp(CVarBrickGIShortRangeAORadius.GetValueOnRenderThread(), 10.0f, 300.0f);
 				Params->ShortRangeAOIntensity = FMath::Clamp(CVarBrickGIShortRangeAOIntensity.GetValueOnRenderThread(), 0.0f, 2.0f);
+				// Spec 021 (Pack 14): Analytical NPC capsule indirect shadows (camera-relative space, 0 extra SRVs)
+				const bool bUseCapsules = (CVarBrickGICapsuleShadows.GetValueOnRenderThread() != 0) && Upload && !Upload->ShadowCapsules.IsEmpty();
+				const uint32 NumCapsules = bUseCapsules ? FMath::Min<uint32>(uint32(Upload->ShadowCapsules.Num() / 2), uint32(BrickGIConstants::MaxShadowCapsules)) : 0u;
+				Params->NumShadowCapsules = NumCapsules;
+				Params->CapsuleShadowStrength = bUseCapsules ? FMath::Clamp(CVarBrickGICapsuleShadowStrength.GetValueOnRenderThread(), 0.0f, 1.5f) : 0.0f;
+				const FVector3f CamOriginWorld(ViewInfo.ViewMatrices.GetViewOrigin());
+				for (uint32 c = 0u; c < NumCapsules; ++c)
+				{
+					const FVector4f& W0 = Upload->ShadowCapsules[c * 2u];
+					const FVector4f& W1 = Upload->ShadowCapsules[c * 2u + 1u];
+					Params->CapsuleShadowData[c * 2u]      = FVector4f(W0.X - CamOriginWorld.X, W0.Y - CamOriginWorld.Y, W0.Z - CamOriginWorld.Z, W0.W);
+					Params->CapsuleShadowData[c * 2u + 1u] = FVector4f(W1.X - CamOriginWorld.X, W1.Y - CamOriginWorld.Y, W1.Z - CamOriginWorld.Z, W1.W);
+				}
+				for (uint32 c = NumCapsules * 2u; c < 64u; ++c)
+				{
+					Params->CapsuleShadowData[c] = FVector4f::Zero();
+				}
 				FIntegrateNeuralScreenProbesCS::FPermutationDomain Perm;
 				Perm.Set<FIntegrateNeuralScreenProbesCS::FNormalDecodeModeDim>(FMath::Clamp<int32>(int32(NormalDecodeMode), 0, 2));
 				Perm.Set<FIntegrateNeuralScreenProbesCS::FUseSpecularGIDim>(bUseNeuralSpecular);
