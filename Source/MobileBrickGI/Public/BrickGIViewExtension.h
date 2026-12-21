@@ -76,6 +76,8 @@ struct FBrickGIPoolRDGTextures
 {
 	FRDGBufferRef  BrickGroupBitMask = nullptr;
 	FRDGTextureRef BrickTexture = nullptr;
+	FRDGBufferRef  NearBrickGroupBitMask = nullptr;
+	FRDGTextureRef NearBrickTexture = nullptr;
 	FRDGTextureRef BrickBitMask = nullptr;
 	FRDGTextureRef BrickVoxelBitMask = nullptr;
 	FRDGTextureRef BrickOpacityAtlas = nullptr;
@@ -100,6 +102,8 @@ struct FBrickGIGPUPool
 	// 9 Core BrickGI Textures/Buffers (SIGGRAPH 2024 p.32 + Pack 3 optimizations)
 	TRefCountPtr<FRDGPooledBuffer>    BrickGroupBitMask;        // 64 KB ByteAddressBuffer (32x32x8 x uint64 -> single Load2!)
 	TRefCountPtr<IPooledRenderTarget> BrickTexture;             // 128x128x32 R16_UINT       (1 MB)
+	TRefCountPtr<FRDGPooledBuffer>    NearBrickGroupBitMask;    // Spec 019: 2 KB (8x8x4 x uint64) when CascadeNear=1 (8B dummy when 0)
+	TRefCountPtr<IPooledRenderTarget> NearBrickTexture;         // Spec 019: 32 KB (32x32x16 R16_UINT) when CascadeNear=1 (1x1x1 dummy when 0)
 	TRefCountPtr<IPooledRenderTarget> BrickBitMask;             // 64x128    R32_UINT        (32 KB, legacy A/B)
 	TRefCountPtr<IPooledRenderTarget> BrickVoxelBitMask;        // 512x64    R32G32_UINT     (256 KB - VoxelRT 4x4x4 leaf masks)
 	TRefCountPtr<IPooledRenderTarget> BrickOpacityAtlas;        // 512x512x8 R8              (2 MB - legacy baseline A/B)
@@ -122,6 +126,7 @@ struct FBrickGIGPUPool
 	FBrickGIMemoryStats MemoryStats;
 	bool bInitialized = false;
 	bool bHasLegacyHDDA = false;
+	bool bHasNearCascade = false;
 	int32 LastPoolPreset = 0;
 
 	void ReleaseAllHistories(uint64 ActiveGraphId = 0)
@@ -148,6 +153,8 @@ struct FBrickGIGPUPool
 	{
 		BrickGroupBitMask.SafeRelease();
 		BrickTexture.SafeRelease();
+		NearBrickGroupBitMask.SafeRelease();
+		NearBrickTexture.SafeRelease();
 		BrickBitMask.SafeRelease();
 		BrickVoxelBitMask.SafeRelease();
 		BrickOpacityAtlas.SafeRelease();
@@ -283,7 +290,7 @@ private:
 		FRDGTextureRef GBufferCTex,
 		uint32 NormalDecodeMode);
 
-	FBrickGIPoolRDGTextures AcquirePoolTextures(FRDGBuilder& GraphBuilder, bool bForceClear, bool bNeedLegacyHDDA, int32 PoolPreset);
+	FBrickGIPoolRDGTextures AcquirePoolTextures(FRDGBuilder& GraphBuilder, bool bForceClear, bool bNeedLegacyHDDA, int32 PoolPreset, bool bNeedNearCascade);
 
 	struct FPageCursorReadbackSlot
 	{

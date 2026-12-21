@@ -690,3 +690,281 @@ bool TraceBrickHDDA_AnyHit(
 	return false;
 #endif
 }
+
+// ============================================================================
+// Spec 019 (Pack 12): 2-Level Clipmap Cascaded HDDA
+// Traces Cascade 0 (Near 32x32x16 bricks at 0.5x VoxelSizeCm = 25cm default)
+// first when ray starts inside Near bounds, then seamlessly hands off to
+// Cascade 1 (Far 128x128x32 bricks = 512m+ reach) upon exiting Cascade 0!
+// ============================================================================
+FBrickGIHit TraceBrickHDDA_Near(
+	float3 WorldOriginRayCm,
+	float3 RayDir,
+	float  MaxDistCm,
+	float3 NearBoxOriginCm,
+	float  NearVoxelSizeCm,
+	uint   MaxSteps,
+	ByteAddressBuffer NearGroupBitMaskBuf,
+	Texture3D<uint>   NearBrickTextureTex,
+	Texture2D<uint2>  BrickVoxelBitMaskTex,
+	Texture3D<uint>   BrickMappingAtlasTex,
+	Texture2D<uint>   BrickPageTableTex,
+	out float OutExitDistCm)
+{
+	FBrickGIHit Result;
+#if defined(BRICKGI_HIT_FEEDBACK) && BRICKGI_HIT_FEEDBACK
+	Result.AtlasSlot = 0u;
+#endif
+	Result.bHit         = false;
+	Result.HitDistCm    = MaxDistCm;
+	Result.VisFaceTexel = uint2(0, 0);
+	Result.HitFaceIdx   = 0u;
+	Result.VoxelCoord   = uint3(0, 0, 0);
+	Result.StepCount    = 0u;
+	OutExitDistCm       = 0.0;
+
+	const float3 NearVoxelDim = float3(
+		float(NEAR_BRICKS_XY * BRICK_VOXEL_DIM),
+		float(NEAR_BRICKS_XY * BRICK_VOXEL_DIM),
+		float(NEAR_BRICKS_Z  * BRICK_VOXEL_DIM));
+
+	float InvNearVoxel = rcp(max(NearVoxelSizeCm, 1.0));
+	float3 OriginV = (WorldOriginRayCm - NearBoxOriginCm) * InvNearVoxel;
+	// Only enter Cascade 0 when ray originates strictly inside the near clipmap volume
+	if (any(OriginV < 0.5) || any(OriginV >= NearVoxelDim - 0.5))
+	{
+		return Result;
+	}
+
+	RayDir = float3(
+		abs(RayDir.x) >= 1e-6 ? RayDir.x : 0.0,
+		abs(RayDir.y) >= 1e-6 ? RayDir.y : 0.0,
+		abs(RayDir.z) >= 1e-6 ? RayDir.z : 0.0);
+	float3 InvDir = float3(
+		RayDir.x != 0.0 ? rcp(RayDir.x) : 1e12,
+		RayDir.y != 0.0 ? rcp(RayDir.y) : 1e12,
+		RayDir.z != 0.0 ? rcp(RayDir.z) : 1e12);
+
+	float3 t0 = (0.0 - OriginV) * InvDir;
+	float3 t1 = (NearVoxelDim - OriginV) * InvDir;
+	float3 tMax3 = max(t0, t1);
+	float  tExit = min(MaxDistCm * InvNearVoxel, min(tMax3.x, min(tMax3.y, tMax3.z)));
+	if (tExit <= 0.01)
+	{
+		return Result;
+	}
+
+	uint3 StepPos = uint3(RayDir.x >= 0.0 ? 1u : 0u, RayDir.y >= 0.0 ? 1u : 0u, RayDir.z >= 0.0 ? 1u : 0u);
+	float T = 0.002;
+	uint LastStepAxis = (abs(RayDir.x) >= abs(RayDir.y) && abs(RayDir.x) >= abs(RayDir.z)) ? 0u :
+	                    (abs(RayDir.y) >= abs(RayDir.z) ? 1u : 2u);
+
+	uint  CachedSubKey      = 0xFFFFFFFFu;
+	uint  CachedAtlasPacked = INVALID_ATLAS_BIAS;
+	uint2 CachedSubMask     = uint2(0u, 0u);
+	bool  bHitVoxel         = false;
+	uint3 HitVoxelU         = uint3(0u, 0u, 0u);
+
+	uint Step = 0u;
+	[loop]
+	for (; Step < MaxSteps && T < tExit; ++Step)
+	{
+		float3 P = OriginV + RayDir * T;
+		if (any(P < 0.0) || any(P >= NearVoxelDim))
+		{
+			break;
+		}
+		uint3 VoxelU      = uint3(P);
+		uint3 CurSubWorld = VoxelU >> 2u;
+		uint  CurSubKey   = CurSubWorld.x | (CurSubWorld.y << 8u) | (CurSubWorld.z << 16u);
+		uint  StepShift   = 0u;
+		bool  bTestSub    = true;
+
+		if (CurSubKey != CachedSubKey)
+		{
+			bTestSub = false;
+			uint AtlasPacked = CachedAtlasPacked;
+			bool bHaveBrick  = (((CurSubKey ^ CachedSubKey) & 0xFFFEFEFEu) == 0u);
+			if (!bHaveBrick)
+			{
+				uint3 GroupCoord = VoxelU >> 5u;
+				uint  GroupOff   = (GroupCoord.x + (GroupCoord.y << 3u) + (GroupCoord.z << 6u)) << 3u;
+				uint2 GroupMask  = NearGroupBitMaskBuf.Load2(GroupOff);
+				if (!AnyBit64(GroupMask))
+				{
+					StepShift = 5u;
+				}
+				else
+				{
+					uint3 BrickCoord = VoxelU >> 3u;
+					uint3 InGroup    = BrickCoord & 3u;
+					if (!TestBit64(GroupMask, InGroup.x + (InGroup.y << 2u) + (InGroup.z << 4u)))
+					{
+						StepShift = 3u;
+					}
+					else
+					{
+						AtlasPacked = NearBrickTextureTex.Load(int4(BrickCoord, 0));
+						if (AtlasPacked == INVALID_ATLAS_BIAS)
+						{
+							StepShift = 3u;
+						}
+						else
+						{
+							bHaveBrick = true;
+						}
+					}
+				}
+			}
+			if (bHaveBrick)
+			{
+				uint2 AtlasBias = uint2(AtlasPacked & 0x3Fu, (AtlasPacked >> 6u) & 0x3Fu);
+				uint3 SubCoord  = CurSubWorld & 1u;
+				uint  SubIdx    = SubCoord.x + (SubCoord.y << 1u) + (SubCoord.z << 2u);
+				uint2 SubMask   = LoadSubBlockMask(BrickVoxelBitMaskTex, AtlasBias, SubIdx);
+				if (!AnyBit64(SubMask))
+				{
+					StepShift = 2u;
+				}
+				else
+				{
+					CachedSubKey      = CurSubKey;
+					CachedAtlasPacked = AtlasPacked;
+					CachedSubMask     = SubMask;
+					bTestSub          = true;
+				}
+			}
+		}
+
+		if (bTestSub)
+		{
+			uint3 InSub    = VoxelU & 3u;
+			uint  HalfMask = (InSub.z >= 2u) ? CachedSubMask.y : CachedSubMask.x;
+			uint  OctShift = (InSub.x & 2u) + ((InSub.y & 2u) << 2u);
+			if ((HalfMask & (0x00330033u << OctShift)) == 0u)
+			{
+				StepShift = 1u;
+			}
+			else
+			{
+				uint HalfBit = InSub.x + (InSub.y << 2u) + ((InSub.z & 1u) << 4u);
+				if ((HalfMask & (1u << HalfBit)) != 0u)
+				{
+					bHitVoxel = true;
+					HitVoxelU = VoxelU;
+					break;
+				}
+				StepShift = 0u;
+			}
+		}
+
+		AdvanceHDDACellShift(VoxelU, OriginV, InvDir, StepPos, StepShift, T, LastStepAxis);
+	}
+
+	OutExitDistCm    = min(T, tExit) * NearVoxelSizeCm;
+	Result.StepCount = Step;
+	if (bHitVoxel)
+	{
+		uint2 AtlasBias       = uint2(CachedAtlasPacked & 0x3Fu, (CachedAtlasPacked >> 6u) & 0x3Fu);
+		uint3 LocalVoxel      = HitVoxelU & 7u;
+		uint3 AtlasVoxelCoord = uint3((AtlasBias.x << 3u) + LocalVoxel.x, (AtlasBias.y << 3u) + LocalVoxel.y, LocalVoxel.z);
+		uint  PackedMap       = BrickMappingAtlasTex.Load(int4(AtlasVoxelCoord, 0));
+		uint  HitFace         = ComputeHitFaceIndex(LastStepAxis, RayDir);
+		uint  FaceBit         = PackedMap & 0x3Fu;
+		if (FaceBit != 0u)
+		{
+			uint ChosenFace = HitFace;
+			if ((FaceBit & (1u << HitFace)) == 0u)
+			{
+				ChosenFace = firstbitlow(FaceBit);
+			}
+			uint  BaseSlot    = ((PackedMap >> 6u) & 0x3FFu) << 1u;
+			uint  BeforeMask  = (1u << ChosenFace) - 1u;
+			uint  LocalOffset = countbits(FaceBit & BeforeMask);
+			uint  GlobalSlot  = BaseSlot + LocalOffset;
+			uint  PageIdx     = GlobalSlot >> 6u;
+			uint  InPageSlot  = GlobalSlot & 63u;
+			uint  CompactPage = BrickPageTableTex.Load(int3((AtlasBias.x << 5u) + min(PageIdx, 31u), AtlasBias.y, 0));
+			uint2 PageBasePx  = uint2((CompactPage & 0x7Fu) << 3u, ((CompactPage >> 7u) & 0x7Fu) << 3u);
+			Result.VisFaceTexel = PageBasePx + uint2(InPageSlot & 7u, InPageSlot >> 3u);
+			Result.HitFaceIdx   = ChosenFace;
+		}
+		else
+		{
+			Result.VisFaceTexel = uint2(VISFACES_ATLAS_SIZE, VISFACES_ATLAS_SIZE);
+			Result.HitFaceIdx   = HitFace;
+		}
+#if defined(BRICKGI_HIT_FEEDBACK) && BRICKGI_HIT_FEEDBACK
+		Result.AtlasSlot = CachedAtlasPacked & 0xFFFu;
+#endif
+		Result.bHit       = true;
+		Result.HitDistCm  = T * NearVoxelSizeCm;
+		Result.VoxelCoord = HitVoxelU;
+	}
+	return Result;
+}
+
+FBrickGIHit TraceBrickHDDA_Cascaded(
+	float3 WorldOriginRayCm,
+	float3 RayDir,
+	float  MaxDistCm,
+	float3 WorldBoxOriginCm,
+	float  VoxelSizeCm,
+	float3 NearBoxOriginCm,
+	float  NearVoxelSizeCm,
+	uint   HasNearCascade,
+	uint   MaxSteps,
+	ByteAddressBuffer BrickGroupBitMaskBuf,
+	Texture3D<uint>   BrickTextureTex,
+	ByteAddressBuffer NearGroupBitMaskBuf,
+	Texture3D<uint>   NearBrickTextureTex,
+	Texture2D<uint>   BrickBitMaskTex,
+	Texture2D<uint2>  BrickVoxelBitMaskTex,
+	Texture3D<float>  BrickOpacityAtlasTex,
+	Texture3D<uint>   BrickMappingAtlasTex,
+	Texture2D<uint>   BrickPageTableTex,
+	bool   bSkipInvalidStart = false)
+{
+	float FarOffsetCm = 0.0;
+	if (HasNearCascade != 0u)
+	{
+		FBrickGIHit NearHit = TraceBrickHDDA_Near(
+			WorldOriginRayCm, RayDir, MaxDistCm,
+			NearBoxOriginCm, NearVoxelSizeCm, 18u,
+			NearGroupBitMaskBuf, NearBrickTextureTex,
+			BrickVoxelBitMaskTex, BrickMappingAtlasTex, BrickPageTableTex,
+			FarOffsetCm);
+		if (NearHit.bHit)
+		{
+			return NearHit;
+		}
+	}
+
+	float RemDist = MaxDistCm - FarOffsetCm;
+	if (RemDist <= 1.0)
+	{
+		FBrickGIHit Miss;
+#if defined(BRICKGI_HIT_FEEDBACK) && BRICKGI_HIT_FEEDBACK
+		Miss.AtlasSlot = 0u;
+#endif
+		Miss.bHit         = false;
+		Miss.HitDistCm    = MaxDistCm;
+		Miss.VisFaceTexel = uint2(0, 0);
+		Miss.HitFaceIdx   = 0u;
+		Miss.VoxelCoord   = uint3(0, 0, 0);
+		Miss.StepCount    = 0u;
+		return Miss;
+	}
+
+	FBrickGIHit FarHit = TraceBrickHDDA(
+		WorldOriginRayCm + RayDir * FarOffsetCm, RayDir, RemDist,
+		WorldBoxOriginCm, VoxelSizeCm, MaxSteps,
+		BrickGroupBitMaskBuf, BrickTextureTex, BrickBitMaskTex, BrickVoxelBitMaskTex,
+		BrickOpacityAtlasTex, BrickMappingAtlasTex, BrickPageTableTex,
+		bSkipInvalidStart);
+	if (FarHit.bHit)
+	{
+		FarHit.HitDistCm += FarOffsetCm;
+	}
+	return FarHit;
+}

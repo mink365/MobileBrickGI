@@ -30,6 +30,10 @@
 #define WORLD_GROUPS_Z          8u
 #define WORLD_BRICKS_XY         128u
 #define WORLD_BRICKS_Z          32u
+#define NEAR_GROUPS_XY          8u
+#define NEAR_GROUPS_Z           4u
+#define NEAR_BRICKS_XY          32u
+#define NEAR_BRICKS_Z           16u
 
 #define MAPPING_ATLAS_BRICKS_X  64u
 #define MAPPING_ATLAS_BRICKS_Y  64u

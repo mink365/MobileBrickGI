@@ -68,6 +68,18 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "MobileBrickGI")
 	void ForceFullSyncUpdate(int32 MaxIterations = 64);
 
+	/** Spec 019 (Pack 12): Mark a world-space bounding box dirty for immediate re-voxelization & priority relight (e.g., animated emissive materials / VFX). */
+	UFUNCTION(BlueprintCallable, Category = "MobileBrickGI")
+	void MarkEmissiveBoundsDirty(const FBox& WorldBounds);
+
+	/** Spec 019 (Pack 12): Blueprint-friendly sphere wrapper around MarkEmissiveBoundsDirty. */
+	UFUNCTION(BlueprintCallable, Category = "MobileBrickGI")
+	void MarkWorldSphereDirty(const FVector& Center, float Radius);
+
+	/** Spec 019 (Pack 12): Returns active Cascade 0 (near high-res clipmap) brick count. */
+	UFUNCTION(BlueprintCallable, Category = "MobileBrickGI")
+	int32 GetActiveCascadeNearBrickCount() const { return NearActiveBrickKeys.Num(); }
+
 private:
 	FVector3f GetCameraWorldPos() const;
 	FVector3f GetCameraForward() const;
@@ -117,6 +129,7 @@ private:
 	bool bInitializedOrigin = false;
 	bool bPendingFullReset = true;
 	bool bLastHwVoxelize = false;
+	bool bLastCascadeNear = false;
 	int32 LastQualityTier = -1;
 	int32 LastPoolPreset = 0;
 	uint64 FrameCounter = 0;
@@ -140,8 +153,19 @@ private:
 
 	// Tracked scene primitives for incremental dynamic dirty detection (Spec 008: split Static vs Movable + cached Lights)
 	TMap<TWeakObjectPtr<UStaticMeshComponent>, FBrickGIPrimitiveState> TrackedPrimitives;
+	TMap<TWeakObjectPtr<UPrimitiveComponent>, FBox> TrackedLandscapeComps;
 	TArray<TWeakObjectPtr<UStaticMeshComponent>> MovablePrimitives;
 	TArray<TWeakObjectPtr<ULightComponentBase>> TrackedLights;
+	TArray<FBox> PendingEmissiveDirtyBounds;
+
+	// Spec 019 (Pack 12): Cascade 0 Near High-Res Clipmap (32x32x16 bricks at 0.5x VoxelSizeCm, sharing BrickAllocator & VisFacesAllocator)
+	bool bNearInitializedOrigin = false;
+	FIntVector3 NearMapBoxMinGlobalBrick = FIntVector3::ZeroValue;
+	TMap<FIntVector3, FBrickRecord> NearBricksTable;
+	TArray<FIntVector3> NearActiveBrickKeys;
+	TArray<FIntVector3> NearCandidateBricks;
+	TArray<FIntVector3> NearWaitForInjectBricks;
+	int32 NearLightingRoundRobinCursor = 0;
 	FDelegateHandle ActorSpawnedHandle;
 	bool bNeedsFullActorRescan = true;
 	int32 StaticRescanCounter = 0;

@@ -14,6 +14,13 @@ namespace BrickGIConstants
 	static constexpr int32 WorldBricksXY = WorldGroupsXY * BrickGroupDim; // 128
 	static constexpr int32 WorldBricksZ  = WorldGroupsZ  * BrickGroupDim; // 32
 
+	// Spec 019 (Pack 12): Cascade 0 Near Clipmap Grid (0.5x voxel size = 25cm default -> 64x64x32m near volume,
+	// shares physical VisFaces/Mapping atlas -> only +34 KB permanent VRAM: 32 KB NearBrickTex + 2 KB NearGroupMask!)
+	static constexpr int32 NearGroupsXY  = 8;
+	static constexpr int32 NearGroupsZ   = 4;
+	static constexpr int32 NearBricksXY  = NearGroupsXY * BrickGroupDim;  // 32
+	static constexpr int32 NearBricksZ   = NearGroupsZ  * BrickGroupDim;  // 16
+
 	// 9-texture exact 28 MB GPU pool layout
 	static constexpr int32 MappingAtlasBricksX = 64; // 64*8 = 512
 	static constexpr int32 MappingAtlasBricksY = 64; // 64*8 = 512 -> 512x512x8 = 2MB R8 + 8MB R32_UINT
@@ -178,6 +185,17 @@ struct FBrickGIFrameUpload
 	uint32 LightChangeBurstFrames = 0;
 	// xyz = changed local lights center (cm), w > 0 = local burst radius (cm), w < 0 = global burst, w == 0 = inactive.
 	FVector4f LightChangeBurstSphere = FVector4f::Zero();
+
+	// Spec 019 (Pack 12): Optional Cascade 0 Near High-Res Clipmap (0.5x VoxelSizeCm, 32x32x16 bricks, shares VisFaces pool)
+	bool bHasNearCascade = false;
+	FVector3f NearWorldOriginCm = FVector3f::ZeroVector;
+	float NearVoxelSizeCm = 25.0f;
+	FBrickGIReprojectParams NearReprojection;
+	TArray<FBrickGIClearBrickGPU> NearBricksToClear;
+	TArray<FBrickGIDispatchBrickGPU> NearBricksToVoxelize;
+	TArray<uint32> NearBrickPageTable;
+	TArray<FBrickGIDispatchBrickGPU> NearBricksToLight;
+	int32 TotalActiveNearBricks = 0;
 };
 
 // Console variables exposed to runtime & benchmark commands
@@ -241,3 +259,4 @@ extern TAutoConsoleVariable<int32> CVarBrickGIMirrorTemporalReuse;
 extern TAutoConsoleVariable<int32> CVarBrickGIAsyncComputeLighting;
 extern TAutoConsoleVariable<int32> CVarBrickGITranslucencyVolumeGI;
 extern TAutoConsoleVariable<float> CVarBrickGITranslucencyVolumeExtentCm;
+extern TAutoConsoleVariable<int32> CVarBrickGICascadeNear;

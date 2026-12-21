@@ -57,6 +57,8 @@ uint     HasSceneColorDirect;
 uint     HasGBufferB;
 float3 WorldOriginCm;
 float  VoxelSizeCm;
+float3 FaceWorldOriginCm;
+float  FaceVoxelSizeCm;
 float3 SkyAmbientColor;
 float  SkyIntensity;
 uint   NumLightingBricks;
@@ -358,7 +360,7 @@ void BrickUnifiedLightingCS(
 			uint  BrickIdx   = UnpackLightingFaceBrickIndex(Item);
 
 			uint3  GlobalVoxel   = BrickCoord * BRICK_VOXEL_DIM + LocalVoxel;
-			float3 VoxelCenterCm = WorldOriginCm + (float3(GlobalVoxel) + 0.5) * VoxelSizeCm;
+			float3 VoxelCenterCm = FaceWorldOriginCm + (float3(GlobalVoxel) + 0.5) * FaceVoxelSizeCm;
 			uint   PackedAlbedo  = BrickVisFacesAlbedo.Load(int3(Texel, 0));
 			bhalf3 Albedo        = UnpackAlbedoR5G6B5Half(PackedAlbedo);
 			float3 Normal        = float3(UnpackNormalOct16Half(BrickVisFacesNormal.Load(int3(Texel, 0))));

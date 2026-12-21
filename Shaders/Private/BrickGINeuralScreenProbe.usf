@@ -151,11 +151,16 @@ float2 InvGIMapSize;
 // World / VoxelRT HDDA resources
 float3 WorldOriginCm;
 float  VoxelSizeCm;
+float3 NearWorldOriginCm;
+float  NearVoxelSizeCm;
+uint   HasNearCascade;
 float3 SkyAmbientColor;
 float  SkyIntensity;
 
 ByteAddressBuffer  BrickGroupBitMask;
 Texture3D<uint>    BrickTexture;
+ByteAddressBuffer  NearBrickGroupBitMask;
+Texture3D<uint>    NearBrickTexture;
 Texture2D<uint>    BrickBitMask;
 Texture2D<uint2>   BrickVoxelBitMask;
 Texture3D<float>   BrickOpacityAtlas;
@@ -914,10 +919,14 @@ void TraceNeuralScreenProbesCS(
 		if (!bScreenHit)
 		{
 			float3 RayOrigin = WorldPos + WorldNorm * (VoxelSizeCm * 0.65) + RayDir * (VoxelSizeCm * 0.10);
-			FBrickGIHit Hit = TraceBrickHDDA(
+			FBrickGIHit Hit = TraceBrickHDDA_Cascaded(
 				RayOrigin, RayDir, 8000.0,
-				WorldOriginCm, VoxelSizeCm, 44u,
-				BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas, BrickPageTableTex,
+				WorldOriginCm, VoxelSizeCm,
+				NearWorldOriginCm, NearVoxelSizeCm, HasNearCascade,
+				44u,
+				BrickGroupBitMask, BrickTexture,
+				NearBrickGroupBitMask, NearBrickTexture,
+				BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas, BrickPageTableTex,
 				false);
 			if (Hit.bHit)
 			{
@@ -2091,10 +2100,14 @@ void TraceNeuralMirrorSpecCS(
 		if (!bScreenHit || EdgeFade < 0.99)
 		{
 			float3 RayOrigin = WorldPos + WorldNorm * (VoxelSizeCm * 1.15) + R * (VoxelSizeCm * 0.30);
-			FBrickGIHit Hit = TraceBrickHDDA(
+			FBrickGIHit Hit = TraceBrickHDDA_Cascaded(
 				RayOrigin, R, 8000.0,
-				WorldOriginCm, VoxelSizeCm, 32u,
-				BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas, BrickPageTableTex,
+				WorldOriginCm, VoxelSizeCm,
+				NearWorldOriginCm, NearVoxelSizeCm, HasNearCascade,
+				32u,
+				BrickGroupBitMask, BrickTexture,
+				NearBrickGroupBitMask, NearBrickTexture,
+				BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas, BrickMappingAtlas, BrickPageTableTex,
 				false);
 
 			if (Hit.bHit)

@@ -11,18 +11,21 @@ Texture3D<uint>    SrcBrickTexture;
 RWTexture3D<uint>  DstBrickTexture;
 ByteAddressBuffer   SrcBrickGroupBitMask;
 RWByteAddressBuffer DstBrickGroupBitMask;
-int3 BrickShift;
+int3  BrickShift;
+uint3 GridBricksDim;
+uint3 GridGroupsDim;
+uint  GroupShiftXY;
 
 [numthreads(4, 4, 4)]
 void BrickReprojectTextureCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 {
-	if (any(DispatchThreadId >= uint3(WORLD_BRICKS_XY, WORLD_BRICKS_XY, WORLD_BRICKS_Z)))
+	if (any(DispatchThreadId >= GridBricksDim))
 	{
 		return;
 	}
 
 	int3 OldCoord = int3(DispatchThreadId) + BrickShift;
-	if (all(OldCoord >= 0) && all(OldCoord < int3(WORLD_BRICKS_XY, WORLD_BRICKS_XY, WORLD_BRICKS_Z)))
+	if (all(OldCoord >= 0) && all(OldCoord < int3(GridBricksDim)))
 	{
 		DstBrickTexture[DispatchThreadId] = SrcBrickTexture.Load(int4(OldCoord, 0));
 	}
@@ -35,7 +38,7 @@ void BrickReprojectTextureCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 [numthreads(4, 4, 4)]
 void BrickReprojectGroupMaskCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 {
-	if (any(DispatchThreadId >= uint3(WORLD_GROUPS_XY, WORLD_GROUPS_XY, WORLD_GROUPS_Z)))
+	if (any(DispatchThreadId >= GridGroupsDim))
 	{
 		return;
 	}
@@ -43,11 +46,11 @@ void BrickReprojectGroupMaskCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	int3 GroupShift = BrickShift >> 2;
 	int3 OldGroup   = int3(DispatchThreadId) + GroupShift;
 	uint2 Mask = uint2(0u, 0u);
-	if (all(OldGroup >= 0) && all(OldGroup < int3(WORLD_GROUPS_XY, WORLD_GROUPS_XY, WORLD_GROUPS_Z)))
+	if (all(OldGroup >= 0) && all(OldGroup < int3(GridGroupsDim)))
 	{
-		uint OldByteOffset = (uint(OldGroup.x) + (uint(OldGroup.y) << 5u) + (uint(OldGroup.z) << 10u)) << 3u;
+		uint OldByteOffset = (uint(OldGroup.x) + (uint(OldGroup.y) << GroupShiftXY) + (uint(OldGroup.z) << (GroupShiftXY * 2u))) << 3u;
 		Mask = SrcBrickGroupBitMask.Load2(OldByteOffset);
 	}
-	uint DstByteOffset = (DispatchThreadId.x + (DispatchThreadId.y << 5u) + (DispatchThreadId.z << 10u)) << 3u;
+	uint DstByteOffset = (DispatchThreadId.x + (DispatchThreadId.y << GroupShiftXY) + (DispatchThreadId.z << (GroupShiftXY * 2u))) << 3u;
 	DstBrickGroupBitMask.Store2(DstByteOffset, Mask);
 }

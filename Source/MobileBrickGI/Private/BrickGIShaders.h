@@ -71,6 +71,7 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FTempVoxelFace>, RWTempBrickFacesOut)
 		SHADER_PARAMETER(uint32, NumDispatchBricks)
 		SHADER_PARAMETER(uint32, HasTempSolidMask)
+		SHADER_PARAMETER(FUintVector3, GridBricksDim)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -93,6 +94,7 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWByteAddressBuffer, RWBrickGroupBitMask)
 		SHADER_PARAMETER(uint32, NumDispatchBricks)
 		SHADER_PARAMETER(uint32, WriteLegacyMasks)
+		SHADER_PARAMETER(uint32, GroupShiftXY)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -137,6 +139,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint2>, RWBrickVoxelBitMask)
 		SHADER_PARAMETER(uint32, NumDispatchBricks)
 		SHADER_PARAMETER(uint32, WriteLegacyMasks)
+		SHADER_PARAMETER(uint32, GroupShiftXY)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -156,6 +159,7 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWByteAddressBuffer, RWBrickGroupBitMask)
 		SHADER_PARAMETER(uint32, NumClearBricks)
 		SHADER_PARAMETER(uint32, WriteLegacyMasks)
+		SHADER_PARAMETER(uint32, GroupShiftXY)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -171,6 +175,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, SrcBrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint32>, DstBrickTexture)
 		SHADER_PARAMETER(FIntVector3, BrickShift)
+		SHADER_PARAMETER(FUintVector3, GridBricksDim)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -186,6 +191,8 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_SRV(ByteAddressBuffer, SrcBrickGroupBitMask)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWByteAddressBuffer, DstBrickGroupBitMask)
 		SHADER_PARAMETER(FIntVector3, BrickShift)
+		SHADER_PARAMETER(FUintVector3, GridGroupsDim)
+		SHADER_PARAMETER(uint32, GroupShiftXY)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -372,6 +379,8 @@ public:
 		SHADER_PARAMETER(uint32, HasGBufferB)
 		SHADER_PARAMETER(FVector3f, WorldOriginCm)
 		SHADER_PARAMETER(float, VoxelSizeCm)
+		SHADER_PARAMETER(FVector3f, FaceWorldOriginCm)
+		SHADER_PARAMETER(float, FaceVoxelSizeCm)
 		SHADER_PARAMETER(FVector3f, SkyAmbientColor)
 		SHADER_PARAMETER(float, SkyIntensity)
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
@@ -1198,6 +1207,8 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, PrevIndirectHistoryDepthTex)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(ByteAddressBuffer, BrickGroupBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickTexture)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(ByteAddressBuffer, NearBrickGroupBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, NearBrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint2>, BrickVoxelBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<float>, BrickOpacityAtlas)
@@ -1223,6 +1234,9 @@ public:
 		SHADER_PARAMETER(float, PreExposure)
 		SHADER_PARAMETER(FVector3f, WorldOriginCm)
 		SHADER_PARAMETER(float, VoxelSizeCm)
+		SHADER_PARAMETER(FVector3f, NearWorldOriginCm)
+		SHADER_PARAMETER(float, NearVoxelSizeCm)
+		SHADER_PARAMETER(uint32, HasNearCascade)
 		SHADER_PARAMETER(FVector3f, SkyAmbientColor)
 		SHADER_PARAMETER(float, SkyIntensity)
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
@@ -1380,6 +1394,8 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float3>, PrevSpecularHistoryTex)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(ByteAddressBuffer, BrickGroupBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, BrickTexture)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(ByteAddressBuffer, NearBrickGroupBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint32>, NearBrickTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint32>, BrickBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint2>, BrickVoxelBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<float>, BrickOpacityAtlas)
@@ -1410,6 +1426,9 @@ public:
 		SHADER_PARAMETER(float, PreExposure)
 		SHADER_PARAMETER(FVector3f, WorldOriginCm)
 		SHADER_PARAMETER(float, VoxelSizeCm)
+		SHADER_PARAMETER(FVector3f, NearWorldOriginCm)
+		SHADER_PARAMETER(float, NearVoxelSizeCm)
+		SHADER_PARAMETER(uint32, HasNearCascade)
 		SHADER_PARAMETER(FVector3f, SkyAmbientColor)
 		SHADER_PARAMETER(float, SkyIntensity)
 		SHADER_PARAMETER(float, NeuralMirrorMaxRoughness)

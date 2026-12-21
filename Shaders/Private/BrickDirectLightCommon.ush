@@ -36,7 +36,24 @@ bool EvalBrickLightUnshadowed(
 	}
 	else
 	{
-		float3 ToLight = Light.Position_Radius.xyz - RayOrigin;
+		float3 LightPos = Light.Position_Radius.xyz;
+		float3 EmitForward = Light.Direction_CosOuter.xyz;
+		if (OutLightType == 3u)
+		{
+			// Spec 019 (Pack 12): Representative Closest-Point-on-Oriented-Quad (Karis MRP) for true RectLight area shading!
+			float3 RefAxis = (abs(EmitForward.z) < 0.99) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+			float3 T0      = normalize(cross(RefAxis, EmitForward));
+			float3 B0      = cross(EmitForward, T0);
+			float  SinR, CosR;
+			sincos(Light.ExtraParams.w, SinR, CosR);
+			float3 QuadRight = T0 * CosR + B0 * SinR;
+			float3 QuadUp    = cross(EmitForward, QuadRight);
+			float3 RelToCenter = RayOrigin - LightPos;
+			float  ProjX = clamp(dot(RelToCenter, QuadRight), -Light.ExtraParams.x, Light.ExtraParams.x);
+			float  ProjY = clamp(dot(RelToCenter, QuadUp),    -Light.ExtraParams.y, Light.ExtraParams.y);
+			LightPos = LightPos + QuadRight * ProjX + QuadUp * ProjY;
+		}
+		float3 ToLight = LightPos - RayOrigin;
 		float Dist = length(ToLight);
 		float Radius = max(Light.Position_Radius.w, 1.0);
 		if (Dist >= Radius || Dist < 1.0)
@@ -66,15 +83,17 @@ bool EvalBrickLightUnshadowed(
 
 		if (OutLightType == 2u)
 		{
-			float CosAng   = dot(-OutL, Light.Direction_CosOuter.xyz);
+			float CosAng   = dot(-OutL, EmitForward);
 			float CosOuter = Light.Direction_CosOuter.w;
 			float SpotMask = saturate((CosAng - CosOuter) * Light.ExtraParams.y);
 			Atten *= SpotMask * SpotMask;
 		}
 		else if (OutLightType == 3u)
 		{
-			float CosEmit = saturate(dot(-OutL, Light.Direction_CosOuter.xyz));
-			Atten *= CosEmit;
+			float CosEmit     = saturate(dot(-OutL, EmitForward));
+			float BarnDoorCos = Light.Direction_CosOuter.w;
+			float BarnMask    = (BarnDoorCos > 0.01) ? smoothstep(BarnDoorCos * 0.85, min(BarnDoorCos + 0.15, 1.0), CosEmit) : 1.0;
+			Atten *= CosEmit * BarnMask;
 		}
 	}
 

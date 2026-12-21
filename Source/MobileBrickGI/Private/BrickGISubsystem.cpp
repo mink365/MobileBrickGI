@@ -264,6 +264,10 @@ TAutoConsoleVariable<float> CVarBrickGITranslucencyVolumeExtentCm(
 	TEXT("r.BrickGI.TranslucencyVolumeExtentCm"), 1600.0f,
 	TEXT("Spec 016 (Pack 9): Half-extent in cm of the 64 KB 3D Translucency/Fog GI volume (default 1600 cm = 32x32x16m coverage)."), ECVF_RenderThreadSafe);
 
+TAutoConsoleVariable<int32> CVarBrickGICascadeNear(
+	TEXT("r.BrickGI.CascadeNear"), 0,
+	TEXT("Spec 019 (Pack 12, on-demand): 0=Single world BrickGrid (default), 1=2-Level Clipmap Cascaded BrickGrid adding a 32x32x16 0.5x-voxel near cascade (+34 KB VRAM, shared VisFaces atlas) for 2x indoor precision + 500m+ outdoor reach."), ECVF_RenderThreadSafe);
+
 static TAutoConsoleVariable<int32> CVarBrickGILightChangePriority(
 	TEXT("r.BrickGI.LightChangePriority"), 0,
 	TEXT("Pack 7: prioritize bricks affected by changed lights within the periodic lighting budget, reserving light slots for directional lights (0=off, 1=on)."), ECVF_Default);
@@ -322,8 +326,14 @@ void UBrickGISubsystem::Deinitialize()
 	WaitForInjectBricks.Empty();
 	BricksLitWhileVoxelizing.Empty();
 	TrackedPrimitives.Empty();
+	TrackedLandscapeComps.Empty();
 	MovablePrimitives.Empty();
 	TrackedLights.Empty();
+	PendingEmissiveDirtyBounds.Empty();
+	NearBricksTable.Empty();
+	NearActiveBrickKeys.Empty();
+	NearCandidateBricks.Empty();
+	NearWaitForInjectBricks.Empty();
 	MeshTriangleCache.Empty();
 	TextureAvgColorCache.Empty();
 	Super::Deinitialize();
@@ -353,8 +363,16 @@ void UBrickGISubsystem::ResetBrickScene()
 	WaitForInjectBricks.Empty();
 	BricksLitWhileVoxelizing.Empty();
 	TrackedPrimitives.Empty();
+	TrackedLandscapeComps.Empty();
 	MovablePrimitives.Empty();
 	TrackedLights.Empty();
+	PendingEmissiveDirtyBounds.Empty();
+	bNearInitializedOrigin = false;
+	NearBricksTable.Empty();
+	NearActiveBrickKeys.Empty();
+	NearCandidateBricks.Empty();
+	NearWaitForInjectBricks.Empty();
+	NearLightingRoundRobinCursor = 0;
 	bNeedsFullActorRescan = true;
 	StaticRescanCounter = 0;
 	LightingRoundRobinCursor = 0;
@@ -1019,16 +1037,23 @@ void UBrickGISubsystem::GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, F
 		{
 			const FVector3f Pos = FVector3f(Rect->GetComponentLocation());
 			const FVector3f Forward = FVector3f(Rect->GetComponentRotation().Vector()).GetSafeNormal();
+			const FVector3f Right = FVector3f(Rect->GetRightVector()).GetSafeNormal();
 			const FLinearColor Col = Rect->GetColoredLightBrightness() * Rect->IndirectLightingIntensity;
 			const float HalfW = FMath::Max(Rect->SourceWidth * 0.5f, 1.0f);
 			const float HalfH = FMath::Max(Rect->SourceHeight * 0.5f, 1.0f);
 			const float AreaOverTwoPi = FMath::Max((Rect->SourceWidth * Rect->SourceHeight) / (2.0f * PI), 1.0f);
+			// Spec 019 (Pack 12): Pack BarnDoorAngle cosine in Direction_CosOuter.W and quad Right roll angle in ExtraParams.W (0 extra struct bytes!)
+			const float BarnDoorCos = FMath::Cos(FMath::DegreesToRadians(FMath::Clamp(Rect->BarnDoorAngle, 1.0f, 89.5f)));
+			const FVector3f RefAxis = (FMath::Abs(Forward.Z) < 0.99f) ? FVector3f(0.0f, 0.0f, 1.0f) : FVector3f(1.0f, 0.0f, 0.0f);
+			const FVector3f T0 = FVector3f::CrossProduct(RefAxis, Forward).GetSafeNormal();
+			const FVector3f B0 = FVector3f::CrossProduct(Forward, T0);
+			const float RightRollRad = FMath::Atan2(FVector3f::DotProduct(Right, B0), FVector3f::DotProduct(Right, T0));
 			FBrickGILightGPU L;
 			L.Position_Radius = FVector4f(Pos.X, Pos.Y, Pos.Z, Rect->AttenuationRadius);
 			// URectLightComponent is always physically inverse-squared (FalloffPack = 0)
 			L.Color_Type = FVector4f(Col.R, Col.G, Col.B, 3.0f);
-			L.Direction_CosOuter = FVector4f(Forward.X, Forward.Y, Forward.Z, 0.0f);
-			L.ExtraParams = FVector4f(HalfW, HalfH, AreaOverTwoPi, 0.0f);
+			L.Direction_CosOuter = FVector4f(Forward.X, Forward.Y, Forward.Z, BarnDoorCos);
+			L.ExtraParams = FVector4f(HalfW, HalfH, AreaOverTwoPi, RightRollRad);
 			OutLights.Add(L);
 		}
 		else if (UPointLightComponent* Point = Cast<UPointLightComponent>(BaseComp))
@@ -1385,15 +1410,18 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 
 	const float CurrentVoxelSize = FMath::Max(10.0f, CVarBrickGIVoxelSizeCm.GetValueOnGameThread());
 	const bool bUseHwVox = (CVarBrickGIHwVoxelize.GetValueOnGameThread() != 0);
+	const bool bCascadeNear = bUseHwVox && (CVarBrickGICascadeNear.GetValueOnGameThread() != 0);
 	const int32 CurrentPoolPreset = FMath::Clamp(CVarBrickGIPoolPreset.GetValueOnGameThread(), 0, 1);
 	if (!FMath::IsNearlyEqual(CurrentVoxelSize, LastVoxelSizeCm) ||
 		bUseHwVox != bLastHwVoxelize ||
+		bCascadeNear != bLastCascadeNear ||
 		CurrentPoolPreset != LastPoolPreset ||
 		NextAllocationGen > TNumericLimits<uint32>::Max() - BrickGIConstants::MaxActiveBricks ||
 		CVarBrickGIForceReset.GetValueOnGameThread() != 0)
 	{
 		LastVoxelSizeCm = CurrentVoxelSize;
 		bLastHwVoxelize = bUseHwVox;
+		bLastCascadeNear = bCascadeNear;
 		LastPoolPreset = CurrentPoolPreset;
 		CVarBrickGIForceReset->Set(0, ECVF_SetByCode);
 		ResetBrickScene();
@@ -1595,6 +1623,46 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 					}
 				}
 			}
+
+			// Spec 019 (Pack 12): Track outdoor LandscapeComponents without linking Landscape module (HwVox rasterizes real terrain material!)
+			TInlineComponentArray<UPrimitiveComponent*> AllPrims;
+			Actor->GetComponents(AllPrims);
+			for (UPrimitiveComponent* PrimComp : AllPrims)
+			{
+				if (!PrimComp || !PrimComp->IsVisible() || PrimComp->IsA<UStaticMeshComponent>())
+				{
+					continue;
+				}
+				if (PrimComp->GetClass()->GetFName() == FName(TEXT("LandscapeComponent")))
+				{
+					const FBox LandBounds = PrimComp->Bounds.GetBox();
+					if (LandBounds.IsValid && LandBounds.GetExtent().GetMax() <= 200000.0)
+					{
+						FBox* PrevLand = TrackedLandscapeComps.Find(PrimComp);
+						if (!PrevLand)
+						{
+							TrackedLandscapeComps.Add(PrimComp, LandBounds);
+							MarkBoundsDirty(LandBounds);
+						}
+						else if (!PrevLand->Equals(LandBounds, 1.0))
+						{
+							MarkBoundsDirty(*PrevLand);
+							MarkBoundsDirty(LandBounds);
+							*PrevLand = LandBounds;
+						}
+					}
+				}
+			}
+		}
+
+		// Prune destroyed Landscape components
+		for (auto It = TrackedLandscapeComps.CreateIterator(); It; ++It)
+		{
+			if (!It.Key().IsValid())
+			{
+				MarkBoundsDirty(It.Value());
+				It.RemoveCurrent();
+			}
 		}
 
 		// Detect deleted/hidden primitives
@@ -1732,6 +1800,18 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 				}
 			}
 			TotalReclaimedPages += FrameReclaimed;
+		}
+	}
+
+	// Spec 019 (Pack 12): Drain explicit MarkEmissiveBoundsDirty / MarkWorldSphereDirty requests into DirtyBrickSet
+	TArray<FBox> DrainedEmissiveBounds;
+	if (!PendingEmissiveDirtyBounds.IsEmpty())
+	{
+		DrainedEmissiveBounds = MoveTemp(PendingEmissiveDirtyBounds);
+		PendingEmissiveDirtyBounds.Reset();
+		for (const FBox& DirtyBox : DrainedEmissiveBounds)
+		{
+			MarkBoundsDirty(DirtyBox);
 		}
 	}
 
@@ -2464,6 +2544,251 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		}
 	}
 
+	// Spec 019 (Pack 12): Optional Cascade 0 Near High-Res Clipmap (32x32x16 bricks at 0.5x VoxelSizeCm,
+	// sharing physical BrickAllocator & VisFacesAllocator -> +34 KB permanent VRAM for 2x indoor precision + 500m+ reach!)
+	if (bCascadeNear)
+	{
+		const float NearVoxelSize = CurrentVoxelSize * 0.5f;
+		const float NearBrickSize = NearVoxelSize * float(BrickGIConstants::BrickVoxelDim);
+		auto WorldToNearBrick = [NearBrickSize](const FVector3f& P) -> FIntVector3
+		{
+			return FIntVector3(
+				FMath::FloorToInt(P.X / NearBrickSize),
+				FMath::FloorToInt(P.Y / NearBrickSize),
+				FMath::FloorToInt(P.Z / NearBrickSize));
+		};
+		auto IsInNearBox = [&](const FIntVector3& G) -> bool
+		{
+			const FIntVector3 L = G - NearMapBoxMinGlobalBrick;
+			return L.X >= 0 && L.X < BrickGIConstants::NearBricksXY &&
+				L.Y >= 0 && L.Y < BrickGIConstants::NearBricksXY &&
+				L.Z >= 0 && L.Z < BrickGIConstants::NearBricksZ;
+		};
+
+		const FIntVector3 CamNearBrick = WorldToNearBrick(CamPos);
+		const FIntVector3 DesiredNearMin(
+			CamNearBrick.X - BrickGIConstants::NearBricksXY / 2,
+			CamNearBrick.Y - BrickGIConstants::NearBricksXY / 2,
+			CamNearBrick.Z - BrickGIConstants::NearBricksZ / 2);
+
+		if (!bNearInitializedOrigin)
+		{
+			NearMapBoxMinGlobalBrick = DesiredNearMin;
+			bNearInitializedOrigin = true;
+		}
+		else
+		{
+			const FIntVector3 NearDelta = DesiredNearMin - NearMapBoxMinGlobalBrick;
+			if (FMath::Abs(NearDelta.X) >= BrickGIConstants::BrickGroupDim ||
+				FMath::Abs(NearDelta.Y) >= BrickGIConstants::BrickGroupDim ||
+				FMath::Abs(NearDelta.Z) >= BrickGIConstants::BrickGroupDim)
+			{
+				const FIntVector3 AlignedNearShift(
+					(NearDelta.X / BrickGIConstants::BrickGroupDim) * BrickGIConstants::BrickGroupDim,
+					(NearDelta.Y / BrickGIConstants::BrickGroupDim) * BrickGIConstants::BrickGroupDim,
+					(NearDelta.Z / BrickGIConstants::BrickGroupDim) * BrickGIConstants::BrickGroupDim);
+				NearMapBoxMinGlobalBrick += AlignedNearShift;
+				Upload->NearReprojection.bNeedsReprojection = true;
+				Upload->NearReprojection.BrickShift = AlignedNearShift;
+
+				TArray<FIntVector3> NearOut;
+				for (const auto& Pair : NearBricksTable)
+				{
+					if (!IsInNearBox(Pair.Key))
+					{
+						NearOut.Add(Pair.Key);
+					}
+				}
+				for (const FIntVector3& Key : NearOut)
+				{
+					if (FBrickRecord* Rec = NearBricksTable.Find(Key))
+					{
+						if (Rec->bAllocated)
+						{
+							BrickAllocator.Free(Rec->AtlasBias);
+							VisFacesAllocator.FreePagesList(Rec->PageList);
+						}
+					}
+					NearBricksTable.Remove(Key);
+					NearActiveBrickKeys.RemoveSingleSwap(Key);
+				}
+				if (!NearOut.IsEmpty())
+				{
+					auto NearRemoved = [this](const FIntVector3& C) { return !NearBricksTable.Contains(C); };
+					NearCandidateBricks.RemoveAllSwap(NearRemoved, EAllowShrinking::No);
+					NearWaitForInjectBricks.RemoveAll(NearRemoved);
+				}
+			}
+		}
+
+		Upload->bHasNearCascade = true;
+		Upload->NearVoxelSizeCm = NearVoxelSize;
+		Upload->NearWorldOriginCm = FVector3f(
+			NearMapBoxMinGlobalBrick.X * NearBrickSize,
+			NearMapBoxMinGlobalBrick.Y * NearBrickSize,
+			NearMapBoxMinGlobalBrick.Z * NearBrickSize);
+
+		const FIntVector3 NearMax = NearMapBoxMinGlobalBrick + FIntVector3(
+			BrickGIConstants::NearBricksXY - 1, BrickGIConstants::NearBricksXY - 1, BrickGIConstants::NearBricksZ - 1);
+		auto MarkNearBoxDirty = [&](const FBox& Box)
+		{
+			if (!Box.IsValid) return;
+			const FIntVector3 BMin = WorldToNearBrick(FVector3f(Box.Min)).ComponentMax(NearMapBoxMinGlobalBrick);
+			const FIntVector3 BMax = WorldToNearBrick(FVector3f(Box.Max)).ComponentMin(NearMax);
+			if ((BMax - BMin).GetMin() < 0) return;
+			for (int32 z = BMin.Z; z <= BMax.Z; ++z)
+			{
+				for (int32 y = BMin.Y; y <= BMax.Y; ++y)
+				{
+					for (int32 x = BMin.X; x <= BMax.X; ++x)
+					{
+						const FIntVector3 Key(x, y, z);
+						FBrickRecord* Ex = NearBricksTable.Find(Key);
+						if (!Ex)
+						{
+							FBrickRecord NewRec;
+							NewRec.WorldBrickCoord = Key;
+							NewRec.bDirty = true;
+							NearBricksTable.Add(Key, MoveTemp(NewRec));
+							NearActiveBrickKeys.Add(Key);
+							NearCandidateBricks.AddUnique(Key);
+						}
+						else if (!Ex->bDirty)
+						{
+							Ex->bDirty = true;
+							NearCandidateBricks.AddUnique(Key);
+						}
+					}
+				}
+			}
+		};
+
+		if (NearActiveBrickKeys.IsEmpty() || Upload->NearReprojection.bNeedsReprojection || bDoFullRescan)
+		{
+			const FBox NearWorldBox(
+				FVector(Upload->NearWorldOriginCm),
+				FVector(Upload->NearWorldOriginCm) + FVector(
+					BrickGIConstants::NearBricksXY * NearBrickSize,
+					BrickGIConstants::NearBricksXY * NearBrickSize,
+					BrickGIConstants::NearBricksZ * NearBrickSize));
+			for (const auto& Pair : TrackedPrimitives)
+			{
+				if (Pair.Key.IsValid() && Pair.Value.WorldBounds.Intersect(NearWorldBox))
+				{
+					if (NearActiveBrickKeys.IsEmpty() || Upload->NearReprojection.bNeedsReprojection)
+					{
+						MarkNearBoxDirty(Pair.Value.WorldBounds);
+					}
+				}
+			}
+			for (const auto& Pair : TrackedLandscapeComps)
+			{
+				if (Pair.Key.IsValid() && Pair.Value.Intersect(NearWorldBox))
+				{
+					if (NearActiveBrickKeys.IsEmpty() || Upload->NearReprojection.bNeedsReprojection)
+					{
+						MarkNearBoxDirty(Pair.Value);
+					}
+				}
+			}
+		}
+		for (const FBox& DirtyBox : DrainedEmissiveBounds)
+		{
+			MarkNearBoxDirty(DirtyBox);
+		}
+
+		if (NearCandidateBricks.Num() > 1)
+		{
+			NearCandidateBricks.Sort([&](const FIntVector3& A, const FIntVector3& B)
+			{
+				const FVector3f CA((A.X + 0.5f) * NearBrickSize, (A.Y + 0.5f) * NearBrickSize, (A.Z + 0.5f) * NearBrickSize);
+				const FVector3f CB((B.X + 0.5f) * NearBrickSize, (B.Y + 0.5f) * NearBrickSize, (B.Z + 0.5f) * NearBrickSize);
+				return FVector3f::DistSquared(CA, CamPos) < FVector3f::DistSquared(CB, CamPos);
+			});
+		}
+
+		const int32 MaxNearVoxPerFrame = FMath::Clamp(CVarBrickGIBricksPerFrame.GetValueOnGameThread() / 2, 2, 12);
+		int32 NearVoxCount = 0;
+		while (!NearCandidateBricks.IsEmpty() && NearVoxCount < MaxNearVoxPerFrame)
+		{
+			const FIntVector3 GlobalCoord = NearCandidateBricks[0];
+			NearCandidateBricks.RemoveAt(0, 1, EAllowShrinking::No);
+			if (!IsInNearBox(GlobalCoord)) continue;
+			FBrickRecord* Rec = NearBricksTable.Find(GlobalCoord);
+			if (!Rec) continue;
+
+			const int32 DesiredPages = 8;
+			if (!Rec->bAllocated)
+			{
+				if (!BrickAllocator.Allocate(Rec->AtlasBias)) break;
+				if (!VisFacesAllocator.AllocatePages(DesiredPages, Rec->PageList))
+				{
+					BrickAllocator.Free(Rec->AtlasBias);
+					break;
+				}
+				Rec->bAllocated = true;
+			}
+			Rec->AllocationGen = ++NextAllocationGen;
+			FBrickGIDispatchBrickGPU Cmd;
+			Cmd.BrickCoord = GlobalCoord - NearMapBoxMinGlobalBrick;
+			Cmd.AtlasBiasPacked = uint32(Rec->AtlasBias.X) | (uint32(Rec->AtlasBias.Y) << 16);
+			Cmd.TriStart = 0u;
+			Cmd.TriCount = 0u;
+			Cmd.PageTableStart = uint32(Upload->NearBrickPageTable.Num());
+			Cmd.PageCount = uint32(Rec->PageList.Num());
+			Upload->NearBrickPageTable.Append(Rec->PageList);
+			Upload->NearBricksToVoxelize.Add(Cmd);
+			Rec->bDirty = false;
+			Rec->bVoxelized = true;
+			NearWaitForInjectBricks.AddUnique(GlobalCoord);
+			++NearVoxCount;
+		}
+
+		const int32 MaxNearLight = FMath::Clamp(MaxLightingBricks / 2, 4, 16);
+		TSet<FIntVector3> ScheduledNear;
+		auto TryAddNearLight = [&](const FIntVector3& Key) -> bool
+		{
+			if (Upload->NearBricksToLight.Num() >= MaxNearLight || ScheduledNear.Contains(Key) || !IsInNearBox(Key)) return false;
+			FBrickRecord* Rec = NearBricksTable.Find(Key);
+			if (!Rec || !Rec->bAllocated || !Rec->bVoxelized) return false;
+			FBrickGIDispatchBrickGPU Cmd;
+			Cmd.BrickCoord = Key - NearMapBoxMinGlobalBrick;
+			Cmd.AtlasBiasPacked = uint32(Rec->AtlasBias.X) | (uint32(Rec->AtlasBias.Y) << 16);
+			Cmd.TriStart = 0u;
+			Cmd.TriCount = 0u;
+			Cmd.PageTableStart = 0u;
+			Cmd.PageCount = uint32(Rec->PageList.Num());
+			Upload->NearBricksToLight.Add(Cmd);
+			Rec->LastLitFrame = FrameCounter;
+			ScheduledNear.Add(Key);
+			return true;
+		};
+
+		int32 DrainedNearInject = 0;
+		while (DrainedNearInject < NearWaitForInjectBricks.Num() && Upload->NearBricksToLight.Num() < MaxNearLight)
+		{
+			TryAddNearLight(NearWaitForInjectBricks[DrainedNearInject]);
+			++DrainedNearInject;
+		}
+		if (DrainedNearInject > 0)
+		{
+			NearWaitForInjectBricks.RemoveAt(0, DrainedNearInject, EAllowShrinking::No);
+		}
+		const int32 NumNearKeys = NearActiveBrickKeys.Num();
+		if (bPeriodicLightingDue && NumNearKeys > 0 && Upload->NearBricksToLight.Num() < MaxNearLight)
+		{
+			int32 Cursor = NearLightingRoundRobinCursor;
+			for (int32 Step = 0; Step < NumNearKeys && Upload->NearBricksToLight.Num() < MaxNearLight; ++Step)
+			{
+				const int32 Idx = (NearLightingRoundRobinCursor + Step) % NumNearKeys;
+				Cursor = (Idx + 1) % NumNearKeys;
+				TryAddNearLight(NearActiveBrickKeys[Idx]);
+			}
+			NearLightingRoundRobinCursor = Cursor;
+		}
+		Upload->TotalActiveNearBricks = NearActiveBrickKeys.Num();
+	}
+
 	Upload->HitMaxAllocationGen = NextAllocationGen;
 	if (bMeasureCpu)
 	{
@@ -2517,4 +2842,18 @@ void UBrickGISubsystem::ForceFullSyncUpdate(int32 MaxIterations)
 			break;
 		}
 	}
+}
+
+void UBrickGISubsystem::MarkEmissiveBoundsDirty(const FBox& WorldBounds)
+{
+	if (WorldBounds.IsValid)
+	{
+		PendingEmissiveDirtyBounds.Add(WorldBounds);
+	}
+}
+
+void UBrickGISubsystem::MarkWorldSphereDirty(const FVector& Center, float Radius)
+{
+	const double ClampedR = FMath::Max(double(Radius), 10.0);
+	MarkEmissiveBoundsDirty(FBox(Center - FVector(ClampedR), Center + FVector(ClampedR)));
 }

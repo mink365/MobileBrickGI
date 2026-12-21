@@ -30,6 +30,7 @@ RWByteAddressBuffer RWBrickGroupBitMask;    // 64 KB    (32x32x8 groups x 8 byte
 uint NumDispatchBricks;
 uint WriteLegacyMasks;
 uint HasTempSolidMask;
+uint GroupShiftXY;
 
 // Step A: Reset BrickBitMask + write BrickTexture + set BrickGroupBitMask for dirty bricks
 [numthreads(64, 1, 1)]
@@ -71,11 +72,11 @@ void BrickPrepareCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 	}
 
-	// Set bit in 64-bit BrickGroupBitMask ByteAddressBuffer
+	// Set bit in 64-bit BrickGroupBitMask ByteAddressBuffer (GroupShiftXY=5 for Far 32x32x8, 3 for Near 8x8x4)
 	uint3 GroupCoord = uint3(Cmd.BrickCoord) >> 2u;
 	uint3 InGroup    = uint3(Cmd.BrickCoord) & 3u;
 	uint  BitIdx     = InGroup.x + (InGroup.y << 2u) + (InGroup.z << 4u);
-	uint  ByteOffset = ((GroupCoord.x + (GroupCoord.y << 5u) + (GroupCoord.z << 10u)) << 3u) + ((BitIdx >= 32u) ? 4u : 0u);
+	uint  ByteOffset = ((GroupCoord.x + (GroupCoord.y << GroupShiftXY) + (GroupCoord.z << (GroupShiftXY * 2u))) << 3u) + ((BitIdx >= 32u) ? 4u : 0u);
 	RWBrickGroupBitMask.InterlockedOr(ByteOffset, 1u << (BitIdx & 31u));
 }
 
@@ -380,6 +381,6 @@ void BrickClearCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	uint3 GroupCoord = uint3(Cmd.BrickCoord) >> 2u;
 	uint3 InGroup    = uint3(Cmd.BrickCoord) & 3u;
 	uint  BitIdx     = InGroup.x + (InGroup.y << 2u) + (InGroup.z << 4u);
-	uint  ByteOffset = ((GroupCoord.x + (GroupCoord.y << 5u) + (GroupCoord.z << 10u)) << 3u) + ((BitIdx >= 32u) ? 4u : 0u);
+	uint  ByteOffset = ((GroupCoord.x + (GroupCoord.y << GroupShiftXY) + (GroupCoord.z << (GroupShiftXY * 2u))) << 3u) + ((BitIdx >= 32u) ? 4u : 0u);
 	RWBrickGroupBitMask.InterlockedAnd(ByteOffset, ~(1u << (BitIdx & 31u)));
 }
