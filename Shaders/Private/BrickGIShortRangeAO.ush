@@ -1,0 +1,175 @@
+#pragma once
+
+// ============================================================================
+// BrickGIShortRangeAO.ush (Spec 015 / Pack 8 — On-Demand Visibility Bitmask AO):
+// Inspired by Therrien et al. "Screen Space Indirect Lighting with Visibility Bitmask"
+// (VBGI/VBAO) and UE 5.5+ Lumen Short-Range AO.
+//
+// Runs inline inside half-res IntegrateScreenProbesCS / IntegrateNeuralScreenProbesCS
+// when r.BrickGI.ShortRangeAO=1 (0 extra RenderPass, 0 extra VRAM, compiled out when 0):
+//   - 2 orthogonal screen-space slices rotated by IGN + temporal FrameIndex
+//   - 2 quadratic taps per side (8 SceneDepthTex loads total, L1-cache local)
+//   - 16-bit hemisphere sector bitmask with virtual finite thickness (zero dark halo on thin geo)
+//   - Outputs both Short-Range Contact AO and Bent Normal for micro-crevice GI deflection
+// ============================================================================
+
+void ComputeBrickGIShortRangeVBAO(
+	Texture2D<float> DepthTex,
+	uint2  GIPx,
+	uint2  FullPixelPos,
+	float2 PixelNDC,
+	float  DeviceZ,
+	float  LinearDepth,
+	float3 RelPos,
+	float3 WorldNorm,
+	float4x4 InClipToCamRelWorld,
+	float4 InViewRectMinSize,
+	float4 InPixelToNDCScaleBias,
+	uint   InFrameIndex,
+	float  RadiusCm,
+	float  Intensity,
+	out bhalf  OutAO,
+	out bhalf3 OutBentNorm)
+{
+	OutAO       = bhalf(1.0);
+	OutBentNorm = bhalf3(WorldNorm);
+
+	if (RadiusCm <= 1.0 || Intensity <= 0.001 || LinearDepth <= 5.0 || LinearDepth > 12000.0)
+	{
+		return;
+	}
+
+	// View direction towards camera (RelPos = WorldPos - CameraWorldPos)
+	float  RelDistSq = max(dot(RelPos, RelPos), 1e-4);
+	float3 V         = (-RelPos) * rsqrt(RelDistSq);
+
+	// Exact screen-space radius in full-res pixels via local NDC->CamRel derivative (0 extra matrices)
+	float4 RightH   = mul(float4(PixelNDC + float2(InPixelToNDCScaleBias.x * 8.0, 0.0), DeviceZ, 1.0), InClipToCamRelWorld);
+	float3 RelRight = RightH.xyz * rcp(RightH.w);
+	float  CmPerPx  = max(length(RelRight - RelPos) * 0.125, 0.05);
+	float  ScreenRadiusPx = clamp(RadiusCm * rcp(CmPerPx), 4.0, 44.0);
+
+	// Distance-scaled self-intersection bias prevents false darkening on flat grazing surfaces
+	float3 BiasedRelPos = RelPos + WorldNorm * clamp(LinearDepth * 0.004, 0.8, 4.0);
+	float  RadiusSq     = RadiusCm * RadiusCm;
+	float  ThicknessCm  = clamp(RadiusCm * 0.30, 8.0, 24.0);
+
+	int2 ViewMin = int2(InViewRectMinSize.xy);
+	int2 ViewMax = int2(InViewRectMinSize.xy + InViewRectMinSize.zw) - 1;
+
+	// Spatiotemporal Interleaved Gradient Noise for 2 orthogonal slices + step jitter
+	float2 IgnPos     = float2(GIPx) + 5.588238 * float(InFrameIndex & 63u);
+	float  Ign        = frac(52.9829189 * frac(dot(IgnPos, float2(0.06711056, 0.00583715))));
+	float  BasePhi    = 3.14159265 * Ign;
+	float  StepJitter = frac(Ign * 13.37 + 0.25);
+
+	float  AOAccum      = 0.0;
+	float  WeightSum    = 0.0;
+	float3 BentAccum    = float3(0.0, 0.0, 0.0);
+
+	[unroll]
+	for (uint s = 0u; s < 2u; ++s)
+	{
+		float  Phi = BasePhi + float(s) * 1.57079633;
+		float2 SliceDirPx;
+		sincos(Phi, SliceDirPx.y, SliceDirPx.x);
+
+		// Construct 3D slice tangent T orthogonal to V in camera-relative world space
+		float4 TanH = mul(float4(PixelNDC + SliceDirPx * InPixelToNDCScaleBias.xy * 4.0, DeviceZ, 1.0), InClipToCamRelWorld);
+		float3 TanW = TanH.xyz * rcp(TanH.w) - RelPos;
+		float3 T    = TanW - V * dot(TanW, V);
+		float  TLenSq = dot(T, T);
+		if (TLenSq < 1e-6)
+		{
+			continue;
+		}
+		T *= rsqrt(TLenSq);
+
+		// Project surface normal onto slice plane spanned by (T, V)
+		float3 SliceOrtho = cross(V, T);
+		float3 ProjN      = WorldNorm - SliceOrtho * dot(WorldNorm, SliceOrtho);
+		float  ProjNLenSq = dot(ProjN, ProjN);
+		if (ProjNLenSq < 1e-4)
+		{
+			continue;
+		}
+		float  ProjNLen = sqrt(ProjNLenSq);
+		float3 NSlice   = ProjN * rcp(ProjNLen);
+		float  NAngle   = atan2(dot(NSlice, T), dot(NSlice, V));
+
+		uint VisMask = 0u;
+
+		[unroll]
+		for (int Side = -1; Side <= 1; Side += 2)
+		{
+			[unroll]
+			for (uint st = 0u; st < 2u; ++st)
+			{
+				float  u   = (float(st) + 0.30 + 0.55 * StepJitter) * 0.5;
+				float  rPx = max(2.0, ScreenRadiusPx * (u * u));
+				int2   SamplePx = clamp(int2(FullPixelPos) + int2(round(SliceDirPx * (float(Side) * rPx))), ViewMin, ViewMax);
+				float  SampleDz = DepthTex.Load(int3(SamplePx, 0)).r;
+				if (SampleDz <= 1e-6)
+				{
+					continue;
+				}
+				float2 SampleNDC = float2(SamplePx) * InPixelToNDCScaleBias.xy + InPixelToNDCScaleBias.zw;
+				float4 SampleH   = mul(float4(SampleNDC, SampleDz, 1.0), InClipToCamRelWorld);
+				float3 SampleRel = SampleH.xyz * rcp(SampleH.w);
+				float3 Delta     = SampleRel - BiasedRelPos;
+				float  DistSq    = dot(Delta, Delta);
+				if (DistSq < 1.0 || DistSq > RadiusSq)
+				{
+					continue;
+				}
+
+				// Virtual finite-thickness back-face prevents thin geometry (curtains, pillars, foliage) from dark halos
+				float3 FrontDir = Delta * rsqrt(DistSq);
+				float3 BackVec  = Delta - V * ThicknessCm;
+				float3 BackDir  = BackVec * rsqrt(max(dot(BackVec, BackVec), 1.0));
+
+				float AFront = atan2(dot(FrontDir, T), dot(FrontDir, V));
+				float ABack  = atan2(dot(BackDir,  T), dot(BackDir,  V));
+				float ALo    = min(AFront, ABack);
+				float AHi    = max(AFront, ABack);
+
+				// Map onto normal-centered hemisphere [nAngle - pi/2, nAngle + pi/2] -> [0, 1] with grazing guard
+				float H0 = saturate((ALo - NAngle) * 0.31830989 + 0.5);
+				float H1 = saturate((AHi - NAngle) * 0.31830989 + 0.5);
+				if (H1 > H0 + 0.035)
+				{
+					uint b0 = min(uint(floor(H0 * 16.0)), 15u);
+					uint b1 = min(uint(ceil(H1  * 16.0)), 16u);
+					if (b1 > b0)
+					{
+						uint Count = b1 - b0;
+						uint Bits  = (Count >= 16u) ? 0xFFFFu : (((1u << Count) - 1u) << b0);
+						VisMask |= (Bits & 0xFFFFu);
+					}
+				}
+			}
+		}
+
+		uint  OpenMask  = (~VisMask) & 0xFFFFu;
+		float SliceAO   = float(countbits(OpenMask)) * (1.0 / 16.0);
+		float LeftOpen  = float(countbits(OpenMask & 0x00FFu)) * (1.0 / 8.0);
+		float RightOpen = float(countbits((OpenMask >> 8u) & 0x00FFu)) * (1.0 / 8.0);
+		float Tilt      = (RightOpen - LeftOpen) * 0.45;
+
+		AOAccum   += SliceAO * ProjNLen;
+		WeightSum += ProjNLen;
+		BentAccum += normalize(NSlice * (0.55 + 0.45 * SliceAO) + T * Tilt) * ProjNLen;
+	}
+
+	if (WeightSum > 1e-4)
+	{
+		float RawAO   = saturate(AOAccum * rcp(WeightSum));
+		float FinalAO = saturate(lerp(1.0, RawAO, clamp(Intensity, 0.0, 2.0)));
+		// Floor minimum AO at 0.18 so occluded creases never crush to unphysical pure black
+		FinalAO       = max(FinalAO, 0.18);
+		float3 RawBent = normalize(BentAccum + WorldNorm * 0.25);
+		float3 FinalBent = normalize(lerp(WorldNorm, RawBent, saturate(Intensity * 0.70)));
+		OutAO       = bhalf(FinalAO);
+		OutBentNorm = bhalf3(FinalBent);
+	}
+}

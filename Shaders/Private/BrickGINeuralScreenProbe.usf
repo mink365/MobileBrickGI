@@ -9,6 +9,19 @@
 #include "/Engine/Private/TextureSampleFunctions.ush"
 #include "BrickGIHDDA.ush"
 #include "BrickGINeuralProbe.ush"
+#include "BrickGIShortRangeAO.ush"
+
+#if defined(BRICKGI_HIT_FEEDBACK) && BRICKGI_HIT_FEEDBACK
+// One bit per physical brick. The first plane is for mirror hits, the second
+// for diffuse. Slots are 6+6 bits, not CPU dispatch command atlas coordinates.
+RWBuffer<uint> RWBrickHitFeedback;
+uint HitFeedbackPhase;
+void BrickGIRecordHit(uint Slot, uint Plane)
+{
+	uint Word = Plane * (MAPPING_ATLAS_BRICKS_X * MAPPING_ATLAS_BRICKS_Y / 32u) + (Slot >> 5u);
+	InterlockedOr(RWBrickHitFeedback[Word], 1u << (Slot & 31u));
+}
+#endif
 
 // ============================================================================
 // BrickGINeuralScreenProbe.usf (Spec 012)
@@ -30,7 +43,9 @@
 #define BRICKGI_NEURAL_RAY_MODE 1
 #endif
 
-#if BRICKGI_NEURAL_RAY_MODE == 2
+#if BRICKGI_NEURAL_RAY_MODE == 3
+	#define BRICKGI_NEURAL_RAY_COUNT 0 // selected per group in fused N8/N16
+#elif BRICKGI_NEURAL_RAY_MODE == 2
 	#define BRICKGI_NEURAL_RAY_COUNT 8
 #elif BRICKGI_NEURAL_RAY_MODE == 1
 	#define BRICKGI_NEURAL_RAY_COUNT 16
@@ -42,6 +57,10 @@
 #define BRICKGI_NEURAL_KPCN 1
 #endif
 
+#ifndef BRICKGI_NEURAL_ADAPTIVE_BUDGET
+#define BRICKGI_NEURAL_ADAPTIVE_BUDGET 0
+#endif
+
 #ifndef BRICKGI_SPECULAR_GI
 #define BRICKGI_SPECULAR_GI 0
 #endif
@@ -50,7 +69,13 @@
 #define BRICKGI_NORMAL_DECODE_MODE 0
 #endif
 
-#if BRICKGI_NEURAL_RAY_COUNT == 8
+#ifndef BRICKGI_SHORT_RANGE_AO
+#define BRICKGI_SHORT_RANGE_AO 0
+#endif
+
+#if BRICKGI_NEURAL_RAY_MODE == 3
+	#define NEURAL_RAY_GRID_X       4u // Y and sub-grid X depend on the queue
+#elif BRICKGI_NEURAL_RAY_COUNT == 8
 	#define NEURAL_PROBES_PER_GROUP 4u
 	#define NEURAL_RAY_GRID_X       4u
 	#define NEURAL_RAY_GRID_Y       2u
@@ -92,6 +117,9 @@ uint     NormalDecodeMode;
 uint     HasGBufferB;
 uint     HasGBufferC;
 uint     HasScreenTrace;
+uint     HasMiniHZB;
+uint     UseMirrorTemporalReuse;
+uint     HasPrevSpecularHistory;
 uint     UseNeuralKPCN;
 uint     UseGuidedSampling;
 uint     FrameIndex;
@@ -99,9 +127,15 @@ uint     QuarterRate;
 uint     HalfResShift;
 uint     MaxActiveTraceProbes;
 uint     ProbesPerGroupParam;
+uint     NeuralAdaptiveMode;
+uint     NeuralBudgetPercent;
+uint     LightChangeBurst;
+uint     TraceQueueIndex;
 float    PreExposure;
 float    IndirectIntensity;
 float    TemporalAlpha;
+float    ShortRangeAORadius;
+float    ShortRangeAOIntensity;
 float    SpecularMaxRoughness;
 float    NeuralMirrorMaxRoughness;
 float    SpecularSkyScale;
@@ -110,6 +144,7 @@ uint     MaxMirrorTiles;
 
 uint2  ProbeGridSize;
 uint2  GIMapSize;
+uint2  MiniHZBMip1Size;
 float2 InvGIMapSize;
 
 // World / VoxelRT HDDA resources
@@ -158,9 +193,13 @@ RWTexture2D<float3> RWProbeIrradianceMip;
 Texture2D<float3>   PrevIndirectHistoryTex;
 Texture2D<float>    PrevIndirectHistoryDepthTex;
 Texture2D<float>    HalfResLinearDepthTex;
+Texture2D<float>    MiniHZBMip1Tex;
+Texture2D<float3>   PrevSpecularHistoryTex;
+Texture2D<float>    PrevSpecularHitDistTex;
 RWTexture2D<float3> RWIndirectHistoryOut;
 RWTexture2D<float>  RWIndirectHistoryDepthOut;
 RWTexture2D<float3> RWSpecularHistoryOut;
+RWTexture2D<float>  RWSpecularHitDistOut;
 
 // ============================================================================
 // Shared Geometry & Encoding Helpers (bit-exact match with BrickGIScreenProbe.usf)
@@ -263,25 +302,113 @@ float3 NeuralRGBToYCoCg(float3 RGB)
 // ============================================================================
 // Pass 1: GenerateAndReprojectNeuralProbesCS (7 UAVs <= ES3_1 8-UAV limit)
 // ============================================================================
-groupshared uint GsNeuralGenCount;
-groupshared uint GsNeuralGenBase;
+groupshared uint GsNeuralGenCount[2];
+groupshared uint GsNeuralGenBase[2];
+
+#if BRICKGI_NEURAL_ADAPTIVE_BUDGET
+// Six disjoint 64-bit ballots, emulated with 32-bit atomics so this works on ES3_1.
+// Category 0 has no valid history. Categories 1 and 2 guarantee a refresh every
+// eight frames. Categories 3 and 4 preserve 4-frame QuarterRate coverage before
+// unscheduled gap fillers (5), preventing reactive probes from starving unvisited ones.
+groupshared uint GsNeuralPriority[12];
+groupshared uint GsTempHotCount;
+
+uint NeuralBudgetClass(uint2 Coord, bool HasHistory, bool Scheduled, FBrickGINeuralLatent L)
+{
+	if (!HasHistory) return 0u;
+	// HistAge is the effective number of samples, not elapsed time. Split each
+	// 2x2 phase into two staggered deadlines, or cover all Scheduled probes during a light-change burst.
+	bool Deadline = Scheduled && ((LightChangeBurst != 0u) || ((((Coord.x ^ Coord.y) >> 1u) ^ (FrameIndex >> 2u)) & 1u) == 0u);
+	float Y = max(float(L.z0.x) * BRICKGI_INV_SQRT_PI, 0.02);
+	bool TempHot = L.aux.z > bhalf(0.20) || L.aux.w < bhalf(2.0);
+	if (TempHot)
+	{
+		InterlockedAdd(GsTempHotCount, 1u);
+	}
+	bool Reactive = TempHot || float(L.aux.y) > 3.25 * Y * Y;
+	return Deadline ? (Reactive ? 1u : 2u) : (Scheduled ? (Reactive ? 3u : 4u) : 5u);
+}
+
+// Called by all 64 lanes, including sky and the padded edges. A rotating
+// permutation breaks ties without depending on the GPU's atomic execution order.
+bool SelectNeuralProbe(uint Priority, uint GroupIndex, uint2 Tile, out uint Queue)
+{
+	uint Order = (37u * GroupIndex + 23u * FrameIndex + 13u * Tile.x + 17u * Tile.y) & 63u;
+	uint Bit = 1u << (Order & 31u);
+	if (Priority < 6u)
+	{
+		InterlockedOr(GsNeuralPriority[2u * Priority + (Order >> 5u)], Bit);
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	Queue = 0u;
+	if (Priority >= 6u) return false;
+	uint Rank = 0u;
+	uint SurfaceCount = 0u;
+	uint Mandatory = 0u;
+	uint MandatoryHot = 0u;
+	uint HotCount = 0u;
+	[unroll]
+	for (uint i = 0u; i < 6u; ++i)
+	{
+		uint Lo = GsNeuralPriority[2u * i];
+		uint Hi = GsNeuralPriority[2u * i + 1u];
+		uint Size = countbits(Lo) + countbits(Hi);
+		if (Priority == i)
+		{
+			uint Earlier = (Order < 32u) ? countbits(Lo & (Bit - 1u))
+				: countbits(Lo) + countbits(Hi & (Bit - 1u));
+			Rank = SurfaceCount + Earlier;
+		}
+		SurfaceCount += Size;
+		if (i == 1u) MandatoryHot = SurfaceCount;
+		if (i == 2u) Mandatory = SurfaceCount;
+		if (i == 3u) HotCount = MandatoryHot + Size;
+	}
+
+	// One token = 8 rays. Never omit a disoccluded or overdue probe even if
+	// that exceeds the target. During a lighting change burst or tile-wide temporal
+	// transient, prioritize full N8 spatial coverage over N16 upgrades.
+	uint Tokens = max(Mandatory, (SurfaceCount * NeuralBudgetPercent + 399u) / 400u);
+	uint Upgrades = 0u;
+	const bool bSuppressUpgrades = (LightChangeBurst != 0u) || (GsTempHotCount >= 3u);
+	if (NeuralAdaptiveMode >= 2u && !bSuppressUpgrades)
+	{
+		// Upgrading a mandatory probe costs one extra token, any other hot
+		// probe needs two. Reserve at least 80% of the tokens for coverage.
+		uint Spare = Tokens - Mandatory;
+		Upgrades = min(min(HotCount, Tokens / 5u), min(Spare, (Spare + MandatoryHot) / 2u));
+		uint HotRank = (Priority < 2u) ? Rank : ((Priority == 3u) ? Rank - Mandatory + MandatoryHot : 64u);
+		Queue = (HotRank < Upgrades) ? 1u : 0u;
+	}
+	return Rank < Tokens - Upgrades;
+}
+#endif
 
 [numthreads(8, 8, 1)]
 void GenerateAndReprojectNeuralProbesCS(
 	uint3 DispatchThreadId : SV_DispatchThreadID,
 	uint  GroupIndex : SV_GroupIndex)
 {
-	if (GroupIndex == 0u)
+	if (GroupIndex < 2u)
 	{
-		GsNeuralGenCount = 0u;
-		GsNeuralGenBase  = 0u;
+		GsNeuralGenCount[GroupIndex] = 0u;
+		GsNeuralGenBase[GroupIndex] = 0u;
 	}
+#if BRICKGI_NEURAL_ADAPTIVE_BUDGET
+	if (GroupIndex < 12u) GsNeuralPriority[GroupIndex] = 0u;
+	if (GroupIndex == 0u) GsTempHotCount = 0u;
+#endif
 	GroupMemoryBarrierWithGroupSync();
 
 	uint2 ProbeCoord = DispatchThreadId.xy;
 	bool  bInBounds  = all(ProbeCoord < ProbeGridSize);
 	bool  bEmitTrace = false;
 	uint  LocalSlot  = 0u;
+	uint  QueueIndex = 0u;
+#if BRICKGI_NEURAL_ADAPTIVE_BUDGET
+	uint  Priority = 6u;
+#endif
 	uint  TraceMeta  = 0u;
 	FBrickGIActiveTraceLatentGPU PackedHist;
 	PackedHist.w0 = uint4(0u, 0u, 0u, 0u);
@@ -401,10 +528,13 @@ void GenerateAndReprojectNeuralProbesCS(
 
 			StoreProbeLatent(RWProbeLatent, RWProbeLatentAux, ProbeCoord, OutL);
 
-			if (bScheduledTrace || !bHasValidHist)
+#if BRICKGI_NEURAL_ADAPTIVE_BUDGET
+			Priority = NeuralBudgetClass(ProbeCoord, bHasValidHist, bScheduledTrace, OutL);
+#else
+			bEmitTrace = bScheduledTrace || !bHasValidHist;
+			if (bEmitTrace)
+#endif
 			{
-				bEmitTrace = true;
-				InterlockedAdd(GsNeuralGenCount, 1u, LocalSlot);
 				TraceMeta  = (ProbeCoord.x & 0xFFFFu) | ((ProbeCoord.y & 0x7FFFu) << 16u) | (bHasValidHist ? 0x80000000u : 0u);
 				PackedHist = PackActiveTraceLatent(OutL);
 				if (!bHasValidHist && GuideWAcc > bhalf(1e-3))
@@ -418,37 +548,62 @@ void GenerateAndReprojectNeuralProbesCS(
 		}
 	}
 
+#if BRICKGI_NEURAL_ADAPTIVE_BUDGET
+	bEmitTrace = SelectNeuralProbe(Priority, GroupIndex, ProbeCoord >> 3u, QueueIndex);
+#endif
+	if (bEmitTrace)
+	{
+		InterlockedAdd(GsNeuralGenCount[QueueIndex], 1u, LocalSlot);
+	}
 	GroupMemoryBarrierWithGroupSync();
 
-	if (GroupIndex == 0u && GsNeuralGenCount > 0u)
+	// Queue 0 grows from the front, promoted N16 probes from the back. Each
+	// surface enters at most one queue, so the existing grid-sized buffers fit.
+	// A single writer initializes Y/Z even when only the second queue is active.
+#if BRICKGI_NEURAL_ADAPTIVE_BUDGET
+	const bool FusedDispatch = NeuralAdaptiveMode == 3u;
+	if (FusedDispatch && all(ProbeCoord == 0u))
 	{
-		InterlockedAdd(RWActiveTraceCounter[0], GsNeuralGenCount, GsNeuralGenBase);
+		RWTraceIndirectArgs[1] = 1u;
+		RWTraceIndirectArgs[2] = 1u;
+	}
+#else
+	const bool FusedDispatch = false;
+#endif
+	uint Q = GroupIndex & 1u;
+	if (GroupIndex < 2u && GsNeuralGenCount[Q] > 0u)
+	{
+		uint Base;
+		InterlockedAdd(RWActiveTraceCounter[Q], GsNeuralGenCount[Q], Base);
+		GsNeuralGenBase[Q] = Base;
 		// Exact telescoping group-count increment: sum(ceil(End/PPG) - ceil(Start/PPG)) == ceil(Total/PPG)!
 		// Eliminates BOTH ClearBuffer and SetupNeuralTraceIndirectArgs for 32-Ray, 16-Ray, AND 8-Ray!
-		uint PPG          = max(ProbesPerGroupParam, 1u);
-		uint StartSlot    = min(GsNeuralGenBase, MaxActiveTraceProbes);
-		uint EndSlot      = min(GsNeuralGenBase + GsNeuralGenCount, MaxActiveTraceProbes);
+		uint Arg          = FusedDispatch ? 0u : Q * 6u; // offset 3 remains reserved for mirror tiles
+		uint PPG          = Q == 0u ? max(ProbesPerGroupParam, 1u) : 2u;
+		uint StartSlot    = min(Base, MaxActiveTraceProbes);
+		uint EndSlot      = min(Base + GsNeuralGenCount[Q], MaxActiveTraceProbes);
 		uint GroupsBefore = (StartSlot + PPG - 1u) / PPG;
 		uint GroupsAfter  = (EndSlot   + PPG - 1u) / PPG;
 		uint DeltaGroups  = GroupsAfter - GroupsBefore;
 		if (DeltaGroups > 0u)
 		{
 			uint DummyGroup;
-			InterlockedAdd(RWTraceIndirectArgs[0], DeltaGroups, DummyGroup);
+			InterlockedAdd(RWTraceIndirectArgs[Arg], DeltaGroups, DummyGroup);
 		}
-		if (StartSlot == 0u && EndSlot > 0u)
+		if (!FusedDispatch && StartSlot == 0u && EndSlot > 0u)
 		{
-			RWTraceIndirectArgs[1] = 1u;
-			RWTraceIndirectArgs[2] = 1u;
+			RWTraceIndirectArgs[Arg + 1u] = 1u;
+			RWTraceIndirectArgs[Arg + 2u] = 1u;
 		}
 	}
 	GroupMemoryBarrierWithGroupSync();
 
 	if (bEmitTrace)
 	{
-		uint Slot = GsNeuralGenBase + LocalSlot;
+		uint Slot = GsNeuralGenBase[QueueIndex] + LocalSlot;
 		if (Slot < MaxActiveTraceProbes)
 		{
+			if (QueueIndex != 0u) Slot = MaxActiveTraceProbes - 1u - Slot;
 			RWActiveTraceMeta[Slot]   = TraceMeta;
 			RWActiveTraceLatent[Slot] = PackedHist;
 		}
@@ -493,6 +648,11 @@ float3 SampleCosineMixedHemisphereWithBasis(float2 Xi, float3 N, float3 Tangent,
 // Projects uniform upper-hemisphere rays -> 17D SH9-Y + SH4-CoCg + M2_Y,
 // then applies Model A Neural Temporal Gate MLP (6->8->3) on RayIdx == 0.
 // ============================================================================
+#ifndef BRICKGI_USE_WAVE_REDUCE
+#define BRICKGI_USE_WAVE_REDUCE 0
+#endif
+
+// 2-Barrier LDS reduction fallback (used on ES3_1 / Wave16 platforms; bypassed at runtime on Wave32/64 via butterfly shuffle!)
 groupshared float4 GsN0[32]; // Y0, Y1x, Y1y, Y1z
 groupshared float4 GsN1[32]; // Y20, Y21, Y22, Y23
 groupshared float4 GsN2[32]; // Co0, Co1x, Co1y, Co1z
@@ -504,14 +664,40 @@ void TraceNeuralScreenProbesCS(
 	uint3 GroupId : SV_GroupID,
 	uint  GroupIndex : SV_GroupIndex)
 {
+#if BRICKGI_NEURAL_RAY_MODE == 3
+	// The two queues are rounded independently. The boundary is uniform for
+	// every lane in a group, including the tail of a partially occupied group.
+	const uint BaseCount     = min(ActiveTraceCounterSRV[0], MaxActiveTraceProbes);
+	const uint BaseGroups    = (BaseCount + 3u) >> 2u;
+	const bool bGroup16      = GroupId.x >= BaseGroups;
+	const uint LaneShift     = bGroup16 ? 4u : 3u;
+	const uint LocalProbeIdx = GroupIndex >> LaneShift;
+	const uint LocalBase     = LocalProbeIdx << LaneShift;
+	const uint RayIdx        = GroupIndex - LocalBase;
+	const uint QueueSlot     = (bGroup16 ? (GroupId.x - BaseGroups) * 2u : GroupId.x * 4u) + LocalProbeIdx;
+	const uint ActiveCount   = bGroup16 ? min(ActiveTraceCounterSRV[1], MaxActiveTraceProbes) : BaseCount;
+	const uint SafeSlot      = min(QueueSlot, MaxActiveTraceProbes - 1u);
+	const uint ProbeSlot     = bGroup16 ? MaxActiveTraceProbes - 1u - SafeSlot : SafeSlot;
+	const float InvN         = bGroup16 ? (1.0 / 16.0) : (1.0 / 8.0);
+	const uint SubShift      = bGroup16 ? 2u : 1u;
+	const float2 InvSubGrid  = float2(bGroup16 ? 0.25 : 0.5, 0.5);
+	const float2 InvRayGrid  = float2(0.25, bGroup16 ? 0.25 : 0.5);
+#else
+	const bool bGroup16      = BRICKGI_NEURAL_RAY_COUNT == 16;
 	const uint LocalProbeIdx = GroupIndex / uint(BRICKGI_NEURAL_RAY_COUNT);
 	const uint RayIdx        = GroupIndex - LocalProbeIdx * uint(BRICKGI_NEURAL_RAY_COUNT);
 	const uint LocalBase     = LocalProbeIdx * uint(BRICKGI_NEURAL_RAY_COUNT);
-	const uint ProbeSlot     = GroupId.x * NEURAL_PROBES_PER_GROUP + LocalProbeIdx;
+	const uint QueueSlot     = GroupId.x * NEURAL_PROBES_PER_GROUP + LocalProbeIdx;
+	const uint ProbeSlot     = TraceQueueIndex == 0u ? QueueSlot : MaxActiveTraceProbes - 1u - QueueSlot;
 
-	uint ActiveCount = min(ActiveTraceCounterSRV[0], MaxActiveTraceProbes);
+	uint ActiveCount = min(ActiveTraceCounterSRV[TraceQueueIndex], MaxActiveTraceProbes);
+	const float InvN         = 1.0 / float(BRICKGI_NEURAL_RAY_COUNT);
+	const uint SubShift      = NEURAL_SUB_GRID_X == 2u ? 1u : 2u;
+	const float2 InvSubGrid  = float2(1.0 / float(NEURAL_SUB_GRID_X), 1.0 / float(NEURAL_SUB_GRID_Y));
+	const float2 InvRayGrid  = float2(1.0 / float(NEURAL_RAY_GRID_X), 1.0 / float(NEURAL_RAY_GRID_Y));
+#endif
 
-	bool   bValidLane   = (ProbeSlot < ActiveCount);
+	bool   bValidLane   = (QueueSlot < ActiveCount);
 	uint2  ProbeCoord   = uint2(0u, 0u);
 	bool   bHasPrevHist = false;
 	float3 WorldPos     = float3(0.0, 0.0, 0.0);
@@ -591,10 +777,10 @@ void TraceNeuralScreenProbesCS(
 		{
 			bool   bVMFLane   = ((RayIdx & 1u) != 0u);
 			uint   SubIdx     = RayIdx >> 1u;
-			uint   SubX       = SubIdx % NEURAL_SUB_GRID_X;
-			uint   SubY       = SubIdx / NEURAL_SUB_GRID_X;
+			uint   SubX       = SubIdx & ((1u << SubShift) - 1u);
+			uint   SubY       = SubIdx >> SubShift;
 			float2 SubJitter  = bVMFLane ? frac(Jitter + float2(0.38196601, 0.75487767)) : Jitter;
-			float2 SubXi      = (float2(SubX, SubY) + SubJitter) * float2(1.0 / float(NEURAL_SUB_GRID_X), 1.0 / float(NEURAL_SUB_GRID_Y));
+			float2 SubXi      = (float2(SubX, SubY) + SubJitter) * InvSubGrid;
 
 			float  ExpNeg2K    = exp(-2.0 * GuideKappa);
 			float  OneMinusExp = max(1.0 - ExpNeg2K, 1e-4);
@@ -636,7 +822,7 @@ void TraceNeuralScreenProbesCS(
 		{
 			uint  RayX = RayIdx % NEURAL_RAY_GRID_X;
 			uint  RayY = RayIdx / NEURAL_RAY_GRID_X;
-			float2 Xi  = (float2(RayX, RayY) + Jitter) * float2(1.0 / float(NEURAL_RAY_GRID_X), 1.0 / float(NEURAL_RAY_GRID_Y));
+			float2 Xi  = (float2(RayX, RayY) + Jitter) * InvRayGrid;
 			RayDir = SampleCosineMixedHemisphereWithBasis(Xi, WorldNorm, RayTangent, RayBitangent, RayInvRelPdf);
 		}
 
@@ -731,6 +917,9 @@ void TraceNeuralScreenProbesCS(
 			{
 				if (Hit.VisFaceTexel.x < VISFACES_ATLAS_SIZE)
 				{
+#if defined(BRICKGI_HIT_FEEDBACK) && BRICKGI_HIT_FEEDBACK
+					BrickGIRecordHit(Hit.AtlasSlot, 1u);
+#endif
 					RayRadiance = BrickVisFacesLighting.Load(int3(Hit.VisFaceTexel, 0));
 				}
 			}
@@ -764,64 +953,134 @@ void TraceNeuralScreenProbesCS(
 		LaneN4 = float2(YW * b8, YW * YW);
 	}
 
-	// 2-Barrier parallel reduction across each probe's slice inside the 32-lane SIMDGroup (zero deadlock!)
-	GsN0[GroupIndex] = LaneN0;
-	GsN1[GroupIndex] = LaneN1;
-	GsN2[GroupIndex] = LaneN2;
-	GsN3[GroupIndex] = LaneN3;
-	GsN4[GroupIndex] = LaneN4;
-	GroupMemoryBarrierWithGroupSync();
+	float4 Sum0 = float4(0.0, 0.0, 0.0, 0.0);
+	float4 Sum1 = float4(0.0, 0.0, 0.0, 0.0);
+	float4 Sum2 = float4(0.0, 0.0, 0.0, 0.0);
+	float4 Sum3 = float4(0.0, 0.0, 0.0, 0.0);
+	float2 Sum4 = float2(0.0, 0.0);
 
-#if BRICKGI_NEURAL_RAY_COUNT == 8
-	if (RayIdx < 4u)
+	// Spec 015 (Pack 8): Native Wave/SIMDGroup register butterfly reduction (0 LDS, 0 Barrier) on Wave32/64!
+	// Uses WaveGetLaneIndex() ^ stride so both Wave32 (NVIDIA/Apple AGX) and Wave64 (AMD RDNA) stay strictly
+	// within each 32-lane threadgroup AND within each 8-lane / 16-lane probe slice.
+#if BRICKGI_USE_WAVE_REDUCE
+	if (WaveGetLaneCount() >= 32u)
 	{
-		uint i0 = LocalBase + RayIdx;
-		uint i1 = i0 + 4u;
-		GsN0[i0] += GsN0[i1];
-		GsN1[i0] += GsN1[i1];
-		GsN2[i0] += GsN2[i1];
-		GsN3[i0] += GsN3[i1];
-		GsN4[i0] += GsN4[i1];
-	}
-#elif BRICKGI_NEURAL_RAY_COUNT == 16
-	if (RayIdx < 4u)
-	{
-		uint i0 = LocalBase + RayIdx;
-		GsN0[i0] = (GsN0[i0] + GsN0[i0 + 4u]) + (GsN0[i0 + 8u] + GsN0[i0 + 12u]);
-		GsN1[i0] = (GsN1[i0] + GsN1[i0 + 4u]) + (GsN1[i0 + 8u] + GsN1[i0 + 12u]);
-		GsN2[i0] = (GsN2[i0] + GsN2[i0 + 4u]) + (GsN2[i0 + 8u] + GsN2[i0 + 12u]);
-		GsN3[i0] = (GsN3[i0] + GsN3[i0 + 4u]) + (GsN3[i0 + 8u] + GsN3[i0 + 12u]);
-		GsN4[i0] = (GsN4[i0] + GsN4[i0 + 4u]) + (GsN4[i0 + 8u] + GsN4[i0 + 12u]);
-	}
-#else
-	if (RayIdx < 8u)
-	{
-		uint i0 = LocalBase + RayIdx;
-		GsN0[i0] = (GsN0[i0] + GsN0[i0 + 8u]) + (GsN0[i0 + 16u] + GsN0[i0 + 24u]);
-		GsN1[i0] = (GsN1[i0] + GsN1[i0 + 8u]) + (GsN1[i0 + 16u] + GsN1[i0 + 24u]);
-		GsN2[i0] = (GsN2[i0] + GsN2[i0 + 8u]) + (GsN2[i0 + 16u] + GsN2[i0 + 24u]);
-		GsN3[i0] = (GsN3[i0] + GsN3[i0 + 8u]) + (GsN3[i0 + 16u] + GsN3[i0 + 24u]);
-		GsN4[i0] = (GsN4[i0] + GsN4[i0 + 8u]) + (GsN4[i0 + 16u] + GsN4[i0 + 24u]);
-	}
+		const uint WaveLane = WaveGetLaneIndex();
+		Sum0 = LaneN0;
+		Sum1 = LaneN1;
+		Sum2 = LaneN2;
+		Sum3 = LaneN3;
+		Sum4 = LaneN4;
+#if BRICKGI_NEURAL_RAY_COUNT == 32
+		Sum0 += WaveReadLaneAt(Sum0, WaveLane ^ 16u);
+		Sum1 += WaveReadLaneAt(Sum1, WaveLane ^ 16u);
+		Sum2 += WaveReadLaneAt(Sum2, WaveLane ^ 16u);
+		Sum3 += WaveReadLaneAt(Sum3, WaveLane ^ 16u);
+		Sum4 += WaveReadLaneAt(Sum4, WaveLane ^ 16u);
 #endif
-	GroupMemoryBarrierWithGroupSync();
+#if BRICKGI_NEURAL_RAY_COUNT == 32 || BRICKGI_NEURAL_RAY_COUNT == 16
+		Sum0 += WaveReadLaneAt(Sum0, WaveLane ^ 8u);
+		Sum1 += WaveReadLaneAt(Sum1, WaveLane ^ 8u);
+		Sum2 += WaveReadLaneAt(Sum2, WaveLane ^ 8u);
+		Sum3 += WaveReadLaneAt(Sum3, WaveLane ^ 8u);
+		Sum4 += WaveReadLaneAt(Sum4, WaveLane ^ 8u);
+#elif BRICKGI_NEURAL_RAY_MODE == 3
+		[branch]
+		if (bGroup16)
+		{
+			Sum0 += WaveReadLaneAt(Sum0, WaveLane ^ 8u);
+			Sum1 += WaveReadLaneAt(Sum1, WaveLane ^ 8u);
+			Sum2 += WaveReadLaneAt(Sum2, WaveLane ^ 8u);
+			Sum3 += WaveReadLaneAt(Sum3, WaveLane ^ 8u);
+			Sum4 += WaveReadLaneAt(Sum4, WaveLane ^ 8u);
+		}
+#endif
+		Sum0 += WaveReadLaneAt(Sum0, WaveLane ^ 4u);
+		Sum1 += WaveReadLaneAt(Sum1, WaveLane ^ 4u);
+		Sum2 += WaveReadLaneAt(Sum2, WaveLane ^ 4u);
+		Sum3 += WaveReadLaneAt(Sum3, WaveLane ^ 4u);
+		Sum4 += WaveReadLaneAt(Sum4, WaveLane ^ 4u);
+
+		Sum0 += WaveReadLaneAt(Sum0, WaveLane ^ 2u);
+		Sum1 += WaveReadLaneAt(Sum1, WaveLane ^ 2u);
+		Sum2 += WaveReadLaneAt(Sum2, WaveLane ^ 2u);
+		Sum3 += WaveReadLaneAt(Sum3, WaveLane ^ 2u);
+		Sum4 += WaveReadLaneAt(Sum4, WaveLane ^ 2u);
+
+		Sum0 += WaveReadLaneAt(Sum0, WaveLane ^ 1u);
+		Sum1 += WaveReadLaneAt(Sum1, WaveLane ^ 1u);
+		Sum2 += WaveReadLaneAt(Sum2, WaveLane ^ 1u);
+		Sum3 += WaveReadLaneAt(Sum3, WaveLane ^ 1u);
+		Sum4 += WaveReadLaneAt(Sum4, WaveLane ^ 1u);
+	}
+	else
+#endif
+	{
+		// 2-Barrier parallel reduction across each probe's slice inside the 32-lane SIMDGroup (zero deadlock!)
+		GsN0[GroupIndex] = LaneN0;
+		GsN1[GroupIndex] = LaneN1;
+		GsN2[GroupIndex] = LaneN2;
+		GsN3[GroupIndex] = LaneN3;
+		GsN4[GroupIndex] = LaneN4;
+		GroupMemoryBarrierWithGroupSync();
+
+#if BRICKGI_NEURAL_RAY_COUNT != 32
+		if (RayIdx < 4u)
+		{
+			uint i0 = LocalBase + RayIdx;
+			uint i1 = i0 + 4u;
+			[branch]
+			if (bGroup16)
+			{
+				// N16 bases are 0 and 16, so the largest LDS index is 16+3+12=31.
+				GsN0[i0] = (GsN0[i0] + GsN0[i1]) + (GsN0[i0 + 8u] + GsN0[i0 + 12u]);
+				GsN1[i0] = (GsN1[i0] + GsN1[i1]) + (GsN1[i0 + 8u] + GsN1[i0 + 12u]);
+				GsN2[i0] = (GsN2[i0] + GsN2[i1]) + (GsN2[i0 + 8u] + GsN2[i0 + 12u]);
+				GsN3[i0] = (GsN3[i0] + GsN3[i1]) + (GsN3[i0 + 8u] + GsN3[i0 + 12u]);
+				GsN4[i0] = (GsN4[i0] + GsN4[i1]) + (GsN4[i0 + 8u] + GsN4[i0 + 12u]);
+			}
+			else
+			{
+				GsN0[i0] += GsN0[i1];
+				GsN1[i0] += GsN1[i1];
+				GsN2[i0] += GsN2[i1];
+				GsN3[i0] += GsN3[i1];
+				GsN4[i0] += GsN4[i1];
+			}
+		}
+#else
+		if (RayIdx < 8u)
+		{
+			uint i0 = LocalBase + RayIdx;
+			GsN0[i0] = (GsN0[i0] + GsN0[i0 + 8u]) + (GsN0[i0 + 16u] + GsN0[i0 + 24u]);
+			GsN1[i0] = (GsN1[i0] + GsN1[i0 + 8u]) + (GsN1[i0 + 16u] + GsN1[i0 + 24u]);
+			GsN2[i0] = (GsN2[i0] + GsN2[i0 + 8u]) + (GsN2[i0 + 16u] + GsN2[i0 + 24u]);
+			GsN3[i0] = (GsN3[i0] + GsN3[i0 + 8u]) + (GsN3[i0 + 16u] + GsN3[i0 + 24u]);
+			GsN4[i0] = (GsN4[i0] + GsN4[i0 + 8u]) + (GsN4[i0 + 16u] + GsN4[i0 + 24u]);
+		}
+#endif
+		GroupMemoryBarrierWithGroupSync();
+
+		if (RayIdx == 0u && bValidLane)
+		{
+#if BRICKGI_NEURAL_RAY_COUNT == 32
+			Sum0 = ((GsN0[0] + GsN0[1]) + (GsN0[2] + GsN0[3])) + ((GsN0[4] + GsN0[5]) + (GsN0[6] + GsN0[7]));
+			Sum1 = ((GsN1[0] + GsN1[1]) + (GsN1[2] + GsN1[3])) + ((GsN1[4] + GsN1[5]) + (GsN1[6] + GsN1[7]));
+			Sum2 = ((GsN2[0] + GsN2[1]) + (GsN2[2] + GsN2[3])) + ((GsN2[4] + GsN2[5]) + (GsN2[6] + GsN2[7]));
+			Sum3 = ((GsN3[0] + GsN3[1]) + (GsN3[2] + GsN3[3])) + ((GsN3[4] + GsN3[5]) + (GsN3[6] + GsN3[7]));
+			Sum4 = ((GsN4[0] + GsN4[1]) + (GsN4[2] + GsN4[3])) + ((GsN4[4] + GsN4[5]) + (GsN4[6] + GsN4[7]));
+#else
+			Sum0 = (GsN0[LocalBase] + GsN0[LocalBase + 1u]) + (GsN0[LocalBase + 2u] + GsN0[LocalBase + 3u]);
+			Sum1 = (GsN1[LocalBase] + GsN1[LocalBase + 1u]) + (GsN1[LocalBase + 2u] + GsN1[LocalBase + 3u]);
+			Sum2 = (GsN2[LocalBase] + GsN2[LocalBase + 1u]) + (GsN2[LocalBase + 2u] + GsN2[LocalBase + 3u]);
+			Sum3 = (GsN3[LocalBase] + GsN3[LocalBase + 1u]) + (GsN3[LocalBase + 2u] + GsN3[LocalBase + 3u]);
+			Sum4 = (GsN4[LocalBase] + GsN4[LocalBase + 1u]) + (GsN4[LocalBase + 2u] + GsN4[LocalBase + 3u]);
+#endif
+		}
+	}
 
 	if (RayIdx == 0u && bValidLane)
 	{
-#if BRICKGI_NEURAL_RAY_COUNT == 32
-		float4 Sum0 = ((GsN0[0] + GsN0[1]) + (GsN0[2] + GsN0[3])) + ((GsN0[4] + GsN0[5]) + (GsN0[6] + GsN0[7]));
-		float4 Sum1 = ((GsN1[0] + GsN1[1]) + (GsN1[2] + GsN1[3])) + ((GsN1[4] + GsN1[5]) + (GsN1[6] + GsN1[7]));
-		float4 Sum2 = ((GsN2[0] + GsN2[1]) + (GsN2[2] + GsN2[3])) + ((GsN2[4] + GsN2[5]) + (GsN2[6] + GsN2[7]));
-		float4 Sum3 = ((GsN3[0] + GsN3[1]) + (GsN3[2] + GsN3[3])) + ((GsN3[4] + GsN3[5]) + (GsN3[6] + GsN3[7]));
-		float2 Sum4 = ((GsN4[0] + GsN4[1]) + (GsN4[2] + GsN4[3])) + ((GsN4[4] + GsN4[5]) + (GsN4[6] + GsN4[7]));
-#else
-		float4 Sum0 = (GsN0[LocalBase] + GsN0[LocalBase + 1u]) + (GsN0[LocalBase + 2u] + GsN0[LocalBase + 3u]);
-		float4 Sum1 = (GsN1[LocalBase] + GsN1[LocalBase + 1u]) + (GsN1[LocalBase + 2u] + GsN1[LocalBase + 3u]);
-		float4 Sum2 = (GsN2[LocalBase] + GsN2[LocalBase + 1u]) + (GsN2[LocalBase + 2u] + GsN2[LocalBase + 3u]);
-		float4 Sum3 = (GsN3[LocalBase] + GsN3[LocalBase + 1u]) + (GsN3[LocalBase + 2u] + GsN3[LocalBase + 3u]);
-		float2 Sum4 = (GsN4[LocalBase] + GsN4[LocalBase + 1u]) + (GsN4[LocalBase + 2u] + GsN4[LocalBase + 3u]);
-#endif
-		const float InvN   = 1.0 / float(BRICKGI_NEURAL_RAY_COUNT);
 		const float dOmega = 6.28318530718 * InvN;
 
 		FBrickGINeuralLatent NewL;
@@ -885,9 +1144,9 @@ void TraceNeuralScreenProbesCS(
 			}
 
 			// Dynamic firefly clamp (loosened automatically by Neural Temporal Gate on real Light-ON!)
-#if BRICKGI_NEURAL_RAY_COUNT == 8
+#if BRICKGI_NEURAL_RAY_COUNT == 8 || BRICKGI_NEURAL_RAY_MODE == 3
 			// Pack 6 P0-1: In steady state (ChangeSignal < 0.45), cap 8-Ray outlier multiplier to suppress isolated single-ray spikes
-			if (ChangeSignal < bhalf(0.45))
+			if (!bGroup16 && ChangeSignal < bhalf(0.45))
 			{
 				FireflyFactor = min(FireflyFactor, bhalf(3.2));
 			}
@@ -959,7 +1218,11 @@ void NeuralKPCNFilterAndMipmapCS(
 		RWTraceIndirectArgs[3]  = 0u;
 		RWTraceIndirectArgs[4]  = 1u;
 		RWTraceIndirectArgs[5]  = 1u;
+		RWTraceIndirectArgs[6]  = 0u;
+		RWTraceIndirectArgs[7]  = 1u;
+		RWTraceIndirectArgs[8]  = 1u;
 		RWActiveTraceCounter[0] = 0u;
+		RWActiveTraceCounter[1] = 0u;
 	}
 
 	// Cooperative 10x10 halo tile load (each thread loads <=2 probes instead of 9 -> -4.5x DRAM!)
@@ -1351,9 +1614,17 @@ void IntegrateNeuralScreenProbesCS(
 			bhalf3 BaseDiffIrr  = AccDiff.rgb * InvW;
 			bhalf3 BlendedDir   = AccL1Dir    * InvW;
 			bhalf3 BlendedPNorm = AccPNorm    * InvW;
+			bhalf  ShortAO      = bhalf(1.0);
+			bhalf3 EvalNormH    = WorldNormH;
+#if BRICKGI_SHORT_RANGE_AO
+			ComputeBrickGIShortRangeVBAO(
+				SceneDepthTex, GIPx, PixelPos, NDC, DeviceZ, ClampedDepth, RelPos, WorldNorm,
+				ClipToCamRelWorld, ViewRectMinSize, PixelToNDCScaleBias, FrameIndex,
+				ShortRangeAORadius, ShortRangeAOIntensity, ShortAO, EvalNormH);
+#endif
 			// Exact Model C 17D Neural Diffuse (evaluated once per probe in Pass 3) + 1st-order directional normal-map modulation!
-			bhalf  DirBend      = clamp(bhalf(1.0) + dot(BlendedDir, WorldNormH - BlendedPNorm), bhalf(0.35), bhalf(1.85));
-			CurGI               = BaseDiffIrr * DirBend * bhalf(IndirectIntensity);
+			bhalf  DirBend      = clamp(bhalf(1.0) + dot(BlendedDir, EvalNormH - BlendedPNorm), bhalf(0.35), bhalf(1.85));
+			CurGI               = BaseDiffIrr * DirBend * ShortAO * bhalf(IndirectIntensity);
 			ProbeTempDelta      = AccDiff.a * InvW;
 
 #if BRICKGI_SPECULAR_GI
@@ -1510,7 +1781,8 @@ groupshared bhalf4 GsMirL3[9];
 groupshared bhalf  GsMirAuxX[9];
 groupshared bhalf3 GsMirRad[8][8];
 groupshared bhalf3 GsMirNorm[8][8];
-groupshared uint   GsMirFlag[8][8]; // 0=skip, 1=screen/sky, 2=voxel
+groupshared float  GsMirHitDist[8][8];
+groupshared uint   GsMirFlag[8][8]; // 0=skip, 1=screen/sky traced, 2=voxel traced, 3=checkerboard reconstructed
 
 bhalf3 EvalMirrorBaseNeuralSpec(
 	int2 GroupCenterProbe,
@@ -1622,13 +1894,18 @@ void TraceNeuralMirrorSpecCS(
 	bool  bValidSurf  = bInBounds && (DeviceZ > 1e-6);
 	float Roughness   = (bValidSurf && HasGBufferB != 0u) ? GBufferBTex.Load(int3(PixelPos, 0)).b : 1.0;
 	bool  bDoMirror   = bValidSurf && (Roughness <= NeuralMirrorMaxRoughness);
+	// Spec 016: 50% alternating Checkerboard Mirror Trace when MirrorTemporalReuse=1 & history is valid!
+	bool  bCheckerSkip = bDoMirror && (UseMirrorTemporalReuse != 0u) && (HasPrevSpecularHistory != 0u) && ((((GIPx.x ^ GIPx.y) ^ FrameIndex) & 1u) != 0u);
+	bool  bTraceMirror = bDoMirror && !bCheckerSkip;
 
 	bool   bHasBaseNeuralSpec = false;
 	bhalf3 BaseNeuralSpec     = bhalf3(0.0, 0.0, 0.0);
 	bhalf3 MyRad              = bhalf3(0.0, 0.0, 0.0);
 	bhalf3 MyNormH            = bhalf3(0.0, 0.0, 1.0);
 	float  LinearDepth        = 0.0;
+	float  MyHitDist          = 0.0;
 	float3 RelPos             = float3(0.0, 0.0, 0.0);
+	float3 WorldPos           = float3(0.0, 0.0, 0.0);
 	float3 WorldNorm          = float3(0.0, 0.0, 1.0);
 	float3 R                  = float3(0.0, 0.0, 1.0);
 	uint   MyFlag             = 0u;
@@ -1638,7 +1915,7 @@ void TraceNeuralMirrorSpecCS(
 		LinearDepth      = min(NeuralConvertDeviceZToLinear(DeviceZ), 65000.0);
 		float2 NDC       = NeuralPixelPosToNDCFast(PixelPos);
 		RelPos           = NeuralReconstructCamRelPos(NDC, DeviceZ);
-		float3 WorldPos  = CameraWorldPosCm + RelPos;
+		WorldPos         = CameraWorldPosCm + RelPos;
 		MyNormH          = NeuralDecodeSceneNormalHalf(PixelPos, RelPos);
 		WorldNorm        = float3(MyNormH);
 		float3 V         = (-RelPos) * rsqrt(max(dot(RelPos, RelPos), 1e-4));
@@ -1648,11 +1925,18 @@ void TraceNeuralMirrorSpecCS(
 			R = normalize(lerp(R, WorldNorm, 0.15));
 		}
 
-		// Stage 1 (Pack 6 P0-2): Precomputed StartUVH + DirUVH (0 matmuls in loop!) + 12 coarse steps on
-		// 4x-smaller HalfResLinearDepthTex (0 DeviceZ->Linear div!) + 2 full-res SceneDepthTex binary steps!
-		float3 ScreenRad  = float3(0.0, 0.0, 0.0);
-		float  EdgeFade   = 0.0;
-		bool   bScreenHit = false;
+		if (bCheckerSkip)
+		{
+			MyFlag = 3u;
+		}
+		else
+		{
+		// Stage 1 (Pack 6 P0-2 + Spec 016 Mini-HZB): Precomputed StartUVH + DirUVH (0 matmuls in loop!) +
+		// Closest-Z Mini-HZB coarse empty-space skip + 12 steps on HalfResLinearDepthTex + 2 full-res binary steps!
+		float3 ScreenRad     = float3(0.0, 0.0, 0.0);
+		float  EdgeFade      = 0.0;
+		float  ScreenHitDist = 8000.0;
+		bool   bScreenHit    = false;
 		if (HasScreenTrace != 0u)
 		{
 			float  InvPreExp   = rcp(max(PreExposure, 1e-4));
@@ -1663,6 +1947,7 @@ void TraceNeuralMirrorSpecCS(
 			float3 DirUVH      = float3(ClipDir.x   * 0.5 + ClipDir.w   * 0.5, ClipDir.w   * 0.5 - ClipDir.y   * 0.5, ClipDir.w);
 			float2 GIMapSizeF  = float2(GIMapSize);
 			uint2  GIMapMax    = GIMapSize - 1u;
+			uint2  HZBMax      = max(MiniHZBMip1Size, uint2(1u, 1u)) - 1u;
 			uint2  ViewMinU    = uint2(ViewRectMinSize.xy);
 			uint2  MaxLocalPx  = ViewSize - 1u;
 			float  PrevDist    = 4.0;
@@ -1677,7 +1962,20 @@ void TraceNeuralMirrorSpecCS(
 				float2 HitUV = UVH.xy * rcp(UVH.z);
 				if (any(HitUV <= 0.005) || any(HitUV >= 0.995)) break;
 
-				uint2 HitHalfPx  = min(uint2(HitUV * GIMapSizeF), GIMapMax);
+				uint2 HitHalfPx = min(uint2(HitUV * GIMapSizeF), GIMapMax);
+
+				// Spec 016: Closest-Z Mini-HZB coarse empty-space skip (exact 4x4 half-res shift >> 2 matches Mip1 builder at all resolutions)
+				if (HasMiniHZB != 0u)
+				{
+					uint2 HZBPx = min(HitHalfPx >> 2u, HZBMax);
+					float BlockMinZ = MiniHZBMip1Tex.Load(int3(HZBPx, 0));
+					if (UVH.z < BlockMinZ - max(4.0, BlockMinZ * 0.008))
+					{
+						PrevDist = Dist;
+						continue;
+					}
+				}
+
 				float ScreenLinZ = HalfResLinearDepthTex.Load(int3(HitHalfPx, 0));
 				if (ScreenLinZ <= 1e-3)
 				{
@@ -1753,8 +2051,9 @@ void TraceNeuralMirrorSpecCS(
 						}
 					}
 					float3 HitAlbedo = (HasGBufferC != 0u) ? GBufferCTex.Load(int3(HitPx, 0)).rgb : float3(0.65, 0.65, 0.65);
-					ScreenRad  = DirectCol + (HitAlbedo * (1.0 / 3.14159265)) * PrevIrr;
-					bScreenHit = true;
+					ScreenRad     = DirectCol + (HitAlbedo * (1.0 / 3.14159265)) * PrevIrr;
+					ScreenHitDist = HitDist;
+					bScreenHit    = true;
 					break;
 				}
 				PrevDist = Dist;
@@ -1762,8 +2061,8 @@ void TraceNeuralMirrorSpecCS(
 		}
 
 		// Stage 2: Self-hit-free VoxelRT HDDA off-screen fallback with LAZY Model C Neural guard (Pack 6 P0-2)
-		// Bright voxel hits, sky hits, and full ScreenTrace hits skip Model C MLP completely!
 		float3 OffscreenRad = float3(0.0, 0.0, 0.0);
+		float  VoxelHitDist = 8000.0;
 		bool   bVoxelHit    = false;
 		if (!bScreenHit || EdgeFade < 0.99)
 		{
@@ -1776,8 +2075,14 @@ void TraceNeuralMirrorSpecCS(
 
 			if (Hit.bHit)
 			{
+				VoxelHitDist = max(Hit.HitDistCm, 25.0);
 				if (Hit.HitDistCm >= VoxelSizeCm * 0.85 && Hit.VisFaceTexel.x < VISFACES_ATLAS_SIZE)
 				{
+#if defined(BRICKGI_HIT_FEEDBACK) && BRICKGI_HIT_FEEDBACK
+					// Rotate the selected pixel in each 2x2 quad, independently of trace order.
+					if (((GIPx.x & 1u) | ((GIPx.y & 1u) << 1u)) == HitFeedbackPhase)
+						BrickGIRecordHit(Hit.AtlasSlot, 0u);
+#endif
 					float3 VoxRad = BrickVisFacesLighting.Load(int3(Hit.VisFaceTexel, 0));
 					float  VoxLum = dot(VoxRad, float3(0.2126, 0.7152, 0.0722));
 					// Lazy Model C check ONLY on suspiciously dark unlit back-faces (< 0.12)
@@ -1832,6 +2137,7 @@ void TraceNeuralMirrorSpecCS(
 		}
 
 		float3 TracedRad = bScreenHit ? lerp(OffscreenRad, ScreenRad, EdgeFade) : OffscreenRad;
+		MyHitDist        = bScreenHit ? lerp(VoxelHitDist, ScreenHitDist, EdgeFade) : VoxelHitDist;
 
 		// Exposure-aware specular firefly soft-knee
 		float SpecSoftKnee = (bScreenHit ? 10.0 : 20.0) * max(View.OneOverPreExposure, 0.01);
@@ -1843,11 +2149,13 @@ void TraceNeuralMirrorSpecCS(
 		}
 		MyRad  = bhalf3(max(TracedRad, float3(0.0, 0.0, 0.0)));
 		MyFlag = (bVoxelHit && (!bScreenHit || EdgeFade < 0.5)) ? 2u : 1u;
+		}
 	}
 
-	GsMirRad[GroupThreadId.x][GroupThreadId.y]  = MyRad;
-	GsMirNorm[GroupThreadId.x][GroupThreadId.y] = MyNormH;
-	GsMirFlag[GroupThreadId.x][GroupThreadId.y] = MyFlag;
+	GsMirRad[GroupThreadId.x][GroupThreadId.y]     = MyRad;
+	GsMirNorm[GroupThreadId.x][GroupThreadId.y]    = MyNormH;
+	GsMirHitDist[GroupThreadId.x][GroupThreadId.y] = MyHitDist;
+	GsMirFlag[GroupThreadId.x][GroupThreadId.y]    = MyFlag;
 	GroupMemoryBarrierWithGroupSync();
 
 	if (!bDoMirror)
@@ -1855,9 +2163,14 @@ void TraceNeuralMirrorSpecCS(
 		return; // Leaves non-mirror pixels' Pass 4 Model C Specular completely untouched!
 	}
 
-	// Stage 3: Normal-preserving 3x3 LDS softening (melts 25cm voxel stair-steps while keeping ScreenTrace hits sharp!)
-	bhalf3 AccRad  = MyRad;
-	bhalf  AccW    = bhalf(1.0);
+	// Stage 3: Normal-preserving 3x3 LDS softening + Spec 016 Virtual Reflection Motion Vector Reprojection
+	bhalf3 AccRad   = bCheckerSkip ? bhalf3(0.0, 0.0, 0.0) : MyRad;
+	bhalf  AccW     = bCheckerSkip ? bhalf(0.0) : bhalf(1.0);
+	bhalf3 BoxMin   = bCheckerSkip ? bhalf3(65000.0, 65000.0, 65000.0) : MyRad;
+	bhalf3 BoxMax   = bCheckerSkip ? bhalf3(0.0, 0.0, 0.0) : MyRad;
+	float  DistSum  = bCheckerSkip ? 0.0 : MyHitDist;
+	float  DistW    = bCheckerSkip ? 0.0 : 1.0;
+
 	[unroll]
 	for (int dy = -1; dy <= 1; ++dy)
 	{
@@ -1869,26 +2182,80 @@ void TraceNeuralMirrorSpecCS(
 			if (all(LP >= int2(0, 0)) && all(LP <= int2(7, 7)))
 			{
 				uint NF = GsMirFlag[LP.x][LP.y];
-				if (NF == 0u) continue;
-				// Avoid bleeding off-screen voxel blur into sharp on-screen mirror hits and vice versa
-				if (MyFlag == 2u && NF != 2u) continue;
+				if (NF == 0u || NF == 3u) continue;
+				if (!bCheckerSkip && MyFlag == 2u && NF != 2u) continue;
 				bhalf ND = saturate(dot(MyNormH, GsMirNorm[LP.x][LP.y]));
 				bhalf NW = ND * ND;
 				NW = NW * NW;
 				NW = NW * NW; // pow(dot, 8) preserves sharp geometry edges
 				if (NW > bhalf(0.05))
 				{
-					AccRad += GsMirRad[LP.x][LP.y] * NW;
-					AccW   += NW;
+					bhalf3 NR = GsMirRad[LP.x][LP.y];
+					AccRad  += NR * NW;
+					AccW    += NW;
+					BoxMin   = min(BoxMin, NR);
+					BoxMax   = max(BoxMax, NR);
+					DistSum += GsMirHitDist[LP.x][LP.y] * float(NW);
+					DistW   += float(NW);
 				}
 			}
 		}
 	}
-	bhalf3 SmoothRad = AccRad * rcp(AccW);
-	float  SmoothAmt = (MyFlag == 2u)
-		? lerp(0.75, 1.0, saturate(Roughness * rcp(max(NeuralMirrorMaxRoughness, 0.01))))
-		: saturate((Roughness - 0.06) * 4.0);
-	bhalf3 RefinedRad = lerp(MyRad, SmoothRad, bhalf(SmoothAmt));
+
+	bhalf3 SmoothRad  = (AccW > bhalf(1e-4)) ? (AccRad * rcp(AccW)) : MyRad;
+	float  EstHitDist = (DistW > 1e-4) ? (DistSum * rcp(DistW)) : 500.0;
+	bhalf3 RefinedRad;
+
+	if (bCheckerSkip)
+	{
+		// Checkerboard odd-pixel reconstruction: Parallax-Aware Virtual Reflection Reprojection clamped to traced 3x3 LDS box!
+		RefinedRad = SmoothRad;
+		float3 VirtualPos = WorldPos + R * clamp(EstHitDist, 10.0, 8000.0);
+		float4 PrevClip   = mul(float4(VirtualPos, 1.0), WorldToPrevClip);
+		if (PrevClip.w > 1e-4 && AccW > bhalf(1e-4))
+		{
+			float  PInvW  = rcp(PrevClip.w);
+			float2 PrevUV = float2((PrevClip.x * PInvW) * 0.5 + 0.5, 0.5 - (PrevClip.y * PInvW) * 0.5);
+			if (all(PrevUV > 0.002) && all(PrevUV < 0.998))
+			{
+				float2 PrevSampleUV = (HalfResShift != 0u)
+					? (((PrevUV * float2(ViewSize) - 0.5) * 0.5 + 0.5) / float2(GIMapSize))
+					: PrevUV;
+				bhalf3 PrevSpec = bhalf3(PrevSpecularHistoryTex.SampleLevel(LinearClampSampler, PrevSampleUV, 0));
+				bhalf3 Pad      = (BoxMax - BoxMin) * bhalf(0.15) + bhalf3(0.01, 0.01, 0.01);
+				bhalf3 Clamped  = clamp(PrevSpec, max(BoxMin - Pad, bhalf3(0.0, 0.0, 0.0)), BoxMax + Pad);
+				RefinedRad      = lerp(Clamped, SmoothRad, bhalf(0.18));
+			}
+		}
+	}
+	else
+	{
+		float SmoothAmt = (MyFlag == 2u)
+			? lerp(0.75, 1.0, saturate(Roughness * rcp(max(NeuralMirrorMaxRoughness, 0.01))))
+			: saturate((Roughness - 0.06) * 4.0);
+		RefinedRad = lerp(MyRad, SmoothRad, bhalf(SmoothAmt));
+
+		if (UseMirrorTemporalReuse != 0u && HasPrevSpecularHistory != 0u)
+		{
+			float3 VirtualPos = WorldPos + R * clamp(MyHitDist, 10.0, 8000.0);
+			float4 PrevClip   = mul(float4(VirtualPos, 1.0), WorldToPrevClip);
+			if (PrevClip.w > 1e-4)
+			{
+				float  PInvW  = rcp(PrevClip.w);
+				float2 PrevUV = float2((PrevClip.x * PInvW) * 0.5 + 0.5, 0.5 - (PrevClip.y * PInvW) * 0.5);
+				if (all(PrevUV > 0.002) && all(PrevUV < 0.998))
+				{
+					float2 PrevSampleUV = (HalfResShift != 0u)
+						? (((PrevUV * float2(ViewSize) - 0.5) * 0.5 + 0.5) / float2(GIMapSize))
+						: PrevUV;
+					bhalf3 PrevSpec = bhalf3(PrevSpecularHistoryTex.SampleLevel(LinearClampSampler, PrevSampleUV, 0));
+					bhalf3 Pad      = (BoxMax - BoxMin) * bhalf(0.20) + bhalf3(0.015, 0.015, 0.015);
+					bhalf3 Clamped  = clamp(PrevSpec, max(BoxMin - Pad, bhalf3(0.0, 0.0, 0.0)), BoxMax + Pad);
+					RefinedRad      = lerp(Clamped, RefinedRad, bhalf(0.28));
+				}
+			}
+		}
+	}
 
 	// Smooth roughness ramp from Hybrid Mirror (r <= 0.55*MaxR -> 100% pure mirror & 0 Model C eval!) into Model C (r -> MaxR)
 	float  MirrorWeight = 1.0 - smoothstep(NeuralMirrorMaxRoughness * 0.55, NeuralMirrorMaxRoughness, Roughness);
@@ -1902,4 +2269,8 @@ void TraceNeuralMirrorSpecCS(
 		OutSpec = lerp(BaseNeuralSpec, RefinedRad, bhalf(MirrorWeight));
 	}
 	RWSpecularHistoryOut[GIPx] = float3(OutSpec);
+	if (UseMirrorTemporalReuse != 0u)
+	{
+		RWSpecularHitDistOut[GIPx] = clamp(bCheckerSkip ? EstHitDist : MyHitDist, 0.0, 65000.0);
+	}
 }

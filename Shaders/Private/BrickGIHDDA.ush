@@ -85,6 +85,9 @@ float3 BrickGISkyIrradiance(float3 Normal, float3 FallbackAmbient)
 
 struct FBrickGIHit
 {
+#if defined(BRICKGI_HIT_FEEDBACK) && BRICKGI_HIT_FEEDBACK
+	uint   AtlasSlot;
+#endif
 	bool   bHit;
 	float  HitDistCm;
 	uint2  VisFaceTexel;
@@ -207,6 +210,9 @@ FBrickGIHit TraceBrickHDDA(
 	bool   bSkipInvalidStart = false)
 {
 	FBrickGIHit Result;
+#if defined(BRICKGI_HIT_FEEDBACK) && BRICKGI_HIT_FEEDBACK
+	Result.AtlasSlot = 0u;
+#endif
 	Result.bHit         = false;
 	Result.HitDistCm    = MaxDistCm;
 	Result.VisFaceTexel = uint2(0, 0);
@@ -398,6 +404,9 @@ FBrickGIHit TraceBrickHDDA(
 		Result.HitDistCm    = T * VoxelSizeCm;
 		Result.HitFaceIdx   = HitFace;
 		Result.VoxelCoord   = HitVoxelU;
+#if defined(BRICKGI_HIT_FEEDBACK) && BRICKGI_HIT_FEEDBACK
+		Result.AtlasSlot    = CachedAtlasPacked;
+#endif
 		Result.VisFaceTexel = bValidFace ? VisTexel : uint2(0xFFFFu, 0xFFFFu);
 		return Result;
 	}
@@ -485,6 +494,9 @@ FBrickGIHit TraceBrickHDDA(
 			Result.HitDistCm    = T * VoxelSizeCm;
 			Result.HitFaceIdx   = HitFace;
 			Result.VoxelCoord   = VoxelU;
+#if defined(BRICKGI_HIT_FEEDBACK) && BRICKGI_HIT_FEEDBACK
+			Result.AtlasSlot    = AtlasBias.x | (AtlasBias.y << 6u);
+#endif
 			Result.StepCount    = Step + 1u;
 			Result.VisFaceTexel = bValidFace ? VisTexel : uint2(0xFFFFu, 0xFFFFu);
 			return Result;

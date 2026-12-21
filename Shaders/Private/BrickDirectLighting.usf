@@ -28,6 +28,7 @@ Texture2D<float>  SceneDepthTex;
 Texture2D<float4> GBufferBTex;
 
 StructuredBuffer<FBrickGILightGPU> SceneLights;
+StructuredBuffer<uint2> LightingBrickLightMasks;
 
 RWStructuredBuffer<FLightingFaceItem> RWLightingFaces;
 RWBuffer<uint>    RWLightingFaceCounter;
@@ -47,6 +48,10 @@ float    VoxelSizeCm;
 uint     NumLightingBricks;
 uint     MaxLightingFaces;
 uint     NumLights;
+uint     UsePerBrickLightMask;
+uint     StochasticDirectLights;
+uint     EnableFoliageTranslucency;
+uint     FrameIndex;
 
 groupshared uint  GsGroupFaceTotal;
 groupshared uint  GsGroupBaseIdx;
@@ -148,7 +153,7 @@ void BrickCompactLightingFacesCS(
 		{
 			uint  LocalSlot = InPageBase + WriteCursor;
 			uint2 Texel     = PageBasePx + uint2(LocalSlot & 7u, LocalSlot >> 3u);
-			RWLightingFaces[BaseIdx + WriteCursor] = PackLightingFaceItem(Texel, f, LocalVoxel, BrickCoordU);
+			RWLightingFaces[BaseIdx + WriteCursor] = PackLightingFaceItem(Texel, f, LocalVoxel, BrickCoordU, BrickIdx);
 			WriteCursor += 1u;
 		}
 	}
@@ -171,6 +176,97 @@ void BrickBuildIndirectArgsCS()
 StructuredBuffer<FLightingFaceItem> LightingFacesSRV;
 Buffer<uint> LightingFaceCounterSRV;
 
+bool EvalBrickLightUnshadowed(
+	FBrickGILightGPU Light,
+	float3 RayOrigin,
+	float3 Normal,
+	float3 FaceDir,
+	float  VoxelSizeCm,
+	bool   bSubsurface,
+	out uint   OutLightType,
+	out float3 OutL,
+	out float  OutMaxDist,
+	out float3 OutIrradiance,
+	out bool   OutIsBacklit)
+{
+	OutIsBacklit = false;
+	// Low 2 bits = light type; upper bits = 4 * FalloffExponent for lights without inverse-squared falloff (0 = inverse-squared).
+	uint LightPacked = uint(Light.Color_Type.w + 0.5);
+	OutLightType = LightPacked & 3u;
+	float FalloffExponent = float(LightPacked >> 2u);
+	OutMaxDist = 12000.0; // 120m directional shadow trace
+	float Atten = 1.0;
+
+	if (OutLightType == 0u)
+	{
+		// Directional sun light (pre-normalized on CPU in GatherSceneLights)
+		OutL = Light.Position_Radius.xyz;
+	}
+	else
+	{
+		float3 ToLight = Light.Position_Radius.xyz - RayOrigin;
+		float Dist = length(ToLight);
+		float Radius = max(Light.Position_Radius.w, 1.0);
+		if (Dist >= Radius || Dist < 1.0)
+		{
+			OutL = float3(0.0, 0.0, 1.0);
+			OutIrradiance = float3(0.0, 0.0, 0.0);
+			return false;
+		}
+		OutL = ToLight * rcp(Dist);
+		// Clear fixture self-shadowing within 1 voxel of the light bulb/panel
+		OutMaxDist = max(Dist - VoxelSizeCm * 1.05, 1.0);
+		float Ratio = Dist * rcp(Radius);
+		if (FalloffExponent < 0.5)
+		{
+			// Inverse-squared: Square(1 - (d/R)^4) / (d_cm^2 + AreaTerm)
+			float R2 = Ratio * Ratio;
+			float Window = saturate(1.0 - R2 * R2);
+			float AreaTerm = (OutLightType == 3u) ? max(Light.ExtraParams.z, 1.0) : 1.0;
+			Atten = Window * Window * rcp(Dist * Dist + AreaTerm);
+		}
+		else
+		{
+			// Legacy falloff: RadialAttenuation = (1 - (d/R)^2)^FalloffExponent, no inverse-square term
+			float Mask = saturate(1.0 - Ratio * Ratio);
+			Atten = pow(Mask, FalloffExponent);
+		}
+
+		if (OutLightType == 2u)
+		{
+			float CosAng   = dot(-OutL, Light.Direction_CosOuter.xyz);
+			float CosOuter = Light.Direction_CosOuter.w;
+			float SpotMask = saturate((CosAng - CosOuter) * Light.ExtraParams.y);
+			Atten *= SpotMask * SpotMask;
+		}
+		else if (OutLightType == 3u)
+		{
+			float CosEmit = saturate(dot(-OutL, Light.Direction_CosOuter.xyz));
+			Atten *= CosEmit;
+		}
+	}
+
+	float NdotL = max(dot(Normal, OutL), 0.0);
+	if (NdotL > 0.001 && dot(FaceDir, OutL) > -0.15)
+	{
+		OutIrradiance = Light.Color_Type.rgb * (NdotL * Atten);
+		return (max(OutIrradiance.r, max(OutIrradiance.g, OutIrradiance.b)) > 0.0005);
+	}
+	if (bSubsurface)
+	{
+		// Spec 016: Backlit transmission ONLY on tagged foliage/subsurface faces (never opaque walls -> 0 thin-wall leak!)
+		float BackNdotL = max(dot(-Normal, OutL), 0.0) * 0.55;
+		if (BackNdotL > 0.001)
+		{
+			OutIrradiance = Light.Color_Type.rgb * (BackNdotL * Atten);
+			OutIsBacklit = true;
+			return (max(OutIrradiance.r, max(OutIrradiance.g, OutIrradiance.b)) > 0.0005);
+		}
+	}
+	OutIrradiance = float3(0.0, 0.0, 0.0);
+	return false;
+}
+
 [numthreads(64, 1, 1)]
 void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 {
@@ -186,6 +282,7 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	uint  FaceIdx    = UnpackLightingFaceIndex(Item);
 	uint3 LocalVoxel = UnpackLightingFaceLocalVoxel(Item);
 	uint3 BrickCoord = UnpackLightingFaceBrickCoord(Item);
+	uint  BrickIdx   = UnpackLightingFaceBrickIndex(Item);
 
 	uint3 GlobalVoxel = BrickCoord * BRICK_VOXEL_DIM + LocalVoxel;
 	float3 VoxelCenterCm = WorldOriginCm + (float3(GlobalVoxel) + 0.5) * VoxelSizeCm;
@@ -195,103 +292,164 @@ void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	bhalf3 Albedo   = UnpackAlbedoR5G6B5Half(PackedAlbedo);
 	bhalf3 Normal   = UnpackNormalOct16Half(PackedNormal);
 	bhalf3 Emissive = ((PackedAlbedo >> 27u) != 0u) ? bhalf3(UnpackEmissiveRGBE16(PackedAlbedo)) : bhalf3(0.0, 0.0, 0.0);
+	bool   bSubsurface = (EnableFoliageTranslucency != 0u) && IsVisFaceSubsurface(PackedAlbedo);
 	bhalf3 FaceDir  = bhalf3(kFaceNormals[FaceIdx]);
 
 	// Offset ray start outward along face axis to avoid self-intersection inside the voxel (SIGGRAPH 2024 p.19)
 	float3 RayOrigin = VoxelCenterCm + float3(FaceDir) * (VoxelSizeCm * 0.62);
+	float3 NormalF   = float3(Normal);
+	float3 FaceDirF  = float3(FaceDir);
+	float3 AlbedoOverPi = float3(Albedo) * (1.0 / 3.14159265);
 
-	bhalf3 DirectRadiance = bhalf3(0.0, 0.0, 0.0);
+	// Spec 015 (Pack 8): 64-bit Per-Brick Light Culling Mask skips non-overlapping lights via firstbitlow!
+	uint ClampedLights = min(NumLights, 64u);
+	uint ValidLo = (ClampedLights >= 32u) ? 0xFFFFFFFFu : ((ClampedLights > 0u) ? ((1u << ClampedLights) - 1u) : 0u);
+	uint ValidHi = (ClampedLights >= 64u) ? 0xFFFFFFFFu : ((ClampedLights > 32u) ? ((1u << (ClampedLights - 32u)) - 1u) : 0u);
+	uint2 LightMask = (UsePerBrickLightMask != 0u && BrickIdx < NumLightingBricks)
+		? LightingBrickLightMasks[BrickIdx]
+		: uint2(0xFFFFFFFFu, 0xFFFFFFFFu);
+	LightMask.x &= ValidLo;
+	LightMask.y &= ValidHi;
 
-	for (uint li = 0u; li < NumLights; ++li)
+	uint ActiveCount = countbits(LightMask.x) + countbits(LightMask.y);
+	float3 DirectRadianceF = float3(0.0, 0.0, 0.0);
+
+	if (StochasticDirectLights == 0u || ActiveCount <= 2u)
 	{
-		FBrickGILightGPU Light = SceneLights[li];
-		// Low 2 bits = light type; upper bits = 4 * FalloffExponent for lights without inverse-squared falloff (0 = inverse-squared).
-		uint LightPacked = uint(Light.Color_Type.w + 0.5);
-		uint LightType = LightPacked & 3u;
-		float FalloffExponent = float(LightPacked >> 2);
-		float3 L;
-		float MaxDist = 12000.0; // 120m directional shadow trace
-		float Atten = 1.0;
-
-		if (LightType == 0u)
+		// Deterministic exact bit-scan over active lights affecting this Brick (zero wasted loads for culled lights)
+		[unroll]
+		for (uint WordIdx = 0u; WordIdx < 2u; ++WordIdx)
 		{
-			// Directional sun light (pre-normalized on CPU in GatherSceneLights)
-			L = Light.Position_Radius.xyz;
-		}
-		else
-		{
-			float3 ToLight = Light.Position_Radius.xyz - RayOrigin;
-			float Dist = length(ToLight);
-			float Radius = max(Light.Position_Radius.w, 1.0);
-			if (Dist >= Radius || Dist < 1.0)
+			uint Word = (WordIdx == 0u) ? LightMask.x : LightMask.y;
+			uint BaseLi = WordIdx << 5u;
+			[loop]
+			while (Word != 0u)
 			{
-				continue;
-			}
-			L = ToLight * rcp(Dist);
-			// Clear fixture self-shadowing within 1 voxel of the light bulb/panel
-			MaxDist = max(Dist - VoxelSizeCm * 1.05, 1.0);
-			// Same attenuation as UE GetLocalLightAttenuation(), so voxel direct lighting (and the indirect
-			// light bounced from it) matches what Lumen starts from. Scene light colour is already scaled by
-			// GetColoredLightBrightness() * IndirectLightingIntensity, hence the cm-based inverse-square term.
-			float Ratio = Dist * rcp(Radius);
-			if (FalloffExponent < 0.5)
-			{
-				// Inverse-squared: Square(1 - (d/R)^4) / (d_cm^2 + AreaTerm)
-				float R2 = Ratio * Ratio;
-				float Window = saturate(1.0 - R2 * R2);
-				float AreaTerm = (LightType == 3u) ? max(Light.ExtraParams.z, 1.0) : 1.0;
-				Atten = Window * Window * rcp(Dist * Dist + AreaTerm);
-			}
-			else
-			{
-				// Legacy falloff: RadialAttenuation = (1 - (d/R)^2)^FalloffExponent, no inverse-square term
-				float Mask = saturate(1.0 - Ratio * Ratio);
-				Atten = pow(Mask, FalloffExponent);
-			}
+				uint Bit = firstbitlow(Word);
+				Word &= (Word - 1u);
+				uint li = BaseLi + Bit;
 
-			if (LightType == 2u)
-			{
-				// Exact UE SpotLight cone attenuation matching DeferredLightingCommon.ush (pre-normalized on CPU)
-				float CosAng   = dot(-L, Light.Direction_CosOuter.xyz);
-				float CosOuter = Light.Direction_CosOuter.w;
-				float SpotMask = saturate((CosAng - CosOuter) * Light.ExtraParams.y);
-				Atten *= SpotMask * SpotMask;
-			}
-			else if (LightType == 3u)
-			{
-				// RectLight one-sided cosine emitter attenuation (pre-normalized on CPU)
-				float CosEmit = saturate(dot(-L, Light.Direction_CosOuter.xyz));
-				Atten *= CosEmit;
+				uint LightType;
+				float3 L, Irradiance;
+				float MaxDist;
+				bool bIsBacklit;
+				if (!EvalBrickLightUnshadowed(SceneLights[li], RayOrigin, NormalF, FaceDirF, VoxelSizeCm, bSubsurface, LightType, L, MaxDist, Irradiance, bIsBacklit))
+				{
+					continue;
+				}
+
+				float3 ShadowOrigin = bIsBacklit
+					? (VoxelCenterCm + L * (VoxelSizeCm * 0.65))
+					: ((LightType == 0u) ? (RayOrigin + L * (VoxelSizeCm * 0.10)) : RayOrigin);
+				bool bOccluded = TraceBrickHDDA_AnyHit(
+					ShadowOrigin, L, MaxDist,
+					WorldOriginCm, VoxelSizeCm, 48u,
+					BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas);
+				if (!bOccluded)
+				{
+					DirectRadianceF += AlbedoOverPi * Irradiance;
+				}
 			}
 		}
+	}
+	else
+	{
+		// Spec 015 (Pack 8) Unbiased 2-Sample RIS (mini MegaLights for Voxels):
+		// Directional lights stay 100% deterministic; up to 64 overlapping local lights are importance-sampled
+		// into 2 independent reservoirs -> O(1) = at most 2 local HDDA shadow rays per visible face!
+		uint   Rng = BrickGIHash((Texel.x * 1973u) ^ (Texel.y * 9277u) ^ (FrameIndex * 26699u) ^ (FaceIdx * 1013u));
+		float  TotalW = 0.0;
+		uint   SelIdx0 = 0xFFFFFFFFu, SelIdx1 = 0xFFFFFFFFu;
+		float  SelW0 = 0.0, SelW1 = 0.0;
+		float3 SelL0 = float3(0.0, 0.0, 1.0), SelL1 = float3(0.0, 0.0, 1.0);
+		float  SelDist0 = 0.0, SelDist1 = 0.0;
+		float3 SelIrr0 = float3(0.0, 0.0, 0.0), SelIrr1 = float3(0.0, 0.0, 0.0);
+		float3 SelOrig0 = RayOrigin, SelOrig1 = RayOrigin;
 
-		float3 Lh = L;
-		float NdotL = max(dot(float3(Normal), Lh), 0.0);
-		// Irradiance reaching this face; inverse-squared lights have a tiny attenuation but a large pre-scaled colour.
-		float3 Irradiance = Light.Color_Type.rgb * (NdotL * Atten);
-		// Enforce hemisphere alignment with the voxel face normal to prevent thin-wall back-face lighting leaks.
-		if (NdotL <= 0.001 || dot(float3(FaceDir), Lh) <= -0.15 || max(Irradiance.r, max(Irradiance.g, Irradiance.b)) <= 0.0005)
+		[unroll]
+		for (uint WordIdx = 0u; WordIdx < 2u; ++WordIdx)
 		{
-			continue;
+			uint Word = (WordIdx == 0u) ? LightMask.x : LightMask.y;
+			uint BaseLi = WordIdx << 5u;
+			[loop]
+			while (Word != 0u)
+			{
+				uint Bit = firstbitlow(Word);
+				Word &= (Word - 1u);
+				uint li = BaseLi + Bit;
+
+				uint LightType;
+				float3 L, Irradiance;
+				float MaxDist;
+				bool bIsBacklit;
+				if (!EvalBrickLightUnshadowed(SceneLights[li], RayOrigin, NormalF, FaceDirF, VoxelSizeCm, bSubsurface, LightType, L, MaxDist, Irradiance, bIsBacklit))
+				{
+					continue;
+				}
+
+				float3 CurOrigin = bIsBacklit ? (VoxelCenterCm + L * (VoxelSizeCm * 0.65)) : RayOrigin;
+				if (LightType == 0u)
+				{
+					// Always trace directional sun light deterministically (zero sun shadow variance)
+					float3 ShadowOrigin = bIsBacklit ? CurOrigin : (RayOrigin + L * (VoxelSizeCm * 0.10));
+					bool bOccluded = TraceBrickHDDA_AnyHit(
+						ShadowOrigin, L, MaxDist,
+						WorldOriginCm, VoxelSizeCm, 48u,
+						BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas);
+					if (!bOccluded)
+					{
+						DirectRadianceF += AlbedoOverPi * Irradiance;
+					}
+				}
+				else
+				{
+					float W = dot(Irradiance, float3(0.2126, 0.7152, 0.0722));
+					if (W <= 1e-6)
+					{
+						continue;
+					}
+					TotalW += W;
+					float Prob = W * rcp(TotalW);
+					Rng = BrickGIHash(Rng ^ (li * 747796405u + 2891336453u));
+					float U0 = float(Rng & 0xFFFFu) * (1.0 / 65536.0);
+					float U1 = float(Rng >> 16u)    * (1.0 / 65536.0);
+					if (U0 < Prob || SelIdx0 == 0xFFFFFFFFu)
+					{
+						SelIdx0 = li; SelW0 = W; SelL0 = L; SelDist0 = MaxDist; SelIrr0 = Irradiance; SelOrig0 = CurOrigin;
+					}
+					if (U1 < Prob || SelIdx1 == 0xFFFFFFFFu)
+					{
+						SelIdx1 = li; SelW1 = W; SelL1 = L; SelDist1 = MaxDist; SelIrr1 = Irradiance; SelOrig1 = CurOrigin;
+					}
+				}
+			}
 		}
 
-		// Single-tap fast AnyHit HDDA shadow ray (zero BrickMappingAtlas / PageTable lookup on hit!)
-		float3 ShadowOrigin = (LightType == 0u)
-			? (VoxelCenterCm + float3(FaceDir) * (VoxelSizeCm * 0.62) + L * (VoxelSizeCm * 0.10))
-			: RayOrigin;
-		bool bOccluded = TraceBrickHDDA_AnyHit(
-			ShadowOrigin, L, MaxDist,
-			WorldOriginCm, VoxelSizeCm, 48u,
-			BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas);
-		float Visibility = bOccluded ? 0.0 : 1.0;
-
-		if (Visibility > 0.0)
+		if (TotalW > 1e-6 && SelIdx0 != 0xFFFFFFFFu)
 		{
-			DirectRadiance += bhalf3(float3(Albedo) * (1.0 / 3.14159265) * Irradiance * Visibility);
+			bool bOcc0 = TraceBrickHDDA_AnyHit(
+				SelOrig0, SelL0, SelDist0,
+				WorldOriginCm, VoxelSizeCm, 48u,
+				BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas);
+			bool bOcc1 = (SelIdx1 == SelIdx0) ? bOcc0 : TraceBrickHDDA_AnyHit(
+				SelOrig1, SelL1, SelDist1,
+				WorldOriginCm, VoxelSizeCm, 48u,
+				BrickGroupBitMask, BrickTexture, BrickBitMask, BrickVoxelBitMask, BrickOpacityAtlas);
+
+			float3 LocalEst = float3(0.0, 0.0, 0.0);
+			if (!bOcc0)
+			{
+				LocalEst += SelIrr0 * (TotalW * rcp(max(SelW0, 1e-6)));
+			}
+			if (!bOcc1 && SelIdx1 != 0xFFFFFFFFu)
+			{
+				LocalEst += SelIrr1 * (TotalW * rcp(max(SelW1, 1e-6)));
+			}
+			DirectRadianceF += AlbedoOverPi * (LocalEst * 0.5);
 		}
 	}
 
-	float3 OutDirect = float3(Emissive + DirectRadiance);
+	float3 OutDirect = float3(Emissive) + DirectRadianceF;
 
 	if (HasSceneColorDirect != 0u)
 	{
