@@ -1,0 +1,113 @@
+// ============================================================================
+// BrickTerrainVoxelize.usf (Spec 027 — GPU-Driven 1-Dispatch Terrain Voxelizer)
+// - Replaces 256+ per-component FLandscapeVertexFactory raster DrawCalls with
+//   ONE Compute Dispatch: Dispatch(NumDispatchBricks, 1, 1), [numthreads(8,8,1)]
+// - 100% Mobile ES3.1 / Android Vulkan / iOS Metal / PCD3D_ES3_1 FXC compliant
+//   (1 RWBuffer<uint> UAV, 2 Texture2D SRVs, 1 StructuredBuffer<float4> SRV)
+// - Writes directly into RWTempVoxelAccum using the exact 7-uint fixed-point
+//   format consumed by BrickVoxelResolveCS.
+// ============================================================================
+
+#include "/Engine/Private/Common.ush"
+
+StructuredBuffer<float4> BrickOriginAndVoxelSize; // xyz = BrickWorldOriginCm, w = VoxelSizeCm
+Texture2D<float>         TerrainHeightTex;        // R32F world Z in cm (>1e18 = no terrain)
+Texture2D<float4>        TerrainAlbedoTex;        // RGBA8 terrain surface albedo
+SamplerState             TerrainSampler;
+
+float2 TerrainWorldMinCm;
+float2 TerrainInvWorldSizeCm;
+float2 TerrainTexelSizeUv;
+float2 TerrainTexelWorldStepCm;
+uint   NumDispatchBricks;
+
+RWBuffer<uint> RWTempVoxelAccum;
+
+static const float3 kTerrainFaceNormals[6] =
+{
+	float3( 1.0,  0.0,  0.0), // 0: +X
+	float3(-1.0,  0.0,  0.0), // 1: -X
+	float3( 0.0,  1.0,  0.0), // 2: +Y
+	float3( 0.0, -1.0,  0.0), // 3: -Y
+	float3( 0.0,  0.0,  1.0), // 4: +Z
+	float3( 0.0,  0.0, -1.0)  // 5: -Z
+};
+
+void AccumulateTerrainFace(uint FaceFlat, float3 Albedo, float3 WorldNorm)
+{
+	uint Base = FaceFlat * 7u;
+	uint3 QAlb  = uint3(saturate(Albedo) * 63.0 + 0.5);
+	uint3 QNorm = uint3(saturate(WorldNorm * 0.5 + 0.5) * 63.0 + 0.5);
+
+	InterlockedAdd(RWTempVoxelAccum[Base + 0u], QAlb.x  | (QAlb.y  << 16u));
+	InterlockedAdd(RWTempVoxelAccum[Base + 1u], QAlb.z  | (QNorm.x << 16u));
+	InterlockedAdd(RWTempVoxelAccum[Base + 2u], QNorm.y | (QNorm.z << 16u));
+	InterlockedAdd(RWTempVoxelAccum[Base + 3u], 1u);
+}
+
+[numthreads(8, 8, 1)]
+void BrickTerrainVoxelizeCS(
+	uint3 GroupId       : SV_GroupID,
+	uint3 GroupThreadId : SV_GroupThreadID)
+{
+	const uint BrickIdx = GroupId.x;
+	if (BrickIdx >= NumDispatchBricks)
+	{
+		return;
+	}
+
+	const uint vx = GroupThreadId.x;
+	const uint vy = GroupThreadId.y;
+
+	const float4 OriginSize = BrickOriginAndVoxelSize[BrickIdx];
+	const float  VoxelSize  = max(OriginSize.w, 1.0);
+	const float2 WorldXY    = OriginSize.xy + (float2(vx, vy) + 0.5) * VoxelSize;
+	const float2 Uv         = (WorldXY - TerrainWorldMinCm) * TerrainInvWorldSizeCm;
+
+	if (Uv.x < 0.0 || Uv.x > 1.0 || Uv.y < 0.0 || Uv.y > 1.0)
+	{
+		return;
+	}
+
+	const float H = TerrainHeightTex.SampleLevel(TerrainSampler, Uv, 0.0);
+	if (H > 1.0e18)
+	{
+		return;
+	}
+
+	const float LocalZ = (H - OriginSize.z) / VoxelSize;
+	if (LocalZ < -0.35 || LocalZ >= 8.35)
+	{
+		return;
+	}
+
+	// Finite-difference world normal from unified 2D heightmap
+	float HL = TerrainHeightTex.SampleLevel(TerrainSampler, saturate(Uv - float2(TerrainTexelSizeUv.x, 0.0)), 0.0);
+	float HR = TerrainHeightTex.SampleLevel(TerrainSampler, saturate(Uv + float2(TerrainTexelSizeUv.x, 0.0)), 0.0);
+	float HD = TerrainHeightTex.SampleLevel(TerrainSampler, saturate(Uv - float2(0.0, TerrainTexelSizeUv.y)), 0.0);
+	float HU = TerrainHeightTex.SampleLevel(TerrainSampler, saturate(Uv + float2(0.0, TerrainTexelSizeUv.y)), 0.0);
+
+	if (HL > 1.0e18) HL = H;
+	if (HR > 1.0e18) HR = H;
+	if (HD > 1.0e18) HD = H;
+	if (HU > 1.0e18) HU = H;
+
+	float dHdX = (HR - HL) / max(2.0 * TerrainTexelWorldStepCm.x, 1.0);
+	float dHdY = (HU - HD) / max(2.0 * TerrainTexelWorldStepCm.y, 1.0);
+	float3 WorldNorm = normalize(float3(-dHdX, -dHdY, 1.0));
+
+	float3 Albedo = TerrainAlbedoTex.SampleLevel(TerrainSampler, Uv, 0.0).rgb;
+
+	uint vz = clamp(uint(floor(clamp(LocalZ, 0.0, 7.999))), 0u, 7u);
+	uint VoxelFlat = vx + (vy << 3u) + (vz << 6u);
+	uint BaseFace  = (BrickIdx * 512u + VoxelFlat) * 6u;
+
+	[unroll]
+	for (uint f = 0u; f < 6u; ++f)
+	{
+		if (dot(WorldNorm, kTerrainFaceNormals[f]) > 0.25)
+		{
+			AccumulateTerrainFace(BaseFace + f, Albedo, WorldNorm);
+		}
+	}
+}

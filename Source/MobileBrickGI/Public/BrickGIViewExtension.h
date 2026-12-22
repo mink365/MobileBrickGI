@@ -119,6 +119,24 @@ struct FBrickGIGPUPool
 	TRefCountPtr<FRDGPooledBuffer>    PersistentNeuralTraceCounter; // 2 x 4 B, base and promoted probe counts
 	TRefCountPtr<FRDGPooledBuffer>    PersistentLightingFaceCounter; // Spec 025 (P0-3B): 2 x 4 B [0]=atomic, [1]=latched count
 	TRefCountPtr<FRDGPooledBuffer>    PersistentHwVoxelAccum;       // Spec 025 (P0-3A): self-cleared 32-brick HW voxel accum (0 ClearBuffer!)
+	// Spec 027 (Pack 20): Persistent unified 2D terrain height + albedo textures for 1-Dispatch GPU terrain voxelizer
+	TRefCountPtr<IPooledRenderTarget> TerrainHeightTex;
+	TRefCountPtr<IPooledRenderTarget> TerrainAlbedoTex;
+	uint32                            UploadedTerrainVersion = 0u;
+	FVector2f                         TerrainWorldMinCm = FVector2f::ZeroVector;
+	FVector2f                         TerrainWorldSizeCm = FVector2f::ZeroVector;
+	int32                             TerrainDim = 0;
+
+	// Spec 027 (Pack 20-C): Persistent GPU instance buffers per HISM/ISM PrimId (0-copy steady state!)
+	struct FCachedHismGpuBuf
+	{
+		TRefCountPtr<FRDGPooledBuffer> InstanceBuffer;
+		uint32 Version = 0u;
+		int32  NumInstances = 0;
+		uint64 LastUsedFrame = 0u;
+	};
+	// Heap-stable per-HISM entries so TMap rehash never invalidates queued RDG extraction addresses!
+	TMap<uint32, TUniquePtr<FCachedHismGpuBuf>> HismGpuBuffers;
 
 	// Per-view heap-stable temporal history (prevents TMap rehash or mid-graph resets from invalidating queued RDG extraction addresses!)
 	TMap<const void*, TSharedPtr<FBrickGIViewHistory>> ViewHistories;
@@ -174,6 +192,10 @@ struct FBrickGIGPUPool
 		PersistentNeuralTraceCounter.SafeRelease();
 		PersistentLightingFaceCounter.SafeRelease();
 		PersistentHwVoxelAccum.SafeRelease();
+		TerrainHeightTex.SafeRelease();
+		TerrainAlbedoTex.SafeRelease();
+		UploadedTerrainVersion = 0u;
+		TerrainDim = 0;
 		ReleaseAllHistories(0);
 		for (TSharedPtr<FBrickGIViewHistory>& Hist : RetiredGraphHistories)
 		{

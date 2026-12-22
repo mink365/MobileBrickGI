@@ -208,6 +208,47 @@ struct FBrickGIFrameUpload
 
 	// Spec 021 (Pack 14): Up to 32 nearby NPC/character capsules (2 x FVector4f each: [P0.xyz, R], [P1.xyz, Opacity]) in World Space (cm)
 	TArray<FVector4f> ShadowCapsules;
+
+	// Spec 027 (Pack 20): Unified 2D Terrain Height+Albedo cache for 1-Dispatch GPU-Driven Terrain Voxelizer (refcounted, 0-copy per frame!)
+	struct FBrickGITerrainHeightfieldData
+	{
+		FVector2f WorldMinCm = FVector2f::ZeroVector;
+		FVector2f WorldSizeCm = FVector2f::ZeroVector;
+		float MinZCm = 0.0f;
+		float MaxZCm = 0.0f;
+		int32 Dim = 0;
+		uint32 Version = 0;
+		TArray<float> HeightsZ;      // Dim * Dim world Z in cm (FLT_MAX = hole/no terrain)
+		TArray<FColor> AlbedoColors; // Dim * Dim linear/sRGB terrain albedo
+	};
+	TSharedPtr<const FBrickGITerrainHeightfieldData> TerrainHeightfield;
+
+	// Spec 027 (Pack 20-B): 32x32 XY static primitive spatial grid for O(local_cells) RT primScan (refcounted, 0-copy per frame!)
+	struct FBrickGIStaticPrimGridData
+	{
+		uint32 Version = 0;
+		int32 GridDim = 32;
+		FVector2D MinXY = FVector2D::ZeroVector;
+		FVector2D InvCellXY = FVector2D(1.0, 1.0);
+		TArray<uint32> PrimIds;      // Static FPrimitiveComponentId::PrimIDValue list
+		TArray<int32>  CellHeads;    // GridDim*GridDim + 1
+		TArray<int32>  CellIndices;  // Indices into PrimIds
+	};
+	TSharedPtr<const FBrickGIStaticPrimGridData> StaticPrimGrid;
+	TArray<uint32> MovablePrimIds;
+
+	// Spec 027 (Pack 20-C): Persistent per-HISM/ISM instance data for GPU-Driven Brick-Bounds Culling + DrawIndexedIndirect (0-copy per frame!)
+	struct FBrickGIHismGpuData
+	{
+		uint32 PrimId = 0;
+		uint32 Version = 0;
+		int32  NumInstances = 0;
+		FBox   WorldBounds = FBox(ForceInit);
+		FVector4f AlbedoAndFlags = FVector4f(0.45f, 0.48f, 0.42f, 0.0f); // rgb=linear albedo, w=subsurface flag
+		const class FStaticMeshRenderData* StaticMeshRenderData = nullptr; // Owned by UStaticMesh, valid while PrimId is in FScene
+		TArray<FVector4f> InstanceVec4s; // 5 float4 per instance: Row0, Row1, Row2, Center.xyz, Extent.xyz
+	};
+	TArray<TSharedPtr<const FBrickGIHismGpuData>> HismGpuEntries;
 };
 
 // Console variables exposed to runtime & benchmark commands
@@ -248,6 +289,10 @@ extern TAutoConsoleVariable<float> CVarBrickGISpecularIntensity;
 extern TAutoConsoleVariable<float> CVarBrickGISpecularMaxRoughness;
 extern TAutoConsoleVariable<int32> CVarBrickGIQualityTier;
 extern TAutoConsoleVariable<int32> CVarBrickGIPoolPreset;
+extern TAutoConsoleVariable<int32> CVarBrickGIGpuTerrainVoxelize;
+extern TAutoConsoleVariable<int32> CVarBrickGIRtSpatialGrid;
+extern TAutoConsoleVariable<int32> CVarBrickGIGpuHismCull;
+extern TAutoConsoleVariable<int32> CVarBrickGIGpuHismMinInstances;
 extern TAutoConsoleVariable<int32> CVarBrickGINeuralProbe;
 extern TAutoConsoleVariable<int32> CVarBrickGIProbeRayCount;
 extern TAutoConsoleVariable<int32> CVarBrickGINeuralKPCN;

@@ -49,6 +49,8 @@ struct FBrickGIPrimitiveState
 	FVector2f GridInvCellXY = FVector2f::ZeroVector;
 	TArray<int32> SpatialCellHeads;   // Size = SpatialGridDim * SpatialGridDim + 1
 	TArray<int32> SpatialCellIndices; // Flat instance indices referenced by each XY cell
+	// Spec 027 (Pack 20-C): Refcounted persistent GPU instance transforms + AABBs for CS culling + DrawIndexedIndirect
+	TSharedPtr<const FBrickGIFrameUpload::FBrickGIHismGpuData> HismGpuData;
 };
 
 // Spec 021 (Pack 14): Cached 16x16 terrain height grid per ULandscapeComponent (eliminates runtime physics LineTraces!)
@@ -132,10 +134,13 @@ private:
 	void GatherSceneLights(TArray<FBrickGILightGPU>& OutLights, FLinearColor& OutSkyColor, bool bPreferDirectional, FStressStats* Stats) const;
 	void RecycleOutOfRangeBricks(TArray<FBrickGIClearBrickGPU>& OutClears);
 	bool EvictFurthestFarBricks(int32 NeededBrickSlots, int32 NeededPageSlots, float NewBrickScore, const FVector3f& CamPos, const FVector3f& CamForward, TArray<FBrickGIClearBrickGPU>& OutClears, bool bForceForNear);
-	static void BuildInstancedSpatialCache(UStaticMeshComponent* Comp, FBrickGIPrimitiveState& OutState);
+	void BuildInstancedSpatialCache(UStaticMeshComponent* Comp, FBrickGIPrimitiveState& OutState);
 	static bool DoesInstancedStateIntersectBox(const FBrickGIPrimitiveState& State, const FBox& QueryBox, int32& OutOverlapCount);
 	static void BuildLandscapeHeightCache(UWorld* World, UPrimitiveComponent* LandComp, const FBox& LandBounds, FBrickGILandscapeHeightCache& OutCache);
 	static bool DoesLandscapeCacheIntersectBox(const FBrickGILandscapeHeightCache& Cache, const FBox& QueryBox, float PadZCm);
+	// Spec 027 (Pack 20): World-persistent unified 2D terrain height+albedo cache (0 LineTraces, survives ResetBrickScene!)
+	void BuildUnifiedTerrainHeightfield(UWorld* World, const TArray<class ALandscapeProxy*>& LandscapeProxies);
+	static bool DoesUnifiedTerrainIntersectBox(const FBrickGIFrameUpload::FBrickGITerrainHeightfieldData& Data, const FBox& QueryBox, float PadZCm);
 	void GatherNearbyShadowCapsules(const FVector3f& CamPos, TArray<FVector4f>& OutCapsules) const;
 
 	// Indexed by atlas slot. Generation checks invalidate hints on reuse and re-voxelization.
@@ -189,6 +194,8 @@ private:
 	// Tracked scene primitives for incremental dynamic dirty detection (Spec 008: split Static vs Movable + cached Lights)
 	TMap<TWeakObjectPtr<UStaticMeshComponent>, FBrickGIPrimitiveState> TrackedPrimitives;
 	TMap<TWeakObjectPtr<UPrimitiveComponent>, FBrickGILandscapeHeightCache> TrackedLandscapeComps;
+	TSharedPtr<FBrickGIFrameUpload::FBrickGITerrainHeightfieldData> CachedTerrainHeightfield;
+	uint32 TerrainHeightfieldVersion = 0u;
 	TArray<TWeakObjectPtr<UStaticMeshComponent>> MovablePrimitives;
 	TArray<TWeakObjectPtr<USkeletalMeshComponent>> TrackedSkeletalComps;
 	TArray<TWeakObjectPtr<ULightComponentBase>> TrackedLights;
@@ -211,7 +218,11 @@ private:
 	FVector3f LastNearSortCamPos = FVector3f(FLT_MAX, FLT_MAX, FLT_MAX);
 	FVector3f LastNearSortCamFwd = FVector3f::ZeroVector;
 	FDelegateHandle ActorSpawnedHandle;
+	FDelegateHandle ActorDestroyedHandle;
+	TArray<TWeakObjectPtr<AActor>> PendingSpawnedActors;
+	TArray<TWeakObjectPtr<UStaticMeshComponent>> PendingDestroyedStaticComps;
 	bool bNeedsFullActorRescan = true;
+	bool bNeedsFullDirtyRequeue = false;
 	int32 StaticRescanCounter = 0;
 	TMap<TWeakObjectPtr<UStaticMesh>, FBrickGICachedMeshTriangles> MeshTriangleCache;
 	mutable TMap<TWeakObjectPtr<UTexture2D>, FLinearColor> TextureAvgColorCache;
@@ -282,13 +293,19 @@ private:
 	FVector2D PrimGridMinXY = FVector2D::ZeroVector;
 	FVector2D PrimGridInvCellXY = FVector2D(1.0, 1.0);
 	TArray<FCachedPrimEntry> CachedPrimEntries;
+	TArray<FCachedPrimEntry> CachedMovableEntries;
 	TArray<FCachedLandscapeEntry> CachedLandscapeEntries;
 	TArray<uint32> CachedLargeProxyPrimIds;
 	TArray<int32> PrimGridCellHeads;
 	TArray<int32> PrimGridCellIndices;
 	TArray<uint32> PrimVisitGen;
 	uint32 CurrentPrimQueryGen = 0u;
+	uint32 StaticPrimGridVersion = 0u;
+	uint32 NextHismGpuVersion = 0u;
+	TSharedPtr<const FBrickGIFrameUpload::FBrickGIStaticPrimGridData> CachedRtPrimGrid;
+	TArray<TSharedPtr<const FBrickGIFrameUpload::FBrickGIHismGpuData>> CachedHismGpuEntries;
 	void RebuildPrimitiveSpatialGrid();
+	void RebuildMovableEntries();
 	void ForEachPrimitiveInBox(const FBox& QueryBox, TFunctionRef<void(const FCachedPrimEntry&)> Callback);
 	bool QueryBrickGeometryAndBigMask(const FBox& QueryBox, float PadZCm, bool bNeedTriEstimate, int32& OutEstTris, uint64& OutBigMask);
 	// Spec 025 (P0-2): Persistent reusable dirty-brick set (0 heap allocations on 59/60 steady-state frames!)

@@ -18,6 +18,11 @@
 #include "PipelineStateCache.h"
 #include "RHIStaticStates.h"
 #include "CommonRenderResources.h"
+
+BEGIN_SHADER_PARAMETER_STRUCT(FBrickGIUploadTerrainPassParams, )
+	RDG_TEXTURE_ACCESS(HeightTex, ERHIAccess::CopyDest)
+	RDG_TEXTURE_ACCESS(AlbedoTex, ERHIAccess::CopyDest)
+END_SHADER_PARAMETER_STRUCT()
 #if defined(__has_include) && __has_include("MobileTileCompositeHook.h")
 #define BRICKGI_HAS_MOBILE_TILE_HOOK 1
 #include "MobileTileCompositeHook.h"
@@ -1115,6 +1120,127 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			FRDGBufferRef TempBrickSolidMaskBuf = nullptr;
 			if (bRunHwVox)
 			{
+				// Spec 027 (Pack 20): Upload unified 2D Terrain Height+Albedo textures ONCE per world (0 bytes/frame steady state!)
+				FBrickGIGpuTerrainParams GpuTerrainParams;
+				const bool bWantGpuTerrain = (CVarBrickGIGpuTerrainVoxelize.GetValueOnRenderThread() != 0)
+					&& Mut->TerrainHeightfield.IsValid()
+					&& Mut->TerrainHeightfield->Dim > 0
+					&& Mut->TerrainHeightfield->HeightsZ.Num() == Mut->TerrainHeightfield->Dim * Mut->TerrainHeightfield->Dim
+					&& Mut->TerrainHeightfield->AlbedoColors.Num() == Mut->TerrainHeightfield->Dim * Mut->TerrainHeightfield->Dim;
+				if (bWantGpuTerrain)
+				{
+					const auto& TerrainData = Mut->TerrainHeightfield;
+					if (GPUPool.UploadedTerrainVersion != TerrainData->Version || !GPUPool.TerrainHeightTex.IsValid() || !GPUPool.TerrainAlbedoTex.IsValid())
+					{
+						const int32 Dim = TerrainData->Dim;
+						FRDGTextureRef NewHeightTex = GraphBuilder.CreateTexture(
+							FRDGTextureDesc::Create2D(FIntPoint(Dim, Dim), PF_R32_FLOAT, FClearValueBinding::None, TexCreate_ShaderResource),
+							TEXT("BrickGI.TerrainHeightTex"));
+						FRDGTextureRef NewAlbedoTex = GraphBuilder.CreateTexture(
+							FRDGTextureDesc::Create2D(FIntPoint(Dim, Dim), PF_B8G8R8A8, FClearValueBinding::None, TexCreate_ShaderResource),
+							TEXT("BrickGI.TerrainAlbedoTex"));
+
+						auto* UploadParams = GraphBuilder.AllocParameters<FBrickGIUploadTerrainPassParams>();
+						UploadParams->HeightTex = NewHeightTex;
+						UploadParams->AlbedoTex = NewAlbedoTex;
+						TSharedPtr<const FBrickGIFrameUpload::FBrickGITerrainHeightfieldData> CapturedData = TerrainData;
+						GraphBuilder.AddPass(
+							RDG_EVENT_NAME("BrickGI.UploadTerrainHeightfield"),
+							UploadParams,
+							ERDGPassFlags::Copy | ERDGPassFlags::NeverCull,
+							[UploadParams, CapturedData, Dim](FRHICommandListImmediate& RHICmdList)
+							{
+								const FUpdateTextureRegion2D Region(0, 0, 0, 0, uint32(Dim), uint32(Dim));
+								RHICmdList.UpdateTexture2D(
+									UploadParams->HeightTex->GetRHI(), 0u, Region,
+									uint32(Dim) * sizeof(float),
+									reinterpret_cast<const uint8*>(CapturedData->HeightsZ.GetData()));
+								RHICmdList.UpdateTexture2D(
+									UploadParams->AlbedoTex->GetRHI(), 0u, Region,
+									uint32(Dim) * sizeof(FColor),
+									reinterpret_cast<const uint8*>(CapturedData->AlbedoColors.GetData()));
+							});
+						GraphBuilder.QueueTextureExtraction(NewHeightTex, &GPUPool.TerrainHeightTex);
+						GraphBuilder.QueueTextureExtraction(NewAlbedoTex, &GPUPool.TerrainAlbedoTex);
+						GPUPool.UploadedTerrainVersion = TerrainData->Version;
+						GPUPool.TerrainWorldMinCm      = TerrainData->WorldMinCm;
+						GPUPool.TerrainWorldSizeCm     = TerrainData->WorldSizeCm;
+						GPUPool.TerrainDim             = Dim;
+						GpuTerrainParams.HeightTex  = NewHeightTex;
+						GpuTerrainParams.AlbedoTex  = NewAlbedoTex;
+					}
+					else
+					{
+						GpuTerrainParams.HeightTex = GraphBuilder.RegisterExternalTexture(GPUPool.TerrainHeightTex, TEXT("BrickGI.TerrainHeightTex"));
+						GpuTerrainParams.AlbedoTex = GraphBuilder.RegisterExternalTexture(GPUPool.TerrainAlbedoTex, TEXT("BrickGI.TerrainAlbedoTex"));
+					}
+					GpuTerrainParams.WorldMinCm  = GPUPool.TerrainWorldMinCm;
+					GpuTerrainParams.WorldSizeCm = GPUPool.TerrainWorldSizeCm;
+					GpuTerrainParams.Dim         = GPUPool.TerrainDim;
+				}
+
+				// Spec 027 (Pack 20-C/D): Upload persistent per-HISM GPU instance buffers ONCE (0 bytes/frame steady state!)
+				// Only route large HISM/ISM components (>= GpuHismMinInstances) to GPU CS culling + batched Indirect raster.
+				TArray<FBrickGIGpuHismEntry> GpuHismEntries;
+				const bool bWantGpuHismCull = (CVarBrickGIGpuHismCull.GetValueOnRenderThread() != 0);
+				const int32 MinHismInstances = FMath::Max(1, CVarBrickGIGpuHismMinInstances.GetValueOnRenderThread());
+				if (bWantGpuHismCull && !Mut->HismGpuEntries.IsEmpty())
+				{
+					GpuHismEntries.Reserve(Mut->HismGpuEntries.Num());
+					for (const TSharedPtr<const FBrickGIFrameUpload::FBrickGIHismGpuData>& HismData : Mut->HismGpuEntries)
+					{
+						if (!HismData.IsValid() || HismData->PrimId == 0u || HismData->NumInstances < MinHismInstances || HismData->InstanceVec4s.IsEmpty())
+						{
+							continue;
+						}
+						TUniquePtr<FBrickGIGPUPool::FCachedHismGpuBuf>& CachedPtr = GPUPool.HismGpuBuffers.FindOrAdd(HismData->PrimId);
+						if (!CachedPtr.IsValid())
+						{
+							CachedPtr = MakeUnique<FBrickGIGPUPool::FCachedHismGpuBuf>();
+						}
+						FBrickGIGPUPool::FCachedHismGpuBuf& Cached = *CachedPtr;
+						Cached.LastUsedFrame = GPUPool.GraphSequenceId;
+						FRDGBufferRef InstBuf = nullptr;
+						if (!Cached.InstanceBuffer.IsValid() || Cached.Version != HismData->Version || Cached.NumInstances != HismData->NumInstances)
+						{
+							InstBuf = CreateStructuredBuffer(
+								GraphBuilder,
+								TEXT("BrickGI.HismInstanceData"),
+								sizeof(FVector4f),
+								uint32(HismData->InstanceVec4s.Num()),
+								HismData->InstanceVec4s.GetData(),
+								uint32(HismData->InstanceVec4s.Num()) * sizeof(FVector4f),
+								ERDGInitialDataFlags::None);
+							GraphBuilder.QueueBufferExtraction(InstBuf, &Cached.InstanceBuffer);
+							Cached.Version = HismData->Version;
+							Cached.NumInstances = HismData->NumInstances;
+						}
+						else
+						{
+							InstBuf = GraphBuilder.RegisterExternalBuffer(Cached.InstanceBuffer, TEXT("BrickGI.HismInstanceData"));
+						}
+						FBrickGIGpuHismEntry Entry;
+						Entry.PrimId = HismData->PrimId;
+						Entry.NumInstances = HismData->NumInstances;
+						Entry.WorldBounds = HismData->WorldBounds;
+						Entry.AlbedoAndFlags = HismData->AlbedoAndFlags;
+						Entry.StaticMeshRenderData = HismData->StaticMeshRenderData;
+						Entry.InstanceBuffer = InstBuf;
+						GpuHismEntries.Add(Entry);
+					}
+				}
+				// Periodic LRU cleanup of streamed-out / destroyed HISM GPU buffers (every 64 graphs, >300 graphs idle)
+				if ((GPUPool.GraphSequenceId & 63ull) == 0ull && !GPUPool.HismGpuBuffers.IsEmpty())
+				{
+					for (auto It = GPUPool.HismGpuBuffers.CreateIterator(); It; ++It)
+					{
+						if (!It.Value().IsValid() || (GPUPool.GraphSequenceId - It.Value()->LastUsedFrame) > 300ull)
+						{
+							It.RemoveCurrent();
+						}
+					}
+				}
+
 				TempBrickSolidMaskBuf = GraphBuilder.CreateBuffer(
 					FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector2), FMath::Max(NumBricks * 8u, 1u)),
 					TEXT("BrickGI.TempBrickSolidMask"));
@@ -1135,7 +1261,12 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 					NearBrickStartIdx,
 					Mut->NearWorldOriginCm,
 					Mut->NearVoxelSizeCm,
-					PersistentHwVoxelAccum);
+					PersistentHwVoxelAccum,
+					bWantGpuTerrain ? &GpuTerrainParams : nullptr,
+					Mut->StaticPrimGrid.Get(),
+					&Mut->MovablePrimIds,
+					nullptr,
+					!GpuHismEntries.IsEmpty() ? &GpuHismEntries : nullptr);
 				if (ViewWorld && !FallbackGlobalBricks.IsEmpty())
 				{
 					FScopeLock Lock(&DataLock);

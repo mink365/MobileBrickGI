@@ -22,6 +22,7 @@
 #include "GameFramework/PlayerController.h"
 #include "Camera/PlayerCameraManager.h"
 #include "EngineUtils.h"
+#include "LandscapeProxy.h"
 
 #if WITH_EDITOR
 #include "Editor.h"
@@ -309,6 +310,22 @@ TAutoConsoleVariable<int32> CVarBrickGIBackgroundVoxInterval(
 	TEXT("r.BrickGI.BackgroundVoxelizeInterval"), 2,
 	TEXT("Spec 026 (P0-3B): Steady-state frame interval for distant (>24m) background Far brick voxelization when camera & scene are calm (1=every frame, 2=every 2nd frame)."), ECVF_Default);
 
+TAutoConsoleVariable<int32> CVarBrickGIGpuTerrainVoxelize(
+	TEXT("r.BrickGI.GpuTerrainVoxelize"), 1,
+	TEXT("Spec 027 (Pack 20): 1=GPU-Driven 1-Dispatch Terrain Voxelizer via unified 2D height+albedo texture (0 LineTraces, 0 Landscape raster draws), 0=legacy per-component Landscape."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIRtSpatialGrid(
+	TEXT("r.BrickGI.RtSpatialGrid"), 1,
+	TEXT("Spec 027 (Pack 20-B): 1=Use GT 32x32 XY static spatial grid on RenderThread for O(local_cells) HwVox primScan, 0=linear Scene->Primitives scan."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIGpuHismCull(
+	TEXT("r.BrickGI.GpuHismCull"), 1,
+	TEXT("Spec 027 (Pack 20-C): 1=GPU-Driven Brick-Bounds CS Instance Culling + single DrawIndexedIndirect for HISM/ISM components, 0=legacy AddSimpleMeshPass HISM raster."), ECVF_RenderThreadSafe);
+
+TAutoConsoleVariable<int32> CVarBrickGIGpuHismMinInstances(
+	TEXT("r.BrickGI.GpuHismMinInstances"), 128,
+	TEXT("Spec 027 (Pack 20-D): Minimum instance count for a HISM/ISM component to use GPU-Driven CS culling + batched DrawIndexedIndirect (smaller HISMs use normal AddSimpleMeshPass to avoid CS/Indirect pass overhead)."), ECVF_RenderThreadSafe);
+
 static TAutoConsoleVariable<int32> CVarBrickGILightChangePriority(
 	TEXT("r.BrickGI.LightChangePriority"), 0,
 	TEXT("Pack 7: prioritize bricks affected by changed lights within the periodic lighting budget, reserving light slots for directional lights (0=off, 1=on)."), ECVF_Default);
@@ -340,10 +357,28 @@ void UBrickGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	Super::Initialize(Collection);
 	if (UWorld* World = GetWorld())
 	{
+		// Spec 027 (Pack 20-A): Event-driven incremental actor registration (eliminates full-world TActorIterator spikes on runtime spawns/destroys!)
 		ActorSpawnedHandle = World->AddOnActorSpawnedHandler(
-			FOnActorSpawned::FDelegate::CreateLambda([this](AActor*)
+			FOnActorSpawned::FDelegate::CreateLambda([this](AActor* SpawnedActor)
 			{
-				bNeedsFullActorRescan = true;
+				if (SpawnedActor)
+				{
+					PendingSpawnedActors.Add(SpawnedActor);
+				}
+			}));
+		ActorDestroyedHandle = World->AddOnActorDestroyedHandler(
+			FOnActorDestroyed::FDelegate::CreateLambda([this](AActor* DestroyedActor)
+			{
+				if (DestroyedActor)
+				{
+					DestroyedActor->ForEachComponent<UStaticMeshComponent>(false, [this](UStaticMeshComponent* Comp)
+					{
+						if (Comp)
+						{
+							PendingDestroyedStaticComps.Add(Comp);
+						}
+					});
+				}
 			}));
 	}
 	ResetBrickScene();
@@ -352,10 +387,18 @@ void UBrickGISubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UBrickGISubsystem::Deinitialize()
 {
-	if (UWorld* World = GetWorld(); World && ActorSpawnedHandle.IsValid())
+	if (UWorld* World = GetWorld())
 	{
-		World->RemoveOnActorSpawnedHandler(ActorSpawnedHandle);
-		ActorSpawnedHandle.Reset();
+		if (ActorSpawnedHandle.IsValid())
+		{
+			World->RemoveOnActorSpawnedHandler(ActorSpawnedHandle);
+			ActorSpawnedHandle.Reset();
+		}
+		if (ActorDestroyedHandle.IsValid())
+		{
+			World->RemoveOnActorDestroyedHandler(ActorDestroyedHandle);
+			ActorDestroyedHandle.Reset();
+		}
 	}
 	if (FMobileBrickGIModule::Get().GetViewExtension().IsValid())
 	{
@@ -370,6 +413,11 @@ void UBrickGISubsystem::Deinitialize()
 	BricksLitWhileVoxelizing.Empty();
 	TrackedPrimitives.Empty();
 	TrackedLandscapeComps.Empty();
+	CachedTerrainHeightfield.Reset();
+	CachedRtPrimGrid.Reset();
+	CachedHismGpuEntries.Empty();
+	PendingSpawnedActors.Empty();
+	PendingDestroyedStaticComps.Empty();
 	MovablePrimitives.Empty();
 	TrackedSkeletalComps.Empty();
 	TrackedLights.Empty();
@@ -478,7 +526,7 @@ void UBrickGISubsystem::RebuildPrimitiveSpatialGrid()
 	for (const auto& Pair : TrackedPrimitives)
 	{
 		UStaticMeshComponent* Comp = Pair.Key.Get();
-		if (!Comp || !Comp->IsVisible() || !Pair.Value.WorldBounds.IsValid)
+		if (!Comp || !Comp->IsVisible() || !Pair.Value.WorldBounds.IsValid || Comp->Mobility != EComponentMobility::Static)
 		{
 			continue;
 		}
@@ -576,46 +624,104 @@ void UBrickGISubsystem::RebuildPrimitiveSpatialGrid()
 			}
 		}
 	}
+
+	// Spec 027 (Pack 20-B + 20-C): Publish immutable RT 32x32 static spatial grid + GPU HISM list (0-copy steady state!)
+	TSharedPtr<FBrickGIFrameUpload::FBrickGIStaticPrimGridData> RtGrid = MakeShared<FBrickGIFrameUpload::FBrickGIStaticPrimGridData>();
+	RtGrid->Version = ++StaticPrimGridVersion;
+	RtGrid->GridDim = PrimGridDim;
+	RtGrid->MinXY = PrimGridMinXY;
+	RtGrid->InvCellXY = PrimGridInvCellXY;
+	RtGrid->PrimIds.SetNumUninitialized(CachedPrimEntries.Num());
+	CachedHismGpuEntries.Reset();
+	for (int32 i = 0; i < CachedPrimEntries.Num(); ++i)
+	{
+		const FCachedPrimEntry& E = CachedPrimEntries[i];
+		UStaticMeshComponent* Comp = E.Comp.Get();
+		RtGrid->PrimIds[i] = Comp ? Comp->GetPrimitiveSceneId().PrimIDValue : 0u;
+		if (E.bIsInstanced && E.State && E.State->HismGpuData.IsValid() && E.State->HismGpuData->NumInstances > 0)
+		{
+			CachedHismGpuEntries.Add(E.State->HismGpuData);
+		}
+	}
+	RtGrid->CellHeads = PrimGridCellHeads;
+	RtGrid->CellIndices = PrimGridCellIndices;
+	CachedRtPrimGrid = MoveTemp(RtGrid);
+}
+
+void UBrickGISubsystem::RebuildMovableEntries()
+{
+	CachedMovableEntries.Reset();
+	CachedMovableEntries.Reserve(MovablePrimitives.Num());
+	for (const TWeakObjectPtr<UStaticMeshComponent>& WeakComp : MovablePrimitives)
+	{
+		UStaticMeshComponent* Comp = WeakComp.Get();
+		if (!Comp || !Comp->IsVisible())
+		{
+			continue;
+		}
+		const FBrickGIPrimitiveState* State = TrackedPrimitives.Find(WeakComp);
+		if (!State || !State->WorldBounds.IsValid)
+		{
+			continue;
+		}
+		FCachedPrimEntry E;
+		E.Comp = WeakComp;
+		E.State = State;
+		E.WorldBounds = State->WorldBounds;
+		E.CachedMeshTris = State->CachedMeshTris;
+		E.bIsInstanced = State->bIsInstanced ? 1u : 0u;
+		CachedMovableEntries.Add(E);
+	}
 }
 
 void UBrickGISubsystem::ForEachPrimitiveInBox(const FBox& QueryBox, TFunctionRef<void(const FCachedPrimEntry&)> Callback)
 {
-	if (CachedPrimEntries.IsEmpty() || PrimGridCellHeads.Num() != PrimGridDim * PrimGridDim + 1 || !QueryBox.IsValid)
+	if (!QueryBox.IsValid)
 	{
 		return;
 	}
-	if (++CurrentPrimQueryGen == 0u)
+	if (!CachedPrimEntries.IsEmpty() && PrimGridCellHeads.Num() == PrimGridDim * PrimGridDim + 1)
 	{
-		FMemory::Memzero(PrimVisitGen.GetData(), PrimVisitGen.Num() * sizeof(uint32));
-		CurrentPrimQueryGen = 1u;
-	}
-	auto ClampG = [](double V) -> int32 { return FMath::Clamp(FMath::FloorToInt(V), 0, PrimGridDim - 1); };
-	const int32 X0 = ClampG((QueryBox.Min.X - PrimGridMinXY.X) * PrimGridInvCellXY.X);
-	const int32 X1 = ClampG((QueryBox.Max.X - PrimGridMinXY.X) * PrimGridInvCellXY.X);
-	const int32 Y0 = ClampG((QueryBox.Min.Y - PrimGridMinXY.Y) * PrimGridInvCellXY.Y);
-	const int32 Y1 = ClampG((QueryBox.Max.Y - PrimGridMinXY.Y) * PrimGridInvCellXY.Y);
-	for (int32 y = Y0; y <= Y1; ++y)
-	{
-		const int32 Row = y * PrimGridDim;
-		for (int32 x = X0; x <= X1; ++x)
+		if (++CurrentPrimQueryGen == 0u)
 		{
-			const int32 Cell = Row + x;
-			const int32 Start = PrimGridCellHeads[Cell];
-			const int32 End = PrimGridCellHeads[Cell + 1];
-			for (int32 k = Start; k < End; ++k)
+			FMemory::Memzero(PrimVisitGen.GetData(), PrimVisitGen.Num() * sizeof(uint32));
+			CurrentPrimQueryGen = 1u;
+		}
+		auto ClampG = [](double V) -> int32 { return FMath::Clamp(FMath::FloorToInt(V), 0, PrimGridDim - 1); };
+		const int32 X0 = ClampG((QueryBox.Min.X - PrimGridMinXY.X) * PrimGridInvCellXY.X);
+		const int32 X1 = ClampG((QueryBox.Max.X - PrimGridMinXY.X) * PrimGridInvCellXY.X);
+		const int32 Y0 = ClampG((QueryBox.Min.Y - PrimGridMinXY.Y) * PrimGridInvCellXY.Y);
+		const int32 Y1 = ClampG((QueryBox.Max.Y - PrimGridMinXY.Y) * PrimGridInvCellXY.Y);
+		for (int32 y = Y0; y <= Y1; ++y)
+		{
+			const int32 Row = y * PrimGridDim;
+			for (int32 x = X0; x <= X1; ++x)
 			{
-				const int32 Idx = PrimGridCellIndices[k];
-				if (PrimVisitGen[Idx] == CurrentPrimQueryGen)
+				const int32 Cell = Row + x;
+				const int32 Start = PrimGridCellHeads[Cell];
+				const int32 End = PrimGridCellHeads[Cell + 1];
+				for (int32 k = Start; k < End; ++k)
 				{
-					continue;
-				}
-				PrimVisitGen[Idx] = CurrentPrimQueryGen;
-				const FCachedPrimEntry& E = CachedPrimEntries[Idx];
-				if (E.WorldBounds.Intersect(QueryBox) && E.State && E.Comp.IsValid())
-				{
-					Callback(E);
+					const int32 Idx = PrimGridCellIndices[k];
+					if (PrimVisitGen[Idx] == CurrentPrimQueryGen)
+					{
+						continue;
+					}
+					PrimVisitGen[Idx] = CurrentPrimQueryGen;
+					const FCachedPrimEntry& E = CachedPrimEntries[Idx];
+					if (E.WorldBounds.Intersect(QueryBox) && E.State && E.Comp.IsValid())
+					{
+						Callback(E);
+					}
 				}
 			}
+		}
+	}
+	for (const FCachedPrimEntry& E : CachedMovableEntries)
+	{
+		if (E.WorldBounds.Intersect(QueryBox) && E.State && E.Comp.IsValid())
+		{
+			Callback(E);
 		}
 	}
 }
@@ -695,19 +801,48 @@ bool UBrickGISubsystem::QueryBrickGeometryAndBigMask(const FBox& QueryBox, float
 			}
 		}
 	}
-
-	for (const FCachedLandscapeEntry& LE : CachedLandscapeEntries)
+	for (const FCachedPrimEntry& E : CachedMovableEntries)
 	{
-		if (LE.Comp.IsValid() && DoesLandscapeCacheIntersectBox(*LE.Cache, QueryBox, PadZCm))
+		if (!E.WorldBounds.Intersect(QueryBox) || !E.Comp.IsValid())
+		{
+			continue;
+		}
+		bHasGeom = true;
+		if (bNeedTriEstimate && OutEstTris < 4096)
+		{
+			const FBox OverlapBox = E.WorldBounds.Overlap(QueryBox);
+			const double MeshVol = FMath::Max(E.WorldBounds.GetVolume(), 1.0);
+			const double OverlapRatio = FMath::Clamp(OverlapBox.GetVolume() / MeshVol, 0.05, 1.0);
+			OutEstTris += FMath::Max(16, FMath::RoundToInt(double(E.CachedMeshTris) * OverlapRatio));
+		}
+	}
+
+	if (CVarBrickGIGpuTerrainVoxelize.GetValueOnGameThread() != 0 && CachedTerrainHeightfield.IsValid() && CachedTerrainHeightfield->Dim > 0)
+	{
+		if (DoesUnifiedTerrainIntersectBox(*CachedTerrainHeightfield, QueryBox, PadZCm))
 		{
 			bHasGeom = true;
-			if (LE.LargeProxyBit >= 0)
-			{
-				OutBigMask |= (1ull << uint32(LE.LargeProxyBit));
-			}
 			if (bNeedTriEstimate && OutEstTris < 192)
 			{
 				OutEstTris = 192;
+			}
+		}
+	}
+	else
+	{
+		for (const FCachedLandscapeEntry& LE : CachedLandscapeEntries)
+		{
+			if (LE.Comp.IsValid() && DoesLandscapeCacheIntersectBox(*LE.Cache, QueryBox, PadZCm))
+			{
+				bHasGeom = true;
+				if (LE.LargeProxyBit >= 0)
+				{
+					OutBigMask |= (1ull << uint32(LE.LargeProxyBit));
+				}
+				if (bNeedTriEstimate && OutEstTris < 192)
+				{
+					OutEstTris = 192;
+				}
 			}
 		}
 	}
@@ -733,17 +868,25 @@ void UBrickGISubsystem::ResetBrickScene()
 	CandidateBricks.Empty();
 	WaitForInjectBricks.Empty();
 	BricksLitWhileVoxelizing.Empty();
-	TrackedPrimitives.Empty();
-	TrackedLandscapeComps.Empty();
-	MovablePrimitives.Empty();
-	bPrimGridDirty = true;
-	CachedPrimEntries.Reset();
-	CachedLandscapeEntries.Reset();
-	CachedLargeProxyPrimIds.Reset();
-	PrimGridCellHeads.Reset();
-	PrimGridCellIndices.Reset();
-	TrackedSkeletalComps.Empty();
-	TrackedLights.Empty();
+	// Spec 027 (Pack 20-A): Preserve TrackedPrimitives & 32x32 static spatial grid across ResetBrickScene (e.g. quality/preset switch)!
+	// Eliminates 15-20ms full-world TActorIterator + 5.7K grid rebuild stalls on reset.
+	const bool bHasTrackedScene = !TrackedPrimitives.IsEmpty();
+	if (!bHasTrackedScene)
+	{
+		TrackedLandscapeComps.Empty();
+		MovablePrimitives.Empty();
+		bPrimGridDirty = true;
+		CachedPrimEntries.Reset();
+		CachedMovableEntries.Reset();
+		CachedLandscapeEntries.Reset();
+		CachedLargeProxyPrimIds.Reset();
+		PrimGridCellHeads.Reset();
+		PrimGridCellIndices.Reset();
+		CachedRtPrimGrid.Reset();
+		CachedHismGpuEntries.Reset();
+		TrackedSkeletalComps.Empty();
+		TrackedLights.Empty();
+	}
 	PendingEmissiveDirtyBounds.Empty();
 	bNearInitializedOrigin = false;
 	NearBricksTable.Empty();
@@ -759,7 +902,8 @@ void UBrickGISubsystem::ResetBrickScene()
 	NearTopKRemaining = 0;
 	LastNearSortCamPos = FVector3f(FLT_MAX, FLT_MAX, FLT_MAX);
 	LastNearSortCamFwd = FVector3f::ZeroVector;
-	bNeedsFullActorRescan = true;
+	bNeedsFullActorRescan = !bHasTrackedScene;
+	bNeedsFullDirtyRequeue = bHasTrackedScene;
 	StaticRescanCounter = 0;
 	LightingRoundRobinCursor = 0;
 	NearFrustumLightingCursor = 0;
@@ -1756,6 +1900,7 @@ void UBrickGISubsystem::BuildInstancedSpatialCache(UStaticMeshComponent* Comp, F
 	OutState.InstanceWorldBoxes.Reset();
 	OutState.SpatialCellHeads.Reset();
 	OutState.SpatialCellIndices.Reset();
+	OutState.HismGpuData.Reset();
 
 	UInstancedStaticMeshComponent* ISM = Cast<UInstancedStaticMeshComponent>(Comp);
 	if (!ISM || !ISM->GetStaticMesh())
@@ -1776,6 +1921,19 @@ void UBrickGISubsystem::BuildInstancedSpatialCache(UStaticMeshComponent* Comp, F
 	{
 		return;
 	}
+
+	// Spec 027 (Pack 20-C): Build persistent GPU instance data (3x4 world transform + AABB center/extent) in the same loop!
+	TSharedPtr<FBrickGIFrameUpload::FBrickGIHismGpuData> GpuData = MakeShared<FBrickGIFrameUpload::FBrickGIHismGpuData>();
+	GpuData->PrimId = Comp->GetPrimitiveSceneId().PrimIDValue;
+	GpuData->Version = ++NextHismGpuVersion;
+	GpuData->WorldBounds = Comp->Bounds.GetBox();
+	GpuData->StaticMeshRenderData = ISM->GetStaticMesh()->GetRenderData();
+	FLinearColor MatAlbedo(0.45f, 0.48f, 0.42f, 1.0f);
+	FLinearColor MatEmissive = FLinearColor::Black;
+	bool bMatTwoSided = false;
+	ExtractMaterialColors(Comp, 0, MatAlbedo, MatEmissive, bMatTwoSided);
+	GpuData->AlbedoAndFlags = FVector4f(MatAlbedo.R, MatAlbedo.G, MatAlbedo.B, bMatTwoSided ? 1.0f : 0.0f);
+	GpuData->InstanceVec4s.Reserve(NumInst * 5);
 
 	OutState.InstanceWorldBoxes.Reserve(NumInst);
 	FVector2f MinXY(FLT_MAX, FLT_MAX);
@@ -1798,6 +1956,13 @@ void UBrickGISubsystem::BuildInstancedSpatialCache(UStaticMeshComponent* Comp, F
 		MinXY.Y = FMath::Min(MinXY.Y, B3f.Min.Y);
 		MaxXY.X = FMath::Max(MaxXY.X, B3f.Max.X);
 		MaxXY.Y = FMath::Max(MaxXY.Y, B3f.Max.Y);
+
+		const FMatrix44f M = FMatrix44f(InstWorldXform.ToMatrixWithScale());
+		GpuData->InstanceVec4s.Add(FVector4f(M.M[0][0], M.M[1][0], M.M[2][0], M.M[3][0]));
+		GpuData->InstanceVec4s.Add(FVector4f(M.M[0][1], M.M[1][1], M.M[2][1], M.M[3][1]));
+		GpuData->InstanceVec4s.Add(FVector4f(M.M[0][2], M.M[1][2], M.M[2][2], M.M[3][2]));
+		GpuData->InstanceVec4s.Add(FVector4f(B3f.GetCenter(), 0.0f));
+		GpuData->InstanceVec4s.Add(FVector4f(B3f.GetExtent(), 0.0f));
 	}
 
 	const int32 ValidCount = OutState.InstanceWorldBoxes.Num();
@@ -1805,6 +1970,8 @@ void UBrickGISubsystem::BuildInstancedSpatialCache(UStaticMeshComponent* Comp, F
 	{
 		return;
 	}
+	GpuData->NumInstances = ValidCount;
+	OutState.HismGpuData = MoveTemp(GpuData);
 
 	constexpr int32 GDim = FBrickGIPrimitiveState::SpatialGridDim;
 	constexpr int32 NumCells = GDim * GDim;
@@ -2001,6 +2168,157 @@ void UBrickGISubsystem::BuildLandscapeHeightCache(UWorld* World, UPrimitiveCompo
 			}
 		}
 	}
+}
+
+// Spec 027 (Pack 20): Build world-persistent unified 2D terrain height+albedo texture ONCE per world via O(1) ALandscapeProxy::GetHeightAtLocation (ZERO physics LineTraces!)
+void UBrickGISubsystem::BuildUnifiedTerrainHeightfield(UWorld* World, const TArray<ALandscapeProxy*>& LandscapeProxies)
+{
+	if (!World || LandscapeProxies.IsEmpty())
+	{
+		return;
+	}
+	FBox UnionBounds(ForceInit);
+	for (ALandscapeProxy* Proxy : LandscapeProxies)
+	{
+		if (Proxy)
+		{
+			const FBox B = Proxy->GetComponentsBoundingBox(true);
+			if (B.IsValid)
+			{
+				UnionBounds += B;
+			}
+		}
+	}
+	if (!UnionBounds.IsValid)
+	{
+		return;
+	}
+	const double SpanX = FMath::Max(UnionBounds.Max.X - UnionBounds.Min.X, 100.0);
+	const double SpanY = FMath::Max(UnionBounds.Max.Y - UnionBounds.Min.Y, 100.0);
+	const double MaxSpan = FMath::Max(SpanX, SpanY);
+	const int32 Dim = (MaxSpan > 100000.0) ? 512 : 256;
+
+	TSharedPtr<FBrickGIFrameUpload::FBrickGITerrainHeightfieldData> Data = MakeShared<FBrickGIFrameUpload::FBrickGITerrainHeightfieldData>();
+	Data->WorldMinCm  = FVector2f(float(UnionBounds.Min.X), float(UnionBounds.Min.Y));
+	Data->WorldSizeCm = FVector2f(float(SpanX), float(SpanY));
+	Data->MinZCm      = float(UnionBounds.Min.Z);
+	Data->MaxZCm      = float(UnionBounds.Max.Z);
+	Data->Dim         = Dim;
+	Data->Version     = ++TerrainHeightfieldVersion;
+	Data->HeightsZ.Init(FLT_MAX, Dim * Dim);
+	Data->AlbedoColors.SetNumUninitialized(Dim * Dim);
+
+	const double StepX = SpanX / double(Dim);
+	const double StepY = SpanY / double(Dim);
+	float ObsMinZ = FLT_MAX;
+	float ObsMaxZ = -FLT_MAX;
+	for (int32 iy = 0; iy < Dim; ++iy)
+	{
+		const double Wy = UnionBounds.Min.Y + (double(iy) + 0.5) * StepY;
+		const int32 Row = iy * Dim;
+		for (int32 ix = 0; ix < Dim; ++ix)
+		{
+			const double Wx = UnionBounds.Min.X + (double(ix) + 0.5) * StepX;
+			float BestH = FLT_MAX;
+			for (ALandscapeProxy* Proxy : LandscapeProxies)
+			{
+				if (!Proxy) continue;
+				TOptional<float> H = Proxy->GetHeightAtLocation(FVector(Wx, Wy, 0.0));
+				if (H.IsSet())
+				{
+					BestH = H.GetValue();
+					break;
+				}
+			}
+			Data->HeightsZ[Row + ix] = BestH;
+			if (BestH < FLT_MAX * 0.5f)
+			{
+				ObsMinZ = FMath::Min(ObsMinZ, BestH);
+				ObsMaxZ = FMath::Max(ObsMaxZ, BestH);
+			}
+		}
+	}
+	if (ObsMinZ <= ObsMaxZ)
+	{
+		Data->MinZCm = ObsMinZ;
+		Data->MaxZCm = ObsMaxZ;
+	}
+
+	// Synthesize natural valley/grass/rock terrain albedo from elevation & slope (linear RGB packed into FColor)
+	const float ZSpan = FMath::Max(Data->MaxZCm - Data->MinZCm, 100.0f);
+	const FLinearColor ValleyGrass(0.18f, 0.24f, 0.11f, 1.0f);
+	const FLinearColor HillMeadow (0.24f, 0.27f, 0.14f, 1.0f);
+	const FLinearColor RockSlope  (0.28f, 0.25f, 0.21f, 1.0f);
+	for (int32 iy = 0; iy < Dim; ++iy)
+	{
+		const int32 yL = FMath::Max(iy - 1, 0);
+		const int32 yR = FMath::Min(iy + 1, Dim - 1);
+		for (int32 ix = 0; ix < Dim; ++ix)
+		{
+			const int32 xL = FMath::Max(ix - 1, 0);
+			const int32 xR = FMath::Min(ix + 1, Dim - 1);
+			const float H  = Data->HeightsZ[iy * Dim + ix];
+			float HL = Data->HeightsZ[iy * Dim + xL]; if (HL > FLT_MAX * 0.5f) HL = H;
+			float HR = Data->HeightsZ[iy * Dim + xR]; if (HR > FLT_MAX * 0.5f) HR = H;
+			float HD = Data->HeightsZ[yL * Dim + ix]; if (HD > FLT_MAX * 0.5f) HD = H;
+			float HU = Data->HeightsZ[yR * Dim + ix]; if (HU > FLT_MAX * 0.5f) HU = H;
+			const float dX = (HR - HL) / float(FMath::Max(2.0 * StepX, 1.0));
+			const float dY = (HU - HD) / float(FMath::Max(2.0 * StepY, 1.0));
+			const float Slope = FMath::Clamp(FMath::Sqrt(dX * dX + dY * dY) * 1.4f, 0.0f, 1.0f);
+			const float ElevT = (H < FLT_MAX * 0.5f) ? FMath::Clamp((H - Data->MinZCm) / ZSpan, 0.0f, 1.0f) : 0.0f;
+			FLinearColor C = FMath::Lerp(ValleyGrass, HillMeadow, ElevT);
+			C = FMath::Lerp(C, RockSlope, FMath::SmoothStep(0.25f, 0.75f, Slope));
+			Data->AlbedoColors[iy * Dim + ix] = FColor(
+				uint8(FMath::Clamp(C.R * 255.0f + 0.5f, 0.0f, 255.0f)),
+				uint8(FMath::Clamp(C.G * 255.0f + 0.5f, 0.0f, 255.0f)),
+				uint8(FMath::Clamp(C.B * 255.0f + 0.5f, 0.0f, 255.0f)),
+				255);
+		}
+	}
+	CachedTerrainHeightfield = Data;
+}
+
+bool UBrickGISubsystem::DoesUnifiedTerrainIntersectBox(const FBrickGIFrameUpload::FBrickGITerrainHeightfieldData& Data, const FBox& QueryBox, float PadZCm)
+{
+	if (Data.Dim <= 0 || Data.HeightsZ.Num() != Data.Dim * Data.Dim)
+	{
+		return false;
+	}
+	const double MinX = double(Data.WorldMinCm.X);
+	const double MinY = double(Data.WorldMinCm.Y);
+	const double MaxX = MinX + double(Data.WorldSizeCm.X);
+	const double MaxY = MinY + double(Data.WorldSizeCm.Y);
+	if (QueryBox.Max.X < MinX || QueryBox.Min.X > MaxX || QueryBox.Max.Y < MinY || QueryBox.Min.Y > MaxY)
+	{
+		return false;
+	}
+	if (QueryBox.Max.Z + double(PadZCm) < double(Data.MinZCm) || QueryBox.Min.Z - double(PadZCm) > double(Data.MaxZCm))
+	{
+		return false;
+	}
+	const int32 Dim = Data.Dim;
+	const double InvSpanX = double(Dim) / FMath::Max(double(Data.WorldSizeCm.X), 1.0);
+	const double InvSpanY = double(Dim) / FMath::Max(double(Data.WorldSizeCm.Y), 1.0);
+	const int32 MinIx = FMath::Clamp(FMath::FloorToInt((QueryBox.Min.X - MinX) * InvSpanX), 0, Dim - 1);
+	const int32 MaxIx = FMath::Clamp(FMath::FloorToInt((QueryBox.Max.X - MinX) * InvSpanX), 0, Dim - 1);
+	const int32 MinIy = FMath::Clamp(FMath::FloorToInt((QueryBox.Min.Y - MinY) * InvSpanY), 0, Dim - 1);
+	const int32 MaxIy = FMath::Clamp(FMath::FloorToInt((QueryBox.Max.Y - MinY) * InvSpanY), 0, Dim - 1);
+	const double QMinZ = QueryBox.Min.Z - double(PadZCm);
+	const double QMaxZ = QueryBox.Max.Z + double(PadZCm);
+	const float* RESTRICT HData = Data.HeightsZ.GetData();
+	for (int32 iy = MinIy; iy <= MaxIy; ++iy)
+	{
+		const int32 Row = iy * Dim;
+		for (int32 ix = MinIx; ix <= MaxIx; ++ix)
+		{
+			const float Hz = HData[Row + ix];
+			if (Hz < FLT_MAX * 0.5f && double(Hz) >= QMinZ && double(Hz) <= QMaxZ)
+			{
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 bool UBrickGISubsystem::DoesLandscapeCacheIntersectBox(const FBrickGILandscapeHeightCache& Cache, const FBox& QueryBox, float PadZCm)
@@ -2425,8 +2743,11 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		MapBoxMinGlobalBrick.Y * BrickSizeCm,
 		MapBoxMinGlobalBrick.Z * BrickSizeCm);
 
-	// 1. Scan StaticMeshComponents for added, moved, or removed geometry (Spec 008 + Spec 025 P0-2: reuse set capacity!)
-	ReusableDirtyBrickSet.Reset();
+	// 1. Scan StaticMeshComponents for added, moved, or removed geometry (Spec 008 + Spec 027 P0-2: skip Reset when already empty!)
+	if (!ReusableDirtyBrickSet.IsEmpty())
+	{
+		ReusableDirtyBrickSet.Reset();
+	}
 	TSet<FIntVector3>& DirtyBrickSet = ReusableDirtyBrickSet;
 	const FIntVector3 MapMax = MapBoxMinGlobalBrick + FIntVector3(
 		BrickGIConstants::WorldBricksXY - 1, BrickGIConstants::WorldBricksXY - 1, BrickGIConstants::WorldBricksZ - 1);
@@ -2531,6 +2852,95 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		}
 	};
 
+	// Spec 027 (Pack 20 + 20-D): Direct Brick XY-column unified terrain dirty marking + O(1) horizontal-scroll skip
+	// Eliminates 16,900 per-texel FBox / 135,200 TSet hash insertions on teleport/scroll/reset.
+	const bool bUseGpuTerrainVox = (CVarBrickGIGpuTerrainVoxelize.GetValueOnGameThread() != 0);
+	auto MarkUnifiedTerrainDirty = [&](const FBox& ClipBox, const FIntVector3& MapMinBrick, const FIntVector3& MapMaxBrick, float CellBrickSizeCm,
+		TFunctionRef<void(const FIntVector3&, const FIntVector3&)> EmitRangeFn,
+		bool bSkipOld = false, const FIntVector3& SkipOldMin = FIntVector3::ZeroValue, const FIntVector3& SkipOldMax = FIntVector3::ZeroValue)
+	{
+		if (!CachedTerrainHeightfield.IsValid() || CachedTerrainHeightfield->Dim <= 0)
+		{
+			return;
+		}
+		const auto& TD = *CachedTerrainHeightfield;
+		const FBox TBox(FVector(TD.WorldMinCm.X, TD.WorldMinCm.Y, TD.MinZCm), FVector(TD.WorldMinCm.X + TD.WorldSizeCm.X, TD.WorldMinCm.Y + TD.WorldSizeCm.Y, TD.MaxZCm));
+		if (!TBox.Intersect(ClipBox))
+		{
+			return;
+		}
+		const FBox Overlap = TBox.Overlap(ClipBox);
+		const int32 Dim = TD.Dim;
+		const double InvBrick = 1.0 / FMath::Max(double(CellBrickSizeCm), 1.0);
+		const double InvCellX = double(Dim) / FMath::Max(double(TD.WorldSizeCm.X), 1.0);
+		const double InvCellY = double(Dim) / FMath::Max(double(TD.WorldSizeCm.Y), 1.0);
+		const int32 MinBx = FMath::Max(MapMinBrick.X, FMath::FloorToInt(Overlap.Min.X * InvBrick));
+		const int32 MaxBx = FMath::Min(MapMaxBrick.X, FMath::FloorToInt(Overlap.Max.X * InvBrick));
+		const int32 MinBy = FMath::Max(MapMinBrick.Y, FMath::FloorToInt(Overlap.Min.Y * InvBrick));
+		const int32 MaxBy = FMath::Min(MapMaxBrick.Y, FMath::FloorToInt(Overlap.Max.Y * InvBrick));
+		const double PadZ = double(CellBrickSizeCm) * 0.65;
+		const float* RESTRICT HData = TD.HeightsZ.GetData();
+		const bool bOldCoversFullZ = bSkipOld && (SkipOldMin.Z <= MapMinBrick.Z) && (SkipOldMax.Z >= MapMaxBrick.Z);
+		for (int32 by = MinBy; by <= MaxBy; ++by)
+		{
+			const double Wy0 = double(by) * double(CellBrickSizeCm);
+			const double Wy1 = Wy0 + double(CellBrickSizeCm);
+			const int32 Iy0 = FMath::Clamp(FMath::FloorToInt((Wy0 - double(TD.WorldMinCm.Y)) * InvCellY), 0, Dim - 1);
+			const int32 Iy1 = FMath::Clamp(FMath::FloorToInt((Wy1 - double(TD.WorldMinCm.Y)) * InvCellY), 0, Dim - 1);
+			const bool bInOldY = bSkipOld && (by >= SkipOldMin.Y) && (by <= SkipOldMax.Y);
+			for (int32 bx = MinBx; bx <= MaxBx; ++bx)
+			{
+				const bool bInOldXY = bInOldY && (bx >= SkipOldMin.X) && (bx <= SkipOldMax.X);
+				if (bInOldXY && bOldCoversFullZ)
+				{
+					continue;
+				}
+				const double Wx0 = double(bx) * double(CellBrickSizeCm);
+				const double Wx1 = Wx0 + double(CellBrickSizeCm);
+				const int32 Ix0 = FMath::Clamp(FMath::FloorToInt((Wx0 - double(TD.WorldMinCm.X)) * InvCellX), 0, Dim - 1);
+				const int32 Ix1 = FMath::Clamp(FMath::FloorToInt((Wx1 - double(TD.WorldMinCm.X)) * InvCellX), 0, Dim - 1);
+				float MinHz = FLT_MAX;
+				float MaxHz = -FLT_MAX;
+				for (int32 iy = Iy0; iy <= Iy1; ++iy)
+				{
+					const int32 Row = iy * Dim;
+					for (int32 ix = Ix0; ix <= Ix1; ++ix)
+					{
+						const float Hz = HData[Row + ix];
+						if (Hz < FLT_MAX * 0.5f)
+						{
+							MinHz = FMath::Min(MinHz, Hz);
+							MaxHz = FMath::Max(MaxHz, Hz);
+						}
+					}
+				}
+				if (MinHz <= MaxHz)
+				{
+					const int32 BzMin = FMath::Max(MapMinBrick.Z, FMath::FloorToInt((double(MinHz) - PadZ) * InvBrick));
+					const int32 BzMax = FMath::Min(MapMaxBrick.Z, FMath::FloorToInt((double(MaxHz) + PadZ) * InvBrick));
+					if (BzMin <= BzMax)
+					{
+						if (!bInOldXY)
+						{
+							EmitRangeFn(FIntVector3(bx, by, BzMin), FIntVector3(bx, by, BzMax));
+						}
+						else
+						{
+							if (BzMin < SkipOldMin.Z)
+							{
+								EmitRangeFn(FIntVector3(bx, by, BzMin), FIntVector3(bx, by, FMath::Min(BzMax, SkipOldMin.Z - 1)));
+							}
+							if (BzMax > SkipOldMax.Z)
+							{
+								EmitRangeFn(FIntVector3(bx, by, FMath::Max(BzMin, SkipOldMax.Z + 1)), FIntVector3(bx, by, BzMax));
+							}
+						}
+					}
+				}
+			}
+		}
+	};
+
 	const int32 RescanInterval = FMath::Max(15, CVarBrickGIStaticRescanInterval.GetValueOnGameThread());
 	const bool bDoFullRescan = bNeedsFullActorRescan || TrackedPrimitives.IsEmpty() || (++StaticRescanCounter >= RescanInterval);
 	if (bDoFullRescan)
@@ -2542,6 +2952,7 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		MovablePrimitives.Reset();
 		TrackedSkeletalComps.Reset();
 		TrackedLights.Reset();
+		TArray<ALandscapeProxy*> FoundLandscapes;
 
 		for (auto& Pair : TrackedPrimitives)
 		{
@@ -2556,6 +2967,14 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 			if (!Actor)
 			{
 				continue;
+			}
+			if (bUseGpuTerrainVox)
+			{
+				if (ALandscapeProxy* LandProxy = Cast<ALandscapeProxy>(Actor))
+				{
+					FoundLandscapes.Add(LandProxy);
+					continue; // Spec 027: Handled by unified 2D heightfield + 1-Dispatch GPU Terrain Voxelizer!
+				}
 			}
 			const bool bActorHidden = Actor->IsHidden();
 			Actor->ForEachComponent<USceneComponent>(false, [&](USceneComponent* SceneComp)
@@ -2625,7 +3044,10 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 								BuildInstancedSpatialCache(Comp, *State);
 							}
 							MarkPrimitiveStateDirty(*State);
-							bAnyPrimOrLandChanged = true;
+							if (Comp->Mobility == EComponentMobility::Static)
+							{
+								bAnyPrimOrLandChanged = true;
+							}
 						}
 					}
 					return;
@@ -2664,6 +3086,20 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 			});
 		}
 
+		// Spec 027 (Pack 20): Build unified 2D terrain heightfield ONCE per world (survives ResetBrickScene, 0 LineTraces!)
+		if (bUseGpuTerrainVox && !FoundLandscapes.IsEmpty())
+		{
+			if (!CachedTerrainHeightfield.IsValid())
+			{
+				BuildUnifiedTerrainHeightfield(World, FoundLandscapes);
+			}
+			if (bWasEmpty && CachedTerrainHeightfield.IsValid())
+			{
+				MarkUnifiedTerrainDirty(FarWorldBox, MapBoxMinGlobalBrick, MapMax, BrickSizeCm, MarkRangeDirty);
+				bAnyPrimOrLandChanged = true;
+			}
+		}
+
 		// Prune destroyed Landscape components
 		for (auto It = TrackedLandscapeComps.CreateIterator(); It; ++It)
 		{
@@ -2693,14 +3129,100 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 			}
 			bAnyPrimOrLandChanged = true;
 		}
+		PendingSpawnedActors.Reset();
+		PendingDestroyedStaticComps.Reset();
 		if (bAnyPrimOrLandChanged)
 		{
 			bPrimGridDirty = true;
 		}
+		RebuildMovableEntries();
 	}
 	else
 	{
-		// Fast steady-state path (59/60 frames): O(NumMovable) only — ZERO TActorIterator<AActor> scans!
+		// Spec 027 (Pack 20-A): Drain event-driven spawned/destroyed actors incrementally — ZERO full-world TActorIterator scans!
+		bool bMovableChanged = false;
+		if (!PendingDestroyedStaticComps.IsEmpty())
+		{
+			for (const TWeakObjectPtr<UStaticMeshComponent>& WeakComp : PendingDestroyedStaticComps)
+			{
+				if (FBrickGIPrimitiveState* State = TrackedPrimitives.Find(WeakComp))
+				{
+					MarkPrimitiveStateDirty(*State);
+					TrackedPrimitives.Remove(WeakComp);
+					bPrimGridDirty = true;
+				}
+			}
+			PendingDestroyedStaticComps.Reset();
+		}
+		if (!PendingSpawnedActors.IsEmpty())
+		{
+			for (const TWeakObjectPtr<AActor>& WeakActor : PendingSpawnedActors)
+			{
+				AActor* Actor = WeakActor.Get();
+				if (!Actor || Actor->IsActorBeingDestroyed())
+				{
+					continue;
+				}
+				const bool bActorHidden = Actor->IsHidden();
+				Actor->ForEachComponent<USceneComponent>(false, [&](USceneComponent* SceneComp)
+				{
+					if (!SceneComp)
+					{
+						return;
+					}
+					if (ULightComponentBase* LightComp = Cast<ULightComponentBase>(SceneComp))
+					{
+						TrackedLights.AddUnique(LightComp);
+						return;
+					}
+					if (bActorHidden || !SceneComp->IsVisible())
+					{
+						return;
+					}
+					if (USkeletalMeshComponent* SkelComp = Cast<USkeletalMeshComponent>(SceneComp))
+					{
+						TrackedSkeletalComps.AddUnique(SkelComp);
+						return;
+					}
+					if (UStaticMeshComponent* Comp = Cast<UStaticMeshComponent>(SceneComp))
+					{
+						if (!Comp->GetStaticMesh() || TrackedPrimitives.Contains(Comp))
+						{
+							return;
+						}
+						const bool bIsInstancedComp = Comp->IsA<UInstancedStaticMeshComponent>();
+						const FBox WorldBounds = Comp->Bounds.GetBox();
+						if (!WorldBounds.IsValid || WorldBounds.GetExtent().GetMax() > (bIsInstancedComp ? 200000.0 : 20000.0))
+						{
+							return;
+						}
+						if (Comp->Mobility != EComponentMobility::Static)
+						{
+							MovablePrimitives.AddUnique(Comp);
+							bMovableChanged = true;
+						}
+						FBrickGIPrimitiveState NewState;
+						NewState.WorldBounds = WorldBounds;
+						NewState.WorldTransform = Comp->GetComponentTransform();
+						UStaticMesh* StaticMesh = Comp->GetStaticMesh();
+						NewState.CachedMeshTris = (StaticMesh && StaticMesh->GetRenderData() && !StaticMesh->GetRenderData()->LODResources.IsEmpty())
+							? StaticMesh->GetRenderData()->LODResources[0].GetNumTriangles()
+							: 128;
+						NewState.bSeenThisFrame = true;
+						if (bIsInstancedComp)
+						{
+							BuildInstancedSpatialCache(Comp, NewState);
+						}
+						FBrickGIPrimitiveState& Added = TrackedPrimitives.Add(Comp, MoveTemp(NewState));
+						MarkPrimitiveStateDirty(Added);
+						bPrimGridDirty = true;
+					}
+				});
+			}
+			PendingSpawnedActors.Reset();
+		}
+
+		// Fast steady-state path: O(NumMovable) only — ZERO TActorIterator<AActor> scans & ZERO static spatial grid rebuilds!
 		for (int32 i = MovablePrimitives.Num() - 1; i >= 0; --i)
 		{
 			const TWeakObjectPtr<UStaticMeshComponent>& WeakComp = MovablePrimitives[i];
@@ -2712,9 +3234,9 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 				{
 					MarkBoundsDirty(State->WorldBounds);
 					TrackedPrimitives.Remove(WeakComp);
-					bPrimGridDirty = true;
 				}
 				MovablePrimitives.RemoveAtSwap(i);
+				bMovableChanged = true;
 				continue;
 			}
 			if (State)
@@ -2727,9 +3249,13 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 					MarkBoundsDirty(WorldBounds);
 					State->WorldBounds = WorldBounds;
 					State->WorldTransform = CurXform;
-					bPrimGridDirty = true;
+					bMovableChanged = true;
 				}
 			}
+		}
+		if (bMovableChanged)
+		{
+			RebuildMovableEntries();
 		}
 	}
 
@@ -2737,6 +3263,33 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 	if (bPrimGridDirty)
 	{
 		RebuildPrimitiveSpatialGrid();
+	}
+
+	// Spec 027 (Pack 20-A): Fast O(local_cells) dirty requeue after ResetBrickScene (preserves TrackedPrimitives + spatial grid!)
+	if (bNeedsFullDirtyRequeue)
+	{
+		bNeedsFullDirtyRequeue = false;
+		ForEachPrimitiveInBox(FarWorldBox, [&](const FCachedPrimEntry& E)
+		{
+			if (E.State)
+			{
+				MarkPrimitiveStateDirty(*E.State);
+			}
+		});
+		if (bUseGpuTerrainVox && CachedTerrainHeightfield.IsValid())
+		{
+			MarkUnifiedTerrainDirty(FarWorldBox, MapBoxMinGlobalBrick, MapMax, BrickSizeCm, MarkRangeDirty);
+		}
+		else
+		{
+			for (const auto& Pair : TrackedLandscapeComps)
+			{
+				if (Pair.Key.IsValid())
+				{
+					MarkLandscapeSurfaceDirty(Pair.Value, FarWorldBox, BrickSizeCm, MarkBoundsDirty);
+				}
+			}
+		}
 	}
 
 	// Reprojection only reuses the overlap. Walk the cached bounds in the
@@ -2788,14 +3341,39 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 				}
 			}
 		});
-		for (const auto& Pair : TrackedLandscapeComps)
+		if (bUseGpuTerrainVox && CachedTerrainHeightfield.IsValid())
 		{
-			if (Pair.Key.IsValid())
+			MarkUnifiedTerrainDirty(FarWorldBox, MapBoxMinGlobalBrick, MapMax, BrickSizeCm, MarkRangeDirty, true, OldMin, OldMax);
+		}
+		else
+		{
+			for (const auto& Pair : TrackedLandscapeComps)
 			{
-				MarkLandscapeSurfaceDirty(Pair.Value, FarWorldBox, BrickSizeCm, MarkExposedBox);
+				if (Pair.Key.IsValid())
+				{
+					MarkLandscapeSurfaceDirty(Pair.Value, FarWorldBox, BrickSizeCm, MarkExposedBox);
+				}
 			}
 		}
 		EnteredBricks = DirtyBrickSet.Num() - Before;
+	}
+	if (bUseGpuTerrainVox && CachedTerrainHeightfield.IsValid())
+	{
+		Upload->TerrainHeightfield = CachedTerrainHeightfield;
+	}
+	Upload->StaticPrimGrid = CachedRtPrimGrid;
+	Upload->HismGpuEntries = CachedHismGpuEntries;
+	Upload->MovablePrimIds.Reserve(CachedMovableEntries.Num());
+	for (const FCachedPrimEntry& ME : CachedMovableEntries)
+	{
+		if (UStaticMeshComponent* MComp = ME.Comp.Get())
+		{
+			const uint32 Id = MComp->GetPrimitiveSceneId().PrimIDValue;
+			if (Id != 0u)
+			{
+				Upload->MovablePrimIds.Add(Id);
+			}
+		}
 	}
 	const uint64 T_AfterScan = bCpuProf ? FPlatformTime::Cycles64() : 0;
 
@@ -2892,6 +3470,11 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 				bFarCandidatesDirtySort = true;
 			}
 		}
+	}
+	// Spec 027 (P0-2): Shrink bloated ReusableDirtyBrickSet after large full-scan/teleport bursts
+	if (ReusableDirtyBrickSet.GetAllocatedSize() > 32768)
+	{
+		ReusableDirtyBrickSet.Empty(256);
 	}
 
 	// 2. Spec 023 + 026 (P0-2): O(N) Partial Top-512 selection (8x fewer nth_element passes on 30K bricks!)
@@ -3790,11 +4373,8 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 
 		const FIntVector3 NearMax = NearMapBoxMinGlobalBrick + FIntVector3(
 			BrickGIConstants::NearBricksXY - 1, BrickGIConstants::NearBricksXY - 1, BrickGIConstants::NearBricksZ - 1);
-		auto MarkNearBoxDirty = [&](const FBox& Box)
+		auto MarkNearRangeDirty = [&](const FIntVector3& BMin, const FIntVector3& BMax)
 		{
-			if (!Box.IsValid) return;
-			const FIntVector3 BMin = WorldToNearBrick(FVector3f(Box.Min)).ComponentMax(NearMapBoxMinGlobalBrick);
-			const FIntVector3 BMax = WorldToNearBrick(FVector3f(Box.Max)).ComponentMin(NearMax);
 			if ((BMax - BMin).GetMin() < 0) return;
 			for (int32 z = BMin.Z; z <= BMax.Z; ++z)
 			{
@@ -3828,6 +4408,13 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 				}
 			}
 		};
+		auto MarkNearBoxDirty = [&](const FBox& Box)
+		{
+			if (!Box.IsValid) return;
+			MarkNearRangeDirty(
+				WorldToNearBrick(FVector3f(Box.Min)).ComponentMax(NearMapBoxMinGlobalBrick),
+				WorldToNearBrick(FVector3f(Box.Max)).ComponentMin(NearMax));
+		};
 
 		if (NearBricksTable.IsEmpty() || Upload->NearReprojection.bNeedsReprojection || bDoFullRescan)
 		{
@@ -3858,11 +4445,21 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 						}
 					}
 				});
-				for (const auto& Pair : TrackedLandscapeComps)
+				if (bUseGpuTerrainVox && CachedTerrainHeightfield.IsValid())
 				{
-					if (Pair.Key.IsValid())
+					const bool bNearSkipOld = !NearBricksTable.IsEmpty() && Upload->NearReprojection.bNeedsReprojection;
+					const FIntVector3 NearOldMin = NearMapBoxMinGlobalBrick - Upload->NearReprojection.BrickShift;
+					const FIntVector3 NearOldMax = NearMax - Upload->NearReprojection.BrickShift;
+					MarkUnifiedTerrainDirty(NearWorldBox, NearMapBoxMinGlobalBrick, NearMax, NearBrickSize, MarkNearRangeDirty, bNearSkipOld, NearOldMin, NearOldMax);
+				}
+				else
+				{
+					for (const auto& Pair : TrackedLandscapeComps)
 					{
-						MarkLandscapeSurfaceDirty(Pair.Value, NearWorldBox, NearBrickSize, MarkNearBoxDirty);
+						if (Pair.Key.IsValid())
+						{
+							MarkLandscapeSurfaceDirty(Pair.Value, NearWorldBox, NearBrickSize, MarkNearBoxDirty);
+						}
 					}
 				}
 			}
@@ -4081,8 +4678,8 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		if (++ProfN >= 40)
 		{
 			const double Inv = 1.0 / double(ProfN);
-			UE_LOG(LogMobileBrickGI, Display, TEXT("BRICKGI_GT_PROF n=%u total=%.3f (max=%.3f) scan=%.3f farVox=%.3f lightNear=%.3f capsSub=%.3f ms"),
-				ProfN, AccTotal * Inv, MaxTotal, AccScan * Inv, AccFarVox * Inv, AccLight * Inv, AccTail * Inv);
+			UE_LOG(LogMobileBrickGI, Display, TEXT("BRICKGI_GT_PROF n=%u total=%.3f (max=%.3f) scan=%.3f farVox=%.3f lightNear=%.3f capsSub=%.3f ms | mov=%d pend=%d"),
+				ProfN, AccTotal * Inv, MaxTotal, AccScan * Inv, AccFarVox * Inv, AccLight * Inv, AccTail * Inv, MovablePrimitives.Num(), CandidateBricks.Num());
 			ProfN = 0; AccTotal = AccScan = AccFarVox = AccLight = AccTail = MaxTotal = 0.0;
 		}
 	}

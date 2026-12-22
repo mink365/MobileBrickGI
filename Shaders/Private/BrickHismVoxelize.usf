@@ -1,0 +1,203 @@
+// ============================================================================
+// BrickHismVoxelize.usf (Spec 027 — GPU-Driven Brick-Bounds HISM/ISM Culling +
+// Single DrawIndexedIndirect 3-Axis Rasterization):
+// - 100% Mobile ES3_1 / FXC / Vulkan / Metal / SM6 compliant:
+//   * Zero Geometry Shaders, zero MultiDrawIndirect, zero Wave/64-bit atomics.
+//   * Standard single DrawIndexedIndirect(5-uint args) covers ALL visible
+//     instances x ALL overlapping DispatchBricks x ALL 3 axes in ONE draw call!
+// ============================================================================
+
+#include "/Engine/Private/Common.ush"
+
+#if COMPUTESHADER
+
+StructuredBuffer<float4> InInstances; // 5 float4 per instance: Row0, Row1, Row2, Center.xyz, Extent.xyz
+StructuredBuffer<float4> InBricks;    // NumDispatchBricks: BrickOriginCm.xyz, BrickSizeCm
+uint NumInstances;
+uint NumDispatchBricks;
+uint MaxVisiblePairs;
+
+RWStructuredBuffer<uint> RWVisiblePairs;
+RWBuffer<uint>           RWIndirectArgs; // [0]=IndexCount, [1]=InstanceCount, [2]=StartIndex, [3]=BaseVertex, [4]=StartInstance
+
+[numthreads(64, 1, 1)]
+void BrickHismCullCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint InstIdx = DispatchThreadId.x;
+	if (InstIdx >= NumInstances)
+	{
+		return;
+	}
+
+	uint Base = InstIdx * 5u;
+	float3 InstCenter = InInstances[Base + 3u].xyz;
+	float3 InstExtent = InInstances[Base + 4u].xyz;
+
+	for (uint bi = 0u; bi < NumDispatchBricks; ++bi)
+	{
+		float4 BrickInfo = InBricks[bi];
+		float HalfSize = BrickInfo.w * 0.5;
+		float3 BrickCenter = BrickInfo.xyz + float3(HalfSize, HalfSize, HalfSize);
+		float3 Diff = abs(InstCenter - BrickCenter);
+		float3 Limit = InstExtent + float3(HalfSize, HalfSize, HalfSize);
+		if (Diff.x <= Limit.x && Diff.y <= Limit.y && Diff.z <= Limit.z)
+		{
+			uint OutBase = 0u;
+			InterlockedAdd(RWIndirectArgs[1], 3u, OutBase);
+			if (OutBase + 2u < MaxVisiblePairs)
+			{
+				uint Prefix = (InstIdx << 7u) | ((bi & 31u) << 2u);
+				RWVisiblePairs[OutBase + 0u] = Prefix | 0u;
+				RWVisiblePairs[OutBase + 1u] = Prefix | 1u;
+				RWVisiblePairs[OutBase + 2u] = Prefix | 2u;
+			}
+		}
+	}
+}
+
+#endif // COMPUTESHADER
+
+#if VERTEXSHADER || PIXELSHADER
+
+struct FBrickHismVSToPS
+{
+	float4 Position            : SV_POSITION;
+	float4 BrickLocalPos01_Key : TEXCOORD0; // xyz = LocalPos01, w = float((BrickSlot << 2) | Axis)
+	float3 WorldPos            : TEXCOORD1;
+};
+
+#endif
+
+#if VERTEXSHADER
+
+StructuredBuffer<float4> InInstances;
+StructuredBuffer<float4> InBricks;
+StructuredBuffer<uint>   InVisiblePairs;
+uint MaxVisiblePairs;
+
+void BrickHismVoxelizeVS(
+	float3 InLocalPos : ATTRIBUTE0,
+	uint InstanceId : SV_InstanceID,
+	out FBrickHismVSToPS Output)
+{
+	uint SafeIdx = min(InstanceId, max(MaxVisiblePairs, 1u) - 1u);
+	uint Packed = InVisiblePairs[SafeIdx];
+	uint AxisIndex = Packed & 3u;
+	uint BrickSlot = (Packed >> 2u) & 31u;
+	uint InstIdx   = Packed >> 7u;
+
+	uint Base = InstIdx * 5u;
+	float4 Row0 = InInstances[Base + 0u];
+	float4 Row1 = InInstances[Base + 1u];
+	float4 Row2 = InInstances[Base + 2u];
+
+	float3 WorldPos = float3(
+		dot(Row0.xyz, InLocalPos) + Row0.w,
+		dot(Row1.xyz, InLocalPos) + Row1.w,
+		dot(Row2.xyz, InLocalPos) + Row2.w);
+
+	float4 BrickInfo = InBricks[BrickSlot];
+	float3 LocalPos01 = (WorldPos - BrickInfo.xyz) / max(BrickInfo.w, 1.0);
+
+	float3 Proj;
+	if (AxisIndex == 0u)
+	{
+		Proj = float3(LocalPos01.y, LocalPos01.z, LocalPos01.x);
+	}
+	else if (AxisIndex == 1u)
+	{
+		Proj = float3(LocalPos01.x, LocalPos01.z, LocalPos01.y);
+	}
+	else
+	{
+		Proj = float3(LocalPos01.x, LocalPos01.y, LocalPos01.z);
+	}
+
+	Output.Position = float4(Proj.x * 2.0 - 1.0, Proj.y * 2.0 - 1.0, saturate(Proj.z), 1.0);
+	Output.BrickLocalPos01_Key = float4(LocalPos01, float((BrickSlot << 2u) | AxisIndex));
+	Output.WorldPos = WorldPos;
+}
+
+#endif // VERTEXSHADER
+
+#if PIXELSHADER
+
+float4 HismAlbedoAndFlags; // rgb = linear albedo, w > 0.5 = foliage subsurface flag
+uint   HismVoxFlags;       // bit 0: dominant-axis early discard
+RWBuffer<uint> RWTempVoxelAccum;
+
+static const float3 kHismFaceNormals[6] =
+{
+	float3( 1.0,  0.0,  0.0),
+	float3(-1.0,  0.0,  0.0),
+	float3( 0.0,  1.0,  0.0),
+	float3( 0.0, -1.0,  0.0),
+	float3( 0.0,  0.0,  1.0),
+	float3( 0.0,  0.0, -1.0)
+};
+
+void BrickHismVoxelizePS(
+	FBrickHismVSToPS Input,
+	out float4 OutDummy : SV_Target0)
+{
+	OutDummy = float4(0.0, 0.0, 0.0, 0.0);
+
+	float3 RawLocal01 = Input.BrickLocalPos01_Key.xyz;
+	if (any(RawLocal01 < -0.02) || any(RawLocal01 > 1.02))
+	{
+		discard;
+	}
+
+	uint Key = uint(Input.BrickLocalPos01_Key.w + 0.5);
+	uint AxisIndex = Key & 3u;
+	uint BrickSlot = Key >> 2u;
+
+	float3 DdxP = ddx(Input.WorldPos);
+	float3 DdyP = ddy(Input.WorldPos);
+	float3 CrossN = cross(DdxP, DdyP);
+	float LenSq = dot(CrossN, CrossN);
+	float3 WorldNorm = (LenSq > 1e-8) ? (CrossN * rsqrt(LenSq)) : float3(0.0, 0.0, 1.0);
+
+	if ((HismVoxFlags & 1u) != 0u && LenSq > 1e-8)
+	{
+		float3 AbsN = abs(WorldNorm);
+		float MaxAxis = max(AbsN.x, max(AbsN.y, AbsN.z));
+		float DomAlign = (AxisIndex == 0u) ? AbsN.x : ((AxisIndex == 1u) ? AbsN.y : AbsN.z);
+		if (DomAlign < MaxAxis * 0.92)
+		{
+			discard;
+		}
+	}
+
+	float3 Clamped01 = saturate(RawLocal01);
+	uint3 VoxelCoord = min(uint3(Clamped01 * 8.0), uint3(7u, 7u, 7u));
+	uint VoxelIdx = VoxelCoord.x + VoxelCoord.y * 8u + VoxelCoord.z * 64u;
+	uint BaseFace = (BrickSlot * 512u + VoxelIdx) * 6u;
+
+	uint3 QAlb = uint3(saturate(HismAlbedoAndFlags.rgb) * 63.0 + 0.5);
+	bool bSubsurface = (HismAlbedoAndFlags.w > 0.5);
+
+	// Deposit into both sides of the geometric face for solid two-sided foliage/rock lighting
+	[unroll]
+	for (uint f = 0u; f < 6u; ++f)
+	{
+		float3 FN = kHismFaceNormals[f];
+		float Align = abs(dot(WorldNorm, FN));
+		if (Align > 0.25)
+		{
+			float3 OutN = (dot(WorldNorm, FN) >= 0.0) ? WorldNorm : -WorldNorm;
+			uint3 QNorm = uint3(saturate(OutN * 0.5 + 0.5) * 63.0 + 0.5);
+			uint Base = (BaseFace + f) * 7u;
+			InterlockedAdd(RWTempVoxelAccum[Base + 0u], QAlb.x  | (QAlb.y  << 16u));
+			InterlockedAdd(RWTempVoxelAccum[Base + 1u], QAlb.z  | (QNorm.x << 16u));
+			InterlockedAdd(RWTempVoxelAccum[Base + 2u], QNorm.y | (QNorm.z << 16u));
+			InterlockedAdd(RWTempVoxelAccum[Base + 3u], 1u);
+			if (bSubsurface)
+			{
+				InterlockedOr(RWTempVoxelAccum[Base + 3u], 0x80000000u);
+			}
+		}
+	}
+}
+
+#endif // PIXELSHADER

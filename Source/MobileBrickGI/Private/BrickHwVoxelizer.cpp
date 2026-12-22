@@ -6,12 +6,15 @@
 #include "MeshPassProcessor.inl"
 #include "SimpleMeshDrawCommandPass.h"
 #include "StaticMeshBatch.h"
+#include "StaticMeshResources.h"
+#include "RenderResource.h"
 #include "ScenePrivate.h"
 #include "SceneRendering.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
 #include "ShaderParameterStruct.h"
 #include "GlobalShader.h"
+#include "PipelineStateCache.h"
 #include "Materials/Material.h"
 
 // ============================================================================
@@ -349,8 +352,135 @@ private:
 	FMeshPassProcessorRenderState PassDrawRenderState;
 };
 
+// Spec 027 (Pack 20): GPU-Driven 1-Dispatch Terrain Voxelizer CS (replaces 256+ LandscapeComponent raster DrawCalls!)
+class FBrickTerrainVoxelizeCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickTerrainVoxelizeCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickTerrainVoxelizeCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FVector4f>, BrickOriginAndVoxelSize)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, TerrainHeightTex)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, TerrainAlbedoTex)
+		SHADER_PARAMETER_SAMPLER(SamplerState, TerrainSampler)
+		SHADER_PARAMETER(FVector2f, TerrainWorldMinCm)
+		SHADER_PARAMETER(FVector2f, TerrainInvWorldSizeCm)
+		SHADER_PARAMETER(FVector2f, TerrainTexelSizeUv)
+		SHADER_PARAMETER(FVector2f, TerrainTexelWorldStepCm)
+		SHADER_PARAMETER(uint32, NumDispatchBricks)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, RWTempVoxelAccum)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::ES3_1);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FBrickTerrainVoxelizeCS, "/Plugin/MobileBrickGI/Private/BrickTerrainVoxelize.usf", "BrickTerrainVoxelizeCS", SF_Compute);
+
+// Spec 027 (Pack 20-C): GPU-Driven Brick-Bounds HISM/ISM Instance Culling CS + Single DrawIndexedIndirect 3-Axis Raster
+class FBrickHismCullCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickHismCullCS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickHismCullCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FVector4f>, InInstances)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FVector4f>, InBricks)
+		SHADER_PARAMETER(uint32, NumInstances)
+		SHADER_PARAMETER(uint32, NumDispatchBricks)
+		SHADER_PARAMETER(uint32, MaxVisiblePairs)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint32>, RWVisiblePairs)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint32>, RWIndirectArgs)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::ES3_1);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FBrickHismCullCS, "/Plugin/MobileBrickGI/Private/BrickHismVoxelize.usf", "BrickHismCullCS", SF_Compute);
+
+class FBrickHismVoxelizeVS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickHismVoxelizeVS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickHismVoxelizeVS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FVector4f>, InInstances)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FVector4f>, InBricks)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint32>, InVisiblePairs)
+		SHADER_PARAMETER(uint32, MaxVisiblePairs)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::ES3_1);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FBrickHismVoxelizeVS, "/Plugin/MobileBrickGI/Private/BrickHismVoxelize.usf", "BrickHismVoxelizeVS", SF_Vertex);
+
+class FBrickHismVoxelizePS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FBrickHismVoxelizePS);
+	SHADER_USE_PARAMETER_STRUCT(FBrickHismVoxelizePS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(FVector4f, HismAlbedoAndFlags)
+		SHADER_PARAMETER(uint32, HismVoxFlags)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint32>, RWTempVoxelAccum)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::ES3_1);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FBrickHismVoxelizePS, "/Plugin/MobileBrickGI/Private/BrickHismVoxelize.usf", "BrickHismVoxelizePS", SF_Pixel);
+
+class FBrickHismPosOnlyVertexDeclaration : public FRenderResource
+{
+public:
+	FVertexDeclarationRHIRef VertexDeclarationRHI;
+	virtual void InitRHI(FRHICommandListBase& RHICmdList) override
+	{
+		FVertexDeclarationElementList Elements;
+		Elements.Add(FVertexElement(0, 0, VET_Float3, 0, sizeof(FVector3f)));
+		VertexDeclarationRHI = PipelineStateCache::GetOrCreateVertexDeclaration(Elements);
+	}
+	virtual void ReleaseRHI() override
+	{
+		VertexDeclarationRHI.SafeRelease();
+	}
+};
+static TGlobalResource<FBrickHismPosOnlyVertexDeclaration> GBrickHismPosOnlyVertexDecl;
+
+static constexpr int32 GBrickHismMaxBatch = 8;
+BEGIN_SHADER_PARAMETER_STRUCT(FBrickHismVoxelizeIndirectBatchPassParams, )
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FVector4f>, InBricks)
+	SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint32>, RWTempVoxelAccum)
+	SHADER_PARAMETER_RDG_BUFFER_SRV_ARRAY(StructuredBuffer<FVector4f>, InInstances, [8])
+	SHADER_PARAMETER_RDG_BUFFER_SRV_ARRAY(StructuredBuffer<uint32>, InVisiblePairs, [8])
+	RDG_BUFFER_ACCESS(IndirectArgs0, ERHIAccess::IndirectArgs)
+	RDG_BUFFER_ACCESS(IndirectArgs1, ERHIAccess::IndirectArgs)
+	RDG_BUFFER_ACCESS(IndirectArgs2, ERHIAccess::IndirectArgs)
+	RDG_BUFFER_ACCESS(IndirectArgs3, ERHIAccess::IndirectArgs)
+	RDG_BUFFER_ACCESS(IndirectArgs4, ERHIAccess::IndirectArgs)
+	RDG_BUFFER_ACCESS(IndirectArgs5, ERHIAccess::IndirectArgs)
+	RDG_BUFFER_ACCESS(IndirectArgs6, ERHIAccess::IndirectArgs)
+	RDG_BUFFER_ACCESS(IndirectArgs7, ERHIAccess::IndirectArgs)
+	RENDER_TARGET_BINDING_SLOTS()
+END_SHADER_PARAMETER_STRUCT()
+
+// RenderThread-only persistent spatial grid cache per FScene* (Spec 027 Pack 20-B)
+static TMap<const FScene*, FBrickGIRtSpatialGridCache> GRtSpatialGridCaches;
+
 // ============================================================================
-// Public Entry Point: Single-Pass 3-Axis Hardware Rasterization + Resolve CS
+// Public Entry Point: Single-Pass 3-Axis Hardware Rasterization + Terrain CS + HISM Indirect + Resolve CS
 // ============================================================================
 void AddBrickHwVoxelizationPass(
 	FRDGBuilder& GraphBuilder,
@@ -368,7 +498,12 @@ void AddBrickHwVoxelizationPass(
 	uint32 NearBrickStartIndex,
 	const FVector3f& NearWorldOriginCm,
 	float NearVoxelSizeCm,
-	FRDGBufferRef PersistentHwVoxelAccumBuf)
+	FRDGBufferRef PersistentHwVoxelAccumBuf,
+	const FBrickGIGpuTerrainParams* GpuTerrainParams,
+	const FBrickGIFrameUpload::FBrickGIStaticPrimGridData* RtStaticPrimGrid,
+	const TArray<uint32>* RtMovablePrimIds,
+	FBrickGIRtSpatialGridCache* RtSpatialGridCache,
+	const TArray<FBrickGIGpuHismEntry>* GpuHismEntries)
 {
 	const uint32 NumDispatchBricks = uint32(DispatchBricks.Num());
 	if (!Scene || NumDispatchBricks == 0u)
@@ -459,6 +594,277 @@ void AddBrickHwVoxelizationPass(
 		FMath::RoundToInt(WorldOriginCm.Y / BrickSizeCm),
 		FMath::RoundToInt(WorldOriginCm.Z / BrickSizeCm));
 
+	const bool bSkipLandscapeInRaster = (GpuTerrainParams != nullptr && GpuTerrainParams->HeightTex != nullptr && GpuTerrainParams->AlbedoTex != nullptr && GpuTerrainParams->Dim > 0);
+	const bool bUseRtSpatialGrid = (CVarBrickGIRtSpatialGrid.GetValueOnRenderThread() != 0) && (RtStaticPrimGrid != nullptr) && !RtStaticPrimGrid->PrimIds.IsEmpty();
+	const bool bUseGpuHismCull = (CVarBrickGIGpuHismCull.GetValueOnRenderThread() != 0) && (GpuHismEntries != nullptr) && !GpuHismEntries->IsEmpty();
+
+	// Spec 027 (Pack 20-B): Sync RT 32x32 static spatial grid -> Scene->Primitives index table ONCE per scene/grid version!
+	FBrickGIRtSpatialGridCache* GridCache = RtSpatialGridCache ? RtSpatialGridCache : &GRtSpatialGridCaches.FindOrAdd(Scene);
+	const int32 TotalScenePrims = Scene->Primitives.Num();
+	auto SyncRtSpatialGridCache = [&]()
+	{
+		TMap<uint32, int32> PrimIdToIdx;
+		PrimIdToIdx.Reserve(TotalScenePrims);
+		for (int32 p = 0; p < TotalScenePrims; ++p)
+		{
+			if (const FPrimitiveSceneInfo* ScenePI = Scene->Primitives[p])
+			{
+				PrimIdToIdx.Add(ScenePI->PrimitiveComponentId.PrimIDValue, p);
+			}
+		}
+		TSet<uint32> CoveredIds;
+		CoveredIds.Reserve(RtStaticPrimGrid->PrimIds.Num());
+		GridCache->GridEntryToSceneIdx.SetNumUninitialized(RtStaticPrimGrid->PrimIds.Num());
+		for (int32 i = 0; i < RtStaticPrimGrid->PrimIds.Num(); ++i)
+		{
+			const uint32 Pid = RtStaticPrimGrid->PrimIds[i];
+			CoveredIds.Add(Pid);
+			const int32* Found = PrimIdToIdx.Find(Pid);
+			GridCache->GridEntryToSceneIdx[i] = Found ? *Found : INDEX_NONE;
+		}
+		GridCache->ExtraSceneIndices.Reset();
+		static const FName sLandVF(TEXT("FLandscapeVertexFactory"));
+		static const FName sLandFixVF(TEXT("FLandscapeFixedGridVertexFactory"));
+		static const FName sLandXYVF(TEXT("FLandscapeXYOffsetVertexFactory"));
+		for (int32 p = 0; p < TotalScenePrims; ++p)
+		{
+			const FPrimitiveSceneInfo* ScenePI = Scene->Primitives[p];
+			if (!ScenePI || !ScenePI->Proxy || ScenePI->StaticMeshes.IsEmpty())
+			{
+				continue;
+			}
+			if (CoveredIds.Contains(ScenePI->PrimitiveComponentId.PrimIDValue))
+			{
+				continue;
+			}
+			if (bSkipLandscapeInRaster && ScenePI->StaticMeshes[0].VertexFactory && ScenePI->StaticMeshes[0].VertexFactory->GetType())
+			{
+				const FName VFN = ScenePI->StaticMeshes[0].VertexFactory->GetType()->GetFName();
+				if (VFN == sLandVF || VFN == sLandFixVF || VFN == sLandXYVF)
+				{
+					continue;
+				}
+			}
+			GridCache->ExtraSceneIndices.Add(p);
+		}
+		GridCache->VisitGen.SetNumZeroed(RtStaticPrimGrid->PrimIds.Num());
+		GridCache->CurrentGen = 0u;
+		GridCache->BuiltVersion = RtStaticPrimGrid->Version;
+		GridCache->BuiltScenePrimCount = TotalScenePrims;
+	};
+	if (bUseRtSpatialGrid && (GridCache->BuiltVersion != RtStaticPrimGrid->Version || GridCache->BuiltScenePrimCount != TotalScenePrims))
+	{
+		SyncRtSpatialGridCache();
+	}
+
+	// Spec 027 (Pack 20-C): Resolve overlapping GPU HISM entries (VB/IB/IndexCount) BEFORE HwVoxelize3AxisRaster so we skip them in raster!
+	struct FResolvedGpuHismDraw
+	{
+		const FBrickGIGpuHismEntry* Entry = nullptr;
+		FRHIBuffer* PositionVB = nullptr;
+		uint32 PositionVBOffset = 0u;
+		FRHIVertexDeclaration* PositionDecl = nullptr;
+		FRHIBuffer* IndexBuffer = nullptr;
+		uint32 FirstIndex = 0u;
+		uint32 IndexCount = 0u;
+		int32 BaseVertexIndex = 0;
+	};
+	TArray<FResolvedGpuHismDraw> ActiveGpuHismDraws;
+	TSet<uint32> GpuHismHandledPrimIds;
+	if (bUseGpuHismCull)
+	{
+		// Build quick PrimId lookup only for the handful of HISM entries
+		TMap<uint32, int32> HismPrimToSceneIdx;
+		HismPrimToSceneIdx.Reserve(GpuHismEntries->Num());
+		for (const FBrickGIGpuHismEntry& HE : *GpuHismEntries)
+		{
+			if (HE.PrimId != 0u && HE.NumInstances > 0 && HE.InstanceBuffer != nullptr && HE.WorldBounds.Intersect(UnionBox))
+			{
+				HismPrimToSceneIdx.Add(HE.PrimId, INDEX_NONE);
+			}
+		}
+		if (!HismPrimToSceneIdx.IsEmpty())
+		{
+			// First try O(1) lookup via GridCache if available
+			int32 Remaining = HismPrimToSceneIdx.Num();
+			if (bUseRtSpatialGrid && GridCache->GridEntryToSceneIdx.Num() == RtStaticPrimGrid->PrimIds.Num())
+			{
+				for (int32 gi = 0; gi < RtStaticPrimGrid->PrimIds.Num() && Remaining > 0; ++gi)
+				{
+					if (int32* Slot = HismPrimToSceneIdx.Find(RtStaticPrimGrid->PrimIds[gi]))
+					{
+						const int32 SIdx = GridCache->GridEntryToSceneIdx[gi];
+						if (SIdx >= 0 && SIdx < TotalScenePrims && Scene->Primitives[SIdx] && Scene->Primitives[SIdx]->PrimitiveComponentId.PrimIDValue == RtStaticPrimGrid->PrimIds[gi])
+						{
+							*Slot = SIdx;
+							--Remaining;
+						}
+					}
+				}
+			}
+			for (int32 p = 0; p < TotalScenePrims && Remaining > 0; ++p)
+			{
+				if (const FPrimitiveSceneInfo* ScenePI = Scene->Primitives[p])
+				{
+					if (int32* Slot = HismPrimToSceneIdx.Find(ScenePI->PrimitiveComponentId.PrimIDValue))
+					{
+						if (*Slot == INDEX_NONE)
+						{
+							*Slot = p;
+							--Remaining;
+						}
+					}
+				}
+			}
+			for (const FBrickGIGpuHismEntry& HE : *GpuHismEntries)
+			{
+				const int32* FoundIdx = HismPrimToSceneIdx.Find(HE.PrimId);
+				if (!FoundIdx || *FoundIdx == INDEX_NONE)
+				{
+					continue;
+				}
+				const FPrimitiveSceneInfo* ScenePI = Scene->Primitives[*FoundIdx];
+				if (!ScenePI || !ScenePI->Proxy)
+				{
+					continue;
+				}
+				const int32 FirstLOD = ScenePI->Proxy->GetCurrentFirstLODIdx_RenderThread();
+				FResolvedGpuHismDraw Draw;
+				Draw.Entry = &HE;
+
+				// Primary path: resolve coarsest resident LOD directly from FStaticMeshRenderData
+				// (works for ALL non-RVT UHierarchicalInstancedStaticMeshComponent whose ScenePI->StaticMeshes is empty!)
+				if (HE.StaticMeshRenderData && !HE.StaticMeshRenderData->LODResources.IsEmpty() && GBrickHismPosOnlyVertexDecl.VertexDeclarationRHI.IsValid())
+				{
+					const int32 NumLODs = HE.StaticMeshRenderData->LODResources.Num();
+					for (int32 LodIdx = NumLODs - 1; LodIdx >= FMath::Max(0, FirstLOD); --LodIdx)
+					{
+						const FStaticMeshLODResources& LODRes = HE.StaticMeshRenderData->LODResources[LodIdx];
+						const FRHIBuffer* PosVB = LODRes.VertexBuffers.PositionVertexBuffer.VertexBufferRHI.GetReference();
+						const FRHIBuffer* IdxBuf = LODRes.IndexBuffer.IndexBufferRHI.GetReference();
+						const uint32 NumIndices = uint32(LODRes.IndexBuffer.GetNumIndices());
+						if (PosVB && IdxBuf && NumIndices > 0u)
+						{
+							Draw.PositionVB = const_cast<FRHIBuffer*>(PosVB);
+							Draw.PositionVBOffset = 0u;
+							Draw.PositionDecl = GBrickHismPosOnlyVertexDecl.VertexDeclarationRHI;
+							Draw.IndexBuffer = const_cast<FRHIBuffer*>(IdxBuf);
+							Draw.FirstIndex = 0u;
+							Draw.IndexCount = NumIndices;
+							Draw.BaseVertexIndex = 0;
+							break;
+						}
+					}
+				}
+
+				// Fallback path: resolve from ScenePI->StaticMeshes if RenderData path did not populate
+				if (Draw.IndexCount == 0u && !ScenePI->StaticMeshes.IsEmpty())
+				{
+					int32 BestBatchIdx = 0;
+					int32 BestLOD = -1;
+					for (int32 mi = 0; mi < ScenePI->StaticMeshes.Num(); ++mi)
+					{
+						const int32 BLOD = ScenePI->StaticMeshRelevances[mi].GetLODIndex();
+						if (BLOD >= FirstLOD && BLOD > BestLOD)
+						{
+							BestLOD = BLOD;
+							BestBatchIdx = mi;
+						}
+					}
+					const FStaticMeshBatch& Batch = ScenePI->StaticMeshes[BestBatchIdx];
+					if (Batch.VertexFactory && !Batch.Elements.IsEmpty() && Batch.Elements[0].IndexBuffer && Batch.Elements[0].IndexBuffer->IndexBufferRHI.IsValid())
+					{
+						FVertexInputStreamArray PosStreams;
+						Batch.VertexFactory->GetStreams(Scene->GetFeatureLevel(), EVertexInputStreamType::PositionOnly, PosStreams);
+						FRHIVertexDeclaration* PosDecl = Batch.VertexFactory->GetDeclaration(EVertexInputStreamType::PositionOnly);
+						if (!PosStreams.IsEmpty() && PosStreams[0].VertexBuffer && PosDecl)
+						{
+							Draw.PositionVB = PosStreams[0].VertexBuffer;
+							Draw.PositionVBOffset = PosStreams[0].Offset;
+							Draw.PositionDecl = PosDecl;
+							Draw.IndexBuffer = Batch.Elements[0].IndexBuffer->IndexBufferRHI;
+							Draw.FirstIndex = Batch.Elements[0].FirstIndex;
+							Draw.IndexCount = Batch.Elements[0].NumPrimitives * 3u;
+							Draw.BaseVertexIndex = int32(Batch.Elements[0].BaseVertexIndex);
+						}
+					}
+				}
+
+				if (Draw.IndexCount > 0u)
+				{
+					ActiveGpuHismDraws.Add(Draw);
+					GpuHismHandledPrimIds.Add(HE.PrimId);
+				}
+			}
+		}
+	}
+
+	// Build local list of scene primitive indices to scan inside HwVoxelize3AxisRaster via 32x32 XY spatial grid (Spec 027 Pack 20-B)
+	TArray<int32> LocalCellSceneIndices;
+	bool bUseSpatialIndexList = false;
+	if (bUseRtSpatialGrid && GridCache->GridEntryToSceneIdx.Num() == RtStaticPrimGrid->PrimIds.Num())
+	{
+		if (++GridCache->CurrentGen == 0u)
+		{
+			FMemory::Memzero(GridCache->VisitGen.GetData(), GridCache->VisitGen.Num() * sizeof(uint32));
+			GridCache->CurrentGen = 1u;
+		}
+		const int32 GDim = RtStaticPrimGrid->GridDim;
+		auto ClampG = [GDim](double V) -> int32 { return FMath::Clamp(FMath::FloorToInt(V), 0, GDim - 1); };
+		const int32 X0 = ClampG((UnionBox.Min.X - RtStaticPrimGrid->MinXY.X) * RtStaticPrimGrid->InvCellXY.X);
+		const int32 X1 = ClampG((UnionBox.Max.X - RtStaticPrimGrid->MinXY.X) * RtStaticPrimGrid->InvCellXY.X);
+		const int32 Y0 = ClampG((UnionBox.Min.Y - RtStaticPrimGrid->MinXY.Y) * RtStaticPrimGrid->InvCellXY.Y);
+		const int32 Y1 = ClampG((UnionBox.Max.Y - RtStaticPrimGrid->MinXY.Y) * RtStaticPrimGrid->InvCellXY.Y);
+		bool bCacheValid = true;
+		LocalCellSceneIndices.Reserve(256);
+		for (int32 y = Y0; y <= Y1 && bCacheValid; ++y)
+		{
+			const int32 Row = y * GDim;
+			for (int32 x = X0; x <= X1 && bCacheValid; ++x)
+			{
+				const int32 Cell = Row + x;
+				const int32 Start = RtStaticPrimGrid->CellHeads[Cell];
+				const int32 End = RtStaticPrimGrid->CellHeads[Cell + 1];
+				for (int32 k = Start; k < End; ++k)
+				{
+					const int32 GIdx = RtStaticPrimGrid->CellIndices[k];
+					if (GridCache->VisitGen[GIdx] == GridCache->CurrentGen)
+					{
+						continue;
+					}
+					GridCache->VisitGen[GIdx] = GridCache->CurrentGen;
+					const int32 SIdx = GridCache->GridEntryToSceneIdx[GIdx];
+					if (SIdx == INDEX_NONE)
+					{
+						continue;
+					}
+					if (SIdx >= TotalScenePrims || !Scene->Primitives[SIdx] || Scene->Primitives[SIdx]->PrimitiveComponentId.PrimIDValue != RtStaticPrimGrid->PrimIds[GIdx])
+					{
+						bCacheValid = false;
+						break;
+					}
+					LocalCellSceneIndices.Add(SIdx);
+				}
+			}
+		}
+		if (bCacheValid)
+		{
+			for (int32 ExtraIdx : GridCache->ExtraSceneIndices)
+			{
+				if (ExtraIdx >= 0 && ExtraIdx < TotalScenePrims)
+				{
+					LocalCellSceneIndices.Add(ExtraIdx);
+				}
+			}
+			bUseSpatialIndexList = true;
+		}
+		else
+		{
+			// Scene->Primitives shifted via RemoveAtSwap: re-sync once and fall back cleanly for this frame
+			SyncRtSpatialGridCache();
+		}
+	}
+
 	AddSimpleMeshPass(
 		GraphBuilder,
 		PassParams,
@@ -468,7 +874,7 @@ void AddBrickHwVoxelizationPass(
 		RDG_EVENT_NAME("HwVoxelize3AxisRaster"),
 		RasterRect,
 		ERDGPassFlags::Raster | ERDGPassFlags::NeverMerge,
-		[Scene, &ViewInfo, DispatchBricks, BrickBoxes = MoveTemp(BrickBoxes), UnionBox, WorldOriginCm, NearWorldOriginCm, PreViewTrans, BrickSizeCm, NearBrickSizeCm, NearBrickStartIndex, MinVoxelSizeCm, bDominantAxis, bPerBrickFilter, LocalLargeProxyIds = MoveTemp(LocalLargeProxyIds), LocalBrickBigMasks = MoveTemp(LocalBrickBigMasks), OriginGlobalBrick, OutFallbackGlobalBricks](FDynamicPassMeshDrawListContext* DynamicMeshPassContext)
+		[Scene, &ViewInfo, DispatchBricks, BrickBoxes = MoveTemp(BrickBoxes), UnionBox, WorldOriginCm, NearWorldOriginCm, PreViewTrans, BrickSizeCm, NearBrickSizeCm, NearBrickStartIndex, MinVoxelSizeCm, bDominantAxis, bPerBrickFilter, bSkipLandscapeInRaster, bUseSpatialIndexList, LocalCellSceneIndices = MoveTemp(LocalCellSceneIndices), GpuHismHandledPrimIds = MoveTemp(GpuHismHandledPrimIds), LocalLargeProxyIds = MoveTemp(LocalLargeProxyIds), LocalBrickBigMasks = MoveTemp(LocalBrickBigMasks), OriginGlobalBrick, OutFallbackGlobalBricks](FDynamicPassMeshDrawListContext* DynamicMeshPassContext)
 		{
 			static const auto* CVarCpuProf = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.BrickGI.CpuProfile"));
 			const bool bCpuProf = (CVarCpuProf && CVarCpuProf->GetValueOnRenderThread() != 0);
@@ -515,18 +921,25 @@ void AddBrickHwVoxelizationPass(
 
 			const int32 NumDispatchBricksInt = BrickBoxes.Num();
 			const bool bUseBrickHitMask = (NumDispatchBricksInt <= 32);
-			const int32 NumPrims = Scene->Primitives.Num();
+			const int32 NumPrims = bUseSpatialIndexList ? LocalCellSceneIndices.Num() : Scene->Primitives.Num();
+			// Spec 027 (P0-3): Fast center-extent AABB rejection on PrimitiveBounds (avoids 6K+ FBox constructions!)
+			const FVector UnionCenter = UnionBox.GetCenter();
+			const FVector UnionExtent = UnionBox.GetExtent();
+			const double UCX = UnionCenter.X, UCY = UnionCenter.Y, UCZ = UnionCenter.Z;
+			const double UEX = UnionExtent.X, UEY = UnionExtent.Y, UEZ = UnionExtent.Z;
 			CandidatePrims.Reserve(FMath::Min(NumPrims, 128));
 			ResolvedBatches.Reserve(FMath::Min(NumPrims * 2, 256));
-			for (int32 PrimIdx = 0; PrimIdx < NumPrims; ++PrimIdx)
+			for (int32 Iter = 0; Iter < NumPrims; ++Iter)
 			{
+				const int32 PrimIdx = bUseSpatialIndexList ? LocalCellSceneIndices[Iter] : Iter;
 				const FBoxSphereBounds& Bounds = Scene->PrimitiveBounds[PrimIdx].BoxSphereBounds;
-				const FBox PrimBox = Bounds.GetBox();
-				// Spec 022 (Pack 15): Cheap UnionBox AABB rejection FIRST!
-				if (!PrimBox.Intersect(UnionBox))
+				if (FMath::Abs(Bounds.Origin.X - UCX) > (Bounds.BoxExtent.X + UEX) ||
+				    FMath::Abs(Bounds.Origin.Y - UCY) > (Bounds.BoxExtent.Y + UEY) ||
+				    FMath::Abs(Bounds.Origin.Z - UCZ) > (Bounds.BoxExtent.Z + UEZ))
 				{
 					continue;
 				}
+				const FBox PrimBox = Bounds.GetBox();
 				// Spec 025 (P0-1): Exact per-brick AABB mask BEFORE chasing PrimInfo/Proxy/TryGetShaders (eliminates scattered UnionBox false positives!)
 				uint32 BrickHitMask = ~0u;
 				if (bUseBrickHitMask)
@@ -545,6 +958,10 @@ void AddBrickHwVoxelizationPass(
 					}
 				}
 				const FPrimitiveSceneInfo* PrimInfo = Scene->Primitives[PrimIdx];
+				if (PrimInfo && !GpuHismHandledPrimIds.IsEmpty() && GpuHismHandledPrimIds.Contains(PrimInfo->PrimitiveComponentId.PrimIDValue))
+				{
+					continue; // Spec 027 (Pack 20-C): Handled by GPU-Driven BrickHismCullCS + single DrawIndexedIndirect!
+				}
 				if (!PrimInfo || !PrimInfo->Proxy || PrimInfo->StaticMeshes.IsEmpty())
 				{
 					continue;
@@ -557,6 +974,10 @@ void AddBrickHwVoxelizationPass(
 					VFName == NameLandscapeVF ||
 					VFName == NameLandscapeFixedGridVF ||
 					VFName == NameLandscapeXYOffsetVF;
+				if (bSkipLandscapeInRaster && bIsLandscapeVF)
+				{
+					continue; // Spec 027: Handled by 1-Dispatch FBrickTerrainVoxelizeCS!
+				}
 				const bool bIsLargeWorldProxy =
 					bIsLandscapeVF ||
 					VFName == NameISMVF ||
@@ -758,6 +1179,217 @@ void AddBrickHwVoxelizationPass(
 				}
 			}
 		});
+
+	// Spec 027 (Pack 20): GPU-Driven 1-Dispatch Terrain Voxelizer (replaces 256+ LandscapeComponent raster draws!)
+	if (GpuTerrainParams != nullptr && GpuTerrainParams->HeightTex != nullptr && GpuTerrainParams->AlbedoTex != nullptr && GpuTerrainParams->Dim > 0)
+	{
+		TArray<FVector4f> BrickOriginVoxelSizes;
+		BrickOriginVoxelSizes.SetNumUninitialized(int32(NumDispatchBricks));
+		for (uint32 bi = 0u; bi < NumDispatchBricks; ++bi)
+		{
+			const FBrickGIDispatchBrickGPU& Cmd = DispatchBricks[int32(bi)];
+			const bool bIsNear = (bi >= NearBrickStartIndex);
+			const FVector3f& Orig = bIsNear ? NearWorldOriginCm : WorldOriginCm;
+			const float CurBrickCm = bIsNear ? NearBrickSizeCm : BrickSizeCm;
+			const float CurVoxCm   = bIsNear ? EffectiveNearVoxelCm : VoxelSizeCm;
+			BrickOriginVoxelSizes[int32(bi)] = FVector4f(
+				Orig.X + float(Cmd.BrickCoord.X) * CurBrickCm,
+				Orig.Y + float(Cmd.BrickCoord.Y) * CurBrickCm,
+				Orig.Z + float(Cmd.BrickCoord.Z) * CurBrickCm,
+				CurVoxCm);
+		}
+		FRDGBufferRef BrickOriginBuf = CreateStructuredBuffer(
+			GraphBuilder, TEXT("BrickGI.TerrainBrickOrigins"),
+			sizeof(FVector4f), NumDispatchBricks,
+			BrickOriginVoxelSizes.GetData(), NumDispatchBricks * sizeof(FVector4f));
+
+		const float SafeSizeX = FMath::Max(GpuTerrainParams->WorldSizeCm.X, 1.0f);
+		const float SafeSizeY = FMath::Max(GpuTerrainParams->WorldSizeCm.Y, 1.0f);
+		const float InvDim = 1.0f / float(FMath::Max(GpuTerrainParams->Dim, 1));
+
+		FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(ViewInfo.GetFeatureLevel());
+		auto* TerrainParams = GraphBuilder.AllocParameters<FBrickTerrainVoxelizeCS::FParameters>();
+		TerrainParams->BrickOriginAndVoxelSize = GraphBuilder.CreateSRV(BrickOriginBuf);
+		TerrainParams->TerrainHeightTex        = GpuTerrainParams->HeightTex;
+		TerrainParams->TerrainAlbedoTex        = GpuTerrainParams->AlbedoTex;
+		TerrainParams->TerrainSampler          = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+		TerrainParams->TerrainWorldMinCm       = GpuTerrainParams->WorldMinCm;
+		TerrainParams->TerrainInvWorldSizeCm   = FVector2f(1.0f / SafeSizeX, 1.0f / SafeSizeY);
+		TerrainParams->TerrainTexelSizeUv      = FVector2f(InvDim, InvDim);
+		TerrainParams->TerrainTexelWorldStepCm = FVector2f(SafeSizeX * InvDim, SafeSizeY * InvDim);
+		TerrainParams->NumDispatchBricks       = NumDispatchBricks;
+		TerrainParams->RWTempVoxelAccum        = GraphBuilder.CreateUAV(TempVoxelAccumBuf, PF_R32_UINT);
+		TShaderMapRef<FBrickTerrainVoxelizeCS> TerrainCS(ShaderMap);
+		FComputeShaderUtils::AddPass(
+			GraphBuilder,
+			RDG_EVENT_NAME("BrickTerrainVoxelizeCS"),
+			TerrainCS,
+			TerrainParams,
+			FIntVector(int32(NumDispatchBricks), 1, 1));
+	}
+
+	// Spec 027 (Pack 20-C): GPU-Driven Brick-Bounds HISM/ISM Instance Culling + Single DrawIndexedIndirect 3-Axis Raster
+	if (!ActiveGpuHismDraws.IsEmpty())
+	{
+		TArray<FVector4f> BrickOriginBrickSizes;
+		BrickOriginBrickSizes.SetNumUninitialized(int32(NumDispatchBricks));
+		for (uint32 bi = 0u; bi < NumDispatchBricks; ++bi)
+		{
+			const FBrickGIDispatchBrickGPU& Cmd = DispatchBricks[int32(bi)];
+			const bool bIsNear = (bi >= NearBrickStartIndex);
+			const FVector3f& Orig = bIsNear ? NearWorldOriginCm : WorldOriginCm;
+			const float CurBrickCm = bIsNear ? NearBrickSizeCm : BrickSizeCm;
+			BrickOriginBrickSizes[int32(bi)] = FVector4f(
+				Orig.X + float(Cmd.BrickCoord.X) * CurBrickCm,
+				Orig.Y + float(Cmd.BrickCoord.Y) * CurBrickCm,
+				Orig.Z + float(Cmd.BrickCoord.Z) * CurBrickCm,
+				CurBrickCm);
+		}
+		FRDGBufferRef HismBricksBuf = CreateStructuredBuffer(
+			GraphBuilder, TEXT("BrickGI.HismDispatchBricks"),
+			sizeof(FVector4f), NumDispatchBricks,
+			BrickOriginBrickSizes.GetData(), NumDispatchBricks * sizeof(FVector4f));
+		FRDGBufferSRVRef HismBricksSRV = GraphBuilder.CreateSRV(HismBricksBuf);
+
+		FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(ViewInfo.GetFeatureLevel());
+		TShaderMapRef<FBrickHismCullCS> CullCS(ShaderMap);
+		TShaderMapRef<FBrickHismVoxelizeVS> HismVS(ShaderMap);
+		TShaderMapRef<FBrickHismVoxelizePS> HismPS(ShaderMap);
+
+		struct FCulledGpuHismItem
+		{
+			FResolvedGpuHismDraw Draw;
+			FRDGBufferSRVRef     InstSRV = nullptr;
+			FRDGBufferSRVRef     VisiblePairsSRV = nullptr;
+			FRDGBufferRef        IndirectArgsBuf = nullptr;
+			uint32               MaxVisiblePairs = 64u;
+		};
+		TArray<FCulledGpuHismItem> CulledItems;
+		CulledItems.Reserve(ActiveGpuHismDraws.Num());
+
+		// Pass A: Dispatch all BrickHismCullCS passes back-to-back before opening the single shared Raster RenderPass
+		for (const FResolvedGpuHismDraw& HDraw : ActiveGpuHismDraws)
+		{
+			const FBrickGIGpuHismEntry& HE = *HDraw.Entry;
+			const uint32 MaxVisiblePairs = FMath::Clamp(uint32(HE.NumInstances) * 3u, 64u, 65536u);
+
+			FRHIDrawIndexedIndirectParameters InitArgs;
+			InitArgs.IndexCountPerInstance = HDraw.IndexCount;
+			InitArgs.InstanceCount = 0u;
+			InitArgs.StartIndexLocation = HDraw.FirstIndex;
+			InitArgs.BaseVertexLocation = HDraw.BaseVertexIndex;
+			InitArgs.StartInstanceLocation = 0u;
+
+			FRDGBufferRef IndirectArgsBuf = GraphBuilder.CreateBuffer(
+				FRDGBufferDesc::CreateIndirectDesc<FRHIDrawIndexedIndirectParameters>(1),
+				TEXT("BrickGI.HismIndirectArgs"));
+			GraphBuilder.QueueBufferUpload(IndirectArgsBuf, &InitArgs, sizeof(InitArgs), ERDGInitialDataFlags::None);
+
+			FRDGBufferRef VisiblePairsBuf = GraphBuilder.CreateBuffer(
+				FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), MaxVisiblePairs),
+				TEXT("BrickGI.HismVisiblePairs"));
+
+			FRDGBufferSRVRef InstSRV = GraphBuilder.CreateSRV(HE.InstanceBuffer);
+
+			auto* CullParams = GraphBuilder.AllocParameters<FBrickHismCullCS::FParameters>();
+			CullParams->InInstances       = InstSRV;
+			CullParams->InBricks          = HismBricksSRV;
+			CullParams->NumInstances      = uint32(HE.NumInstances);
+			CullParams->NumDispatchBricks = NumDispatchBricks;
+			CullParams->MaxVisiblePairs   = MaxVisiblePairs;
+			CullParams->RWVisiblePairs    = GraphBuilder.CreateUAV(VisiblePairsBuf);
+			CullParams->RWIndirectArgs    = GraphBuilder.CreateUAV(IndirectArgsBuf, PF_R32_UINT);
+
+			FComputeShaderUtils::AddPass(
+				GraphBuilder,
+				RDG_EVENT_NAME("BrickHismCullCS"),
+				CullCS,
+				CullParams,
+				FIntVector(FMath::DivideAndRoundUp(HE.NumInstances, 64), 1, 1));
+
+			FCulledGpuHismItem Item;
+			Item.Draw            = HDraw;
+			Item.InstSRV         = InstSRV;
+			Item.VisiblePairsSRV = GraphBuilder.CreateSRV(VisiblePairsBuf);
+			Item.IndirectArgsBuf = IndirectArgsBuf;
+			Item.MaxVisiblePairs = MaxVisiblePairs;
+			CulledItems.Add(Item);
+		}
+
+		// Pass B (Spec 027 Pack 20-D): Batch up to 8 GPU HISMs into ONE shared Raster RenderPass (eliminates N TBDR RenderPass/UAV barriers!)
+		FRDGBufferUAVRef SharedAccumUAV = GraphBuilder.CreateUAV(TempVoxelAccumBuf, PF_R32_UINT);
+		const uint32 SharedVoxFlags = bDominantAxis ? 1u : 0u;
+		for (int32 BatchStart = 0; BatchStart < CulledItems.Num(); BatchStart += GBrickHismMaxBatch)
+		{
+			const int32 BatchCount = FMath::Min(GBrickHismMaxBatch, CulledItems.Num() - BatchStart);
+			auto* BatchParams = GraphBuilder.AllocParameters<FBrickHismVoxelizeIndirectBatchPassParams>();
+			BatchParams->InBricks         = HismBricksSRV;
+			BatchParams->RWTempVoxelAccum = SharedAccumUAV;
+			BatchParams->RenderTargets[0] = FRenderTargetBinding(DummyRT, ERenderTargetLoadAction::ENoAction);
+
+			TArray<FCulledGpuHismItem> BatchItems;
+			BatchItems.Reserve(BatchCount);
+			for (int32 i = 0; i < BatchCount; ++i)
+			{
+				const FCulledGpuHismItem& Item = CulledItems[BatchStart + i];
+				BatchItems.Add(Item);
+				BatchParams->InInstances[i]    = Item.InstSRV;
+				BatchParams->InVisiblePairs[i] = Item.VisiblePairsSRV;
+				switch (i)
+				{
+				case 0: BatchParams->IndirectArgs0 = Item.IndirectArgsBuf; break;
+				case 1: BatchParams->IndirectArgs1 = Item.IndirectArgsBuf; break;
+				case 2: BatchParams->IndirectArgs2 = Item.IndirectArgsBuf; break;
+				case 3: BatchParams->IndirectArgs3 = Item.IndirectArgsBuf; break;
+				case 4: BatchParams->IndirectArgs4 = Item.IndirectArgsBuf; break;
+				case 5: BatchParams->IndirectArgs5 = Item.IndirectArgsBuf; break;
+				case 6: BatchParams->IndirectArgs6 = Item.IndirectArgsBuf; break;
+				case 7: BatchParams->IndirectArgs7 = Item.IndirectArgsBuf; break;
+				default: break;
+				}
+			}
+
+			GraphBuilder.AddPass(
+				RDG_EVENT_NAME("BrickHismVoxelizeIndirectBatch(%d)", BatchCount),
+				BatchParams,
+				ERDGPassFlags::Raster | ERDGPassFlags::NeverMerge,
+				[BatchParams, BatchItems = MoveTemp(BatchItems), HismVS, HismPS, RasterDim, SharedVoxFlags](FRHICommandList& RHICmdList)
+				{
+					RHICmdList.SetViewport(0.0f, 0.0f, 0.0f, float(RasterDim), float(RasterDim), 1.0f);
+					FRHIVertexDeclaration* LastDecl = nullptr;
+					for (const FCulledGpuHismItem& Item : BatchItems)
+					{
+						if (Item.Draw.PositionDecl != LastDecl)
+						{
+							FGraphicsPipelineStateInitializer GraphicsPSOInit;
+							RHICmdList.ApplyCachedRenderTargets(GraphicsPSOInit);
+							GraphicsPSOInit.BlendState = TStaticBlendState<CW_NONE>::GetRHI();
+							GraphicsPSOInit.RasterizerState = TStaticRasterizerState<FM_Solid, CM_None>::GetRHI();
+							GraphicsPSOInit.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
+							GraphicsPSOInit.PrimitiveType = PT_TriangleList;
+							GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI = Item.Draw.PositionDecl;
+							GraphicsPSOInit.BoundShaderState.VertexShaderRHI = HismVS.GetVertexShader();
+							GraphicsPSOInit.BoundShaderState.PixelShaderRHI = HismPS.GetPixelShader();
+							SetGraphicsPipelineState(RHICmdList, GraphicsPSOInit, 0);
+							LastDecl = Item.Draw.PositionDecl;
+						}
+						FBrickHismVoxelizeVS::FParameters VSParams;
+						VSParams.InInstances     = Item.InstSRV;
+						VSParams.InBricks        = BatchParams->InBricks;
+						VSParams.InVisiblePairs  = Item.VisiblePairsSRV;
+						VSParams.MaxVisiblePairs = Item.MaxVisiblePairs;
+						FBrickHismVoxelizePS::FParameters PSParams;
+						PSParams.HismAlbedoAndFlags = Item.Draw.Entry->AlbedoAndFlags;
+						PSParams.HismVoxFlags       = SharedVoxFlags;
+						PSParams.RWTempVoxelAccum   = BatchParams->RWTempVoxelAccum;
+						SetShaderParameters(RHICmdList, HismVS, HismVS.GetVertexShader(), VSParams);
+						SetShaderParameters(RHICmdList, HismPS, HismPS.GetPixelShader(), PSParams);
+						RHICmdList.SetStreamSource(0, Item.Draw.PositionVB, Item.Draw.PositionVBOffset);
+						RHICmdList.DrawIndexedPrimitiveIndirect(Item.Draw.IndexBuffer, Item.IndirectArgsBuf->GetRHI(), 0);
+					}
+				});
+		}
+	}
 
 	// Pack 6 P0-4: Per-voxel [numthreads(4,4,4)] resolve (6x fewer dispatches!) + 64-bit LDS TempBrickSolidMask!
 	{

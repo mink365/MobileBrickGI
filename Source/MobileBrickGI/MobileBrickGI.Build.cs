@@ -20,7 +20,8 @@ public class MobileBrickGI : ModuleRules
 
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
-			"RHICore"
+			"RHICore",
+			"Landscape"
 		});
 
 		if (Target.bBuildEditor)
