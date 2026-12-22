@@ -302,8 +302,12 @@ TAutoConsoleVariable<int32> CVarBrickGICascadeDither(
 	TEXT("Spec 022 (Pack 15): 1=12% outer border spatiotemporal IGN dither between Cascade 0 Near and Cascade 1 Far to eliminate hard cascade seams, 0=hard clipmap cutoff."), ECVF_RenderThreadSafe);
 
 TAutoConsoleVariable<int32> CVarBrickGIStaticRescanInterval(
-	TEXT("r.BrickGI.StaticRescanInterval"), 300,
-	TEXT("Spec 023 (Pack 16): Frame interval between full-world static actor rescans (default 300 frames; OnActorSpawned + per-frame movable/light tracking handle instant updates)."), ECVF_Default);
+	TEXT("r.BrickGI.StaticRescanInterval"), 900,
+	TEXT("Spec 023 + 026: Frame interval between full-world static actor rescans (default 900 frames; OnActorSpawned + per-frame movable/light tracking handle instant updates)."), ECVF_Default);
+
+TAutoConsoleVariable<int32> CVarBrickGIBackgroundVoxInterval(
+	TEXT("r.BrickGI.BackgroundVoxelizeInterval"), 2,
+	TEXT("Spec 026 (P0-3B): Steady-state frame interval for distant (>24m) background Far brick voxelization when camera & scene are calm (1=every frame, 2=every 2nd frame)."), ECVF_Default);
 
 static TAutoConsoleVariable<int32> CVarBrickGILightChangePriority(
 	TEXT("r.BrickGI.LightChangePriority"), 0,
@@ -2261,6 +2265,12 @@ void UBrickGISubsystem::GatherNearbyShadowCapsules(const FVector3f& CamPos, TArr
 	}
 }
 
+static TAutoConsoleVariable<int32> CVarBrickGICpuProfile(
+	TEXT("r.BrickGI.CpuProfile"),
+	0,
+	TEXT("Enable periodic GameThread/RenderThread/HwVoxelizer CPU breakdown logging (0=off, 1=on)."),
+	ECVF_Default);
+
 void UBrickGISubsystem::Tick(float DeltaTime)
 {
 	UWorld* World = GetWorld();
@@ -2268,6 +2278,8 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 	{
 		return;
 	}
+	const bool bCpuProf = (CVarBrickGICpuProfile.GetValueOnGameThread() != 0);
+	const uint64 T_Start = bCpuProf ? FPlatformTime::Cycles64() : 0;
 
 	const int32 RequestedTier = CVarBrickGIQualityTier.GetValueOnGameThread();
 	if (RequestedTier != LastQualityTier)
@@ -2523,8 +2535,9 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 	const bool bDoFullRescan = bNeedsFullActorRescan || TrackedPrimitives.IsEmpty() || (++StaticRescanCounter >= RescanInterval);
 	if (bDoFullRescan)
 	{
+		const bool bWasEmpty = TrackedPrimitives.IsEmpty();
+		bool bAnyPrimOrLandChanged = bWasEmpty;
 		bNeedsFullActorRescan = false;
-		bPrimGridDirty = true;
 		StaticRescanCounter = 0;
 		MovablePrimitives.Reset();
 		TrackedSkeletalComps.Reset();
@@ -2535,6 +2548,8 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 			Pair.Value.bSeenThisFrame = false;
 		}
 
+		// Spec 026 (P0-1): Single ForEachComponent<USceneComponent> pass per Actor replaces 3 separate GetComponents calls!
+		static const FName NameLandscapeComp(TEXT("LandscapeComponent"));
 		for (TActorIterator<AActor> It(World); It; ++It)
 		{
 			AActor* Actor = *It;
@@ -2542,119 +2557,111 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 			{
 				continue;
 			}
-
-			// Cache all light components in the same single pass (including currently hidden lights so instant toggle works)
-			TInlineComponentArray<ULightComponentBase*> LightComps;
-			Actor->GetComponents(LightComps);
-			for (ULightComponentBase* LightComp : LightComps)
+			const bool bActorHidden = Actor->IsHidden();
+			Actor->ForEachComponent<USceneComponent>(false, [&](USceneComponent* SceneComp)
 			{
-				if (LightComp)
+				if (!SceneComp)
+				{
+					return;
+				}
+				if (ULightComponentBase* LightComp = Cast<ULightComponentBase>(SceneComp))
 				{
 					TrackedLights.Add(LightComp);
+					return;
 				}
-			}
-
-			if (Actor->IsHidden())
-			{
-				continue;
-			}
-
-			TInlineComponentArray<UStaticMeshComponent*> MeshComps;
-			Actor->GetComponents(MeshComps);
-			for (UStaticMeshComponent* Comp : MeshComps)
-			{
-				if (!Comp || !Comp->IsVisible() || !Comp->GetStaticMesh())
+				if (bActorHidden || !SceneComp->IsVisible())
 				{
-					continue;
+					return;
 				}
-				// Skip sky sphere / huge non-shadow background meshes (> 200m extent), while allowing large open-world ISM/HISM (up to 2 km)
-				const bool bIsInstancedComp = Comp->IsA<UInstancedStaticMeshComponent>();
-				const FBox WorldBounds = Comp->Bounds.GetBox();
-				if (WorldBounds.GetExtent().GetMax() > (bIsInstancedComp ? 200000.0 : 20000.0))
+				if (UStaticMeshComponent* Comp = Cast<UStaticMeshComponent>(SceneComp))
 				{
-					continue;
-				}
-
-				if (Comp->Mobility != EComponentMobility::Static)
-				{
-					MovablePrimitives.Add(Comp);
-				}
-
-				const FTransform CurXform = Comp->GetComponentTransform();
-				const int32 CurInstCount = bIsInstancedComp ? CastChecked<UInstancedStaticMeshComponent>(Comp)->GetInstanceCount() : 0;
-				FBrickGIPrimitiveState* State = TrackedPrimitives.Find(Comp);
-				if (!State)
-				{
-					FBrickGIPrimitiveState NewState;
-					NewState.WorldBounds = WorldBounds;
-					NewState.WorldTransform = CurXform;
-					UStaticMesh* StaticMesh = Comp->GetStaticMesh();
-					NewState.CachedMeshTris = (StaticMesh && StaticMesh->GetRenderData() && !StaticMesh->GetRenderData()->LODResources.IsEmpty())
-						? StaticMesh->GetRenderData()->LODResources[0].GetNumTriangles()
-						: 128;
-					NewState.bSeenThisFrame = true;
-					if (bIsInstancedComp)
+					if (!Comp->GetStaticMesh())
 					{
-						BuildInstancedSpatialCache(Comp, NewState);
+						return;
 					}
-					FBrickGIPrimitiveState& Added = TrackedPrimitives.Add(Comp, MoveTemp(NewState));
-					MarkPrimitiveStateDirty(Added);
-				}
-				else
-				{
-					State->bSeenThisFrame = true;
-					const bool bChanged = !State->WorldTransform.Equals(CurXform, 0.05f) ||
-						(bIsInstancedComp && State->CachedInstanceCount != CurInstCount);
-					if (bChanged)
+					const bool bIsInstancedComp = Comp->IsA<UInstancedStaticMeshComponent>();
+					const FBox WorldBounds = Comp->Bounds.GetBox();
+					if (WorldBounds.GetExtent().GetMax() > (bIsInstancedComp ? 200000.0 : 20000.0))
 					{
-						MarkPrimitiveStateDirty(*State);
-						State->WorldBounds = WorldBounds;
-						State->WorldTransform = CurXform;
+						return;
+					}
+					if (Comp->Mobility != EComponentMobility::Static)
+					{
+						MovablePrimitives.Add(Comp);
+					}
+					const FTransform CurXform = Comp->GetComponentTransform();
+					const int32 CurInstCount = bIsInstancedComp ? CastChecked<UInstancedStaticMeshComponent>(Comp)->GetInstanceCount() : 0;
+					FBrickGIPrimitiveState* State = TrackedPrimitives.Find(Comp);
+					if (!State)
+					{
+						FBrickGIPrimitiveState NewState;
+						NewState.WorldBounds = WorldBounds;
+						NewState.WorldTransform = CurXform;
+						UStaticMesh* StaticMesh = Comp->GetStaticMesh();
+						NewState.CachedMeshTris = (StaticMesh && StaticMesh->GetRenderData() && !StaticMesh->GetRenderData()->LODResources.IsEmpty())
+							? StaticMesh->GetRenderData()->LODResources[0].GetNumTriangles()
+							: 128;
+						NewState.bSeenThisFrame = true;
 						if (bIsInstancedComp)
 						{
-							BuildInstancedSpatialCache(Comp, *State);
+							BuildInstancedSpatialCache(Comp, NewState);
 						}
-						MarkPrimitiveStateDirty(*State);
+						FBrickGIPrimitiveState& Added = TrackedPrimitives.Add(Comp, MoveTemp(NewState));
+						MarkPrimitiveStateDirty(Added);
+						bAnyPrimOrLandChanged = true;
 					}
+					else
+					{
+						State->bSeenThisFrame = true;
+						const bool bChanged = !State->WorldTransform.Equals(CurXform, 0.05f) ||
+							(bIsInstancedComp && State->CachedInstanceCount != CurInstCount);
+						if (bChanged)
+						{
+							MarkPrimitiveStateDirty(*State);
+							State->WorldBounds = WorldBounds;
+							State->WorldTransform = CurXform;
+							if (bIsInstancedComp)
+							{
+								BuildInstancedSpatialCache(Comp, *State);
+							}
+							MarkPrimitiveStateDirty(*State);
+							bAnyPrimOrLandChanged = true;
+						}
+					}
+					return;
 				}
-			}
-
-			// Spec 019 (Pack 12): Track outdoor LandscapeComponents without linking Landscape module (HwVox rasterizes real terrain material!)
-			TInlineComponentArray<UPrimitiveComponent*> AllPrims;
-			Actor->GetComponents(AllPrims);
-			for (UPrimitiveComponent* PrimComp : AllPrims)
-			{
-				if (!PrimComp || !PrimComp->IsVisible() || PrimComp->IsA<UStaticMeshComponent>())
-				{
-					continue;
-				}
-				if (USkeletalMeshComponent* SkelComp = Cast<USkeletalMeshComponent>(PrimComp))
+				if (USkeletalMeshComponent* SkelComp = Cast<USkeletalMeshComponent>(SceneComp))
 				{
 					TrackedSkeletalComps.Add(SkelComp);
-					continue;
+					return;
 				}
-				if (PrimComp->GetClass()->GetFName() == FName(TEXT("LandscapeComponent")))
+				if (UPrimitiveComponent* PrimComp = Cast<UPrimitiveComponent>(SceneComp))
 				{
-					const FBox LandBounds = PrimComp->Bounds.GetBox();
-					if (LandBounds.IsValid && LandBounds.GetExtent().GetMax() <= 200000.0)
+					if (PrimComp->GetClass()->GetFName() == NameLandscapeComp)
 					{
-						FBrickGILandscapeHeightCache* PrevLand = TrackedLandscapeComps.Find(PrimComp);
-						if (!PrevLand)
+						const FBox LandBounds = PrimComp->Bounds.GetBox();
+						if (LandBounds.IsValid && LandBounds.GetExtent().GetMax() <= 200000.0)
 						{
-							FBrickGILandscapeHeightCache NewCache;
-							BuildLandscapeHeightCache(World, PrimComp, LandBounds, NewCache);
-							FBrickGILandscapeHeightCache& Added = TrackedLandscapeComps.Add(PrimComp, MoveTemp(NewCache));
-							MarkLandscapeSurfaceDirty(Added, FarWorldBox, BrickSizeCm, MarkBoundsDirty);
-						}
-						else if (!PrevLand->WorldBounds.Equals(LandBounds, 1.0))
-						{
-							MarkLandscapeSurfaceDirty(*PrevLand, FarWorldBox, BrickSizeCm, MarkBoundsDirty);
-							BuildLandscapeHeightCache(World, PrimComp, LandBounds, *PrevLand);
-							MarkLandscapeSurfaceDirty(*PrevLand, FarWorldBox, BrickSizeCm, MarkBoundsDirty);
+							FBrickGILandscapeHeightCache* PrevLand = TrackedLandscapeComps.Find(PrimComp);
+							if (!PrevLand)
+							{
+								FBrickGILandscapeHeightCache NewCache;
+								BuildLandscapeHeightCache(World, PrimComp, LandBounds, NewCache);
+								FBrickGILandscapeHeightCache& Added = TrackedLandscapeComps.Add(PrimComp, MoveTemp(NewCache));
+								MarkLandscapeSurfaceDirty(Added, FarWorldBox, BrickSizeCm, MarkBoundsDirty);
+								bAnyPrimOrLandChanged = true;
+							}
+							else if (!PrevLand->WorldBounds.Equals(LandBounds, 1.0))
+							{
+								MarkLandscapeSurfaceDirty(*PrevLand, FarWorldBox, BrickSizeCm, MarkBoundsDirty);
+								BuildLandscapeHeightCache(World, PrimComp, LandBounds, *PrevLand);
+								MarkLandscapeSurfaceDirty(*PrevLand, FarWorldBox, BrickSizeCm, MarkBoundsDirty);
+								bAnyPrimOrLandChanged = true;
+							}
 						}
 					}
 				}
-			}
+			});
 		}
 
 		// Prune destroyed Landscape components
@@ -2664,6 +2671,7 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 			{
 				MarkBoundsDirty(It.Value().WorldBounds);
 				It.RemoveCurrent();
+				bAnyPrimOrLandChanged = true;
 			}
 		}
 
@@ -2677,9 +2685,17 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 				RemovedComps.Add(Pair.Key);
 			}
 		}
-		for (const auto& Key : RemovedComps)
+		if (!RemovedComps.IsEmpty())
 		{
-			TrackedPrimitives.Remove(Key);
+			for (const auto& Key : RemovedComps)
+			{
+				TrackedPrimitives.Remove(Key);
+			}
+			bAnyPrimOrLandChanged = true;
+		}
+		if (bAnyPrimOrLandChanged)
+		{
+			bPrimGridDirty = true;
 		}
 	}
 	else
@@ -2781,6 +2797,7 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		}
 		EnteredBricks = DirtyBrickSet.Num() - Before;
 	}
+	const uint64 T_AfterScan = bCpuProf ? FPlatformTime::Cycles64() : 0;
 
 	// Re-queue any bricks whose HW voxelization fell back to WorldGridMaterial while on-demand shaders compiled
 	if (FMobileBrickGIModule::Get().GetViewExtension().IsValid())
@@ -2877,17 +2894,19 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		}
 	}
 
-	// 2. Spec 023 (Pack 16): O(N) Partial Top-K selection (nth_element + sort last 64) instead of O(N log N) full sort on 30K bricks!
+	// 2. Spec 023 + 026 (P0-2): O(N) Partial Top-512 selection (8x fewer nth_element passes on 30K bricks!)
+	//    plus pre-scaled CamBrickF predicate and tail-only resort for small dynamic dirty bursts.
 	const bool bCamMovedFarSort = FVector3f::DistSquared(CamPos, LastFarSortCamPos) > (400.0f * 400.0f) ||
 		FVector3f::DotProduct(CamForward, LastFarSortCamFwd) < 0.94f;
 	if (CandidateBricks.Num() > 1 && (bFarCandidatesDirtySort || bCamMovedFarSort || FarTopKRemaining <= 0))
 	{
+		const FVector3f CamBrickF = CamPos * (1.0f / BrickSizeCm) - FVector3f(0.5f);
 		auto FarDescPred = [&](const FIntVector3& A, const FIntVector3& B)
 		{
-			const FVector3f DirA = (FVector3f(A) + FVector3f(0.5f)) * BrickSizeCm - CamPos;
-			const FVector3f DirB = (FVector3f(B) + FVector3f(0.5f)) * BrickSizeCm - CamPos;
-			const bool bInFrontA = FVector3f::DotProduct(DirA, CamForward) > -BrickSizeCm;
-			const bool bInFrontB = FVector3f::DotProduct(DirB, CamForward) > -BrickSizeCm;
+			const FVector3f DirA = FVector3f(A) - CamBrickF;
+			const FVector3f DirB = FVector3f(B) - CamBrickF;
+			const bool bInFrontA = FVector3f::DotProduct(DirA, CamForward) > -1.0f;
+			const bool bInFrontB = FVector3f::DotProduct(DirB, CamForward) > -1.0f;
 			if (bInFrontA != bInFrontB)
 			{
 				return !bInFrontA;
@@ -2895,17 +2914,27 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 			return DirA.SizeSquared() > DirB.SizeSquared();
 		};
 		const int32 NumCand = CandidateBricks.Num();
-		const int32 TopK = FMath::Min(64, NumCand);
+		const int32 TopK = FMath::Min(512, NumCand);
 		FIntVector3* DataPtr = CandidateBricks.GetData();
-		if (NumCand > TopK)
+		const bool bSmallDirtyOnly = bFarCandidatesDirtySort && !bCamMovedFarSort && FarTopKRemaining > 0 && DirtyBrickSet.Num() <= 128;
+		if (bSmallDirtyOnly)
 		{
-			std::nth_element(DataPtr, DataPtr + (NumCand - TopK), DataPtr + NumCand, FarDescPred);
+			const int32 TailSpan = FMath::Min(NumCand, FarTopKRemaining + DirtyBrickSet.Num());
+			std::sort(DataPtr + (NumCand - TailSpan), DataPtr + NumCand, FarDescPred);
+			FarTopKRemaining = TailSpan;
 		}
-		std::sort(DataPtr + (NumCand - TopK), DataPtr + NumCand, FarDescPred);
-		FarTopKRemaining = TopK;
+		else
+		{
+			if (NumCand > TopK)
+			{
+				std::nth_element(DataPtr, DataPtr + (NumCand - TopK), DataPtr + NumCand, FarDescPred);
+			}
+			std::sort(DataPtr + (NumCand - TopK), DataPtr + NumCand, FarDescPred);
+			FarTopKRemaining = TopK;
+			LastFarSortCamPos = CamPos;
+			LastFarSortCamFwd = CamForward;
+		}
 		bFarCandidatesDirtySort = false;
-		LastFarSortCamPos = CamPos;
-		LastFarSortCamFwd = CamForward;
 	}
 
 	const bool bHwVoxPerBrickFilter = bUseHwVox && (CVarBrickGIHwVoxPerBrickFilter.GetValueOnGameThread() != 0);
@@ -2922,12 +2951,28 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		? FMath::Clamp(NearReserveBricks * 6, 1024, VisFacesAllocator.GetCapacity() / 3)
 		: 0;
 
-	const int32 MaxBricksThisFrame = FMath::Max(1, CVarBrickGIBricksPerFrame.GetValueOnGameThread());
+	// Spec 026 (P0-3B): Steady-state distant (>24m) background Far streaming throttle (cuts RT voxSetup & GPU Voxelize by ~50% when calm!)
+	const int32 BgVoxInterval = FMath::Max(1, CVarBrickGIBackgroundVoxInterval.GetValueOnGameThread());
+	bool bSkipBgFarVoxThisFrame = false;
+	if (BgVoxInterval > 1 && StaticCameraFrames >= 4 && !Upload->Reprojection.bNeedsReprojection && DirtyBrickSet.IsEmpty() && !CandidateBricks.IsEmpty())
+	{
+		const FIntVector3 TopCoord = CandidateBricks.Last();
+		const FVector3f TopCenter = (FVector3f(TopCoord) + FVector3f(0.5f)) * BrickSizeCm;
+		if (FVector3f::DistSquared(TopCenter, CamPos) > (2400.0f * 2400.0f))
+		{
+			bSkipBgFarVoxThisFrame = ((++BackgroundVoxCounter % uint32(BgVoxInterval)) != 0u);
+		}
+	}
+
+	const int32 MaxBricksThisFrame = bSkipBgFarVoxThisFrame ? 0 : FMath::Max(1, CVarBrickGIBricksPerFrame.GetValueOnGameThread());
+	const int32 MaxPopAttempts = MaxBricksThisFrame * 4;
 	int32 ProcessedCount = 0;
+	int32 PopAttempts = 0;
 	bool bDidFarEvictThisFrame = false;
 
-	while (!CandidateBricks.IsEmpty() && ProcessedCount < MaxBricksThisFrame)
+	while (!CandidateBricks.IsEmpty() && ProcessedCount < MaxBricksThisFrame && PopAttempts < MaxPopAttempts)
 	{
+		++PopAttempts;
 		const FIntVector3 GlobalCoord = CandidateBricks.Pop(EAllowShrinking::No);
 		if (FarTopKRemaining > 0) { --FarTopKRemaining; }
 
@@ -2972,9 +3017,10 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 				UnregisterActiveFarSlot(*Rec);
 				BrickAllocator.Free(Rec->AtlasBias);
 				VisFacesAllocator.FreePagesList(Rec->PageList);
+				// Spec 026 (P0-2): Only scan ActiveBrickKeys when actually allocated (eliminates O(3000) linear scan on empty air bricks!)
+				ActiveBrickKeys.RemoveSingleSwap(GlobalCoord);
 			}
 			BricksTable.Remove(GlobalCoord);
-			ActiveBrickKeys.RemoveSingleSwap(GlobalCoord);
 			continue;
 		}
 
@@ -3135,6 +3181,8 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		}
 		BricksLitWhileVoxelizing.Reset();
 	}
+
+	const uint64 T_AfterFarVox = bCpuProf ? FPlatformTime::Cycles64() : 0;
 
 	// 3. Gather lights & sky + update scene-static gate BEFORE lighting scheduling so GameThread and RenderThread
 	//    share the exact same EffectiveLightInterval (prevents discarding half of GT's cursor steps when Interval > 1).
@@ -3978,6 +4026,7 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 		Upload->TotalActiveNearBricks = NearActiveBrickKeys.Num();
 	}
 
+	const uint64 T_BeforeCaps = bCpuProf ? FPlatformTime::Cycles64() : 0;
 	// Spec 021 (Pack 14): Gather up to 32 nearby SkeletalMesh NPC capsules for analytical indirect soft shadowing
 	GatherNearbyShadowCapsules(CamPos, Upload->ShadowCapsules);
 
@@ -4015,6 +4064,27 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 	if (FMobileBrickGIModule::Get().GetViewExtension().IsValid())
 	{
 		FMobileBrickGIModule::Get().GetViewExtension()->SubmitWorldUpload(World, Upload);
+	}
+	if (bCpuProf)
+	{
+		const uint64 T_End = FPlatformTime::Cycles64();
+		static uint32 ProfN = 0;
+		static double AccTotal = 0.0, AccScan = 0.0, AccFarVox = 0.0, AccLight = 0.0, AccTail = 0.0;
+		static double MaxTotal = 0.0;
+		const double TotMs = FPlatformTime::ToMilliseconds64(T_End - T_Start);
+		AccTotal  += TotMs;
+		AccScan   += FPlatformTime::ToMilliseconds64(T_AfterScan - T_Start);
+		AccFarVox += FPlatformTime::ToMilliseconds64(T_AfterFarVox - T_AfterScan);
+		AccLight  += FPlatformTime::ToMilliseconds64(T_BeforeCaps - T_AfterFarVox);
+		AccTail   += FPlatformTime::ToMilliseconds64(T_End - T_BeforeCaps);
+		MaxTotal   = FMath::Max(MaxTotal, TotMs);
+		if (++ProfN >= 40)
+		{
+			const double Inv = 1.0 / double(ProfN);
+			UE_LOG(LogMobileBrickGI, Display, TEXT("BRICKGI_GT_PROF n=%u total=%.3f (max=%.3f) scan=%.3f farVox=%.3f lightNear=%.3f capsSub=%.3f ms"),
+				ProfN, AccTotal * Inv, MaxTotal, AccScan * Inv, AccFarVox * Inv, AccLight * Inv, AccTail * Inv);
+			ProfN = 0; AccTotal = AccScan = AccFarVox = AccLight = AccTail = MaxTotal = 0.0;
+		}
 	}
 }
 

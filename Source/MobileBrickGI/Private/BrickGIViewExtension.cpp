@@ -771,6 +771,11 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	uint32 NormalDecodeMode,
 	bool bAllowScreenDirectRescue)
 {
+	static const auto* CVarCpuProf = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.BrickGI.CpuProfile"));
+	const bool bCpuProf = (CVarCpuProf && CVarCpuProf->GetValueOnRenderThread() != 0);
+	const uint64 RT_Start = bCpuProf ? FPlatformTime::Cycles64() : 0;
+	uint64 RT_VoxCycles = 0, RT_LightCycles = 0, RT_FGCycles = 0;
+
 	FPendingCompositeData OutComp;
 	if (!SceneColorTarget || !SceneDepthTex)
 	{
@@ -1037,6 +1042,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 		const bool bHasNearVox = bRunHwVox && Mut->bHasNearCascade && bNeedNearCascade && !Mut->NearBricksToVoxelize.IsEmpty() && !Mut->NearBrickPageTable.IsEmpty();
 		if (bHasFarVox || bHasNearVox)
 		{
+			const uint64 T_Vox0 = bCpuProf ? FPlatformTime::Cycles64() : 0;
 			RDG_EVENT_SCOPE(GraphBuilder, "BrickGI.VoxelizeAndCompact");
 
 			const uint32 NumFarBricks = bHasFarVox ? uint32(Mut->BricksToVoxelize.Num()) : 0u;
@@ -1274,6 +1280,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			{
 				NewlyVoxelizedForLighting.Append(Mut->BricksToVoxelize);
 			}
+			if (bCpuProf) { RT_VoxCycles += (FPlatformTime::Cycles64() - T_Vox0); }
 		}
 	}
 
@@ -1403,6 +1410,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	if (bRunFarLighting || bCanMergeNearLighting)
 	{
 		{
+			const uint64 T_Lit0 = bCpuProf ? FPlatformTime::Cycles64() : 0;
 			RDG_EVENT_SCOPE(GraphBuilder, "BrickGI.LightingInjection");
 
 			if (!bRunFarLighting)
@@ -1903,6 +1911,8 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	// ========================================================================
 	// STAGE 3: SCREEN PROBE FINAL GATHER + TEMPORAL COMPOSITE
 	// ========================================================================
+	const uint64 T_FG0 = bCpuProf ? FPlatformTime::Cycles64() : 0;
+	if (bCpuProf) { RT_LightCycles = T_FG0 - RT_Start - RT_VoxCycles; }
 	RDG_EVENT_SCOPE(GraphBuilder, "BrickGI.FinalGather");
 
 	// Spec 004: Octa supersedes L1SH; Spec 012: NeuralProbe (17D latent + Micro-KPCN) supersedes L1SH when Octa=0 & Adaptive=0.
@@ -3462,6 +3472,26 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	OutComp.bUseOcta = bUseOcta;
 	OutComp.bUseSpecularGI = bUseSpecularGI;
 	OutComp.bValid = true;
+	if (bCpuProf)
+	{
+		const uint64 RT_End = FPlatformTime::Cycles64();
+		RT_FGCycles = RT_End - T_FG0;
+		static uint32 RTProfN = 0;
+		static double AccRT = 0.0, AccVox = 0.0, AccLit = 0.0, AccFG = 0.0, MaxRT = 0.0;
+		const double TotMs = FPlatformTime::ToMilliseconds64(RT_End - RT_Start);
+		AccRT  += TotMs;
+		AccVox += FPlatformTime::ToMilliseconds64(RT_VoxCycles);
+		AccLit += FPlatformTime::ToMilliseconds64(RT_LightCycles);
+		AccFG  += FPlatformTime::ToMilliseconds64(RT_FGCycles);
+		MaxRT   = FMath::Max(MaxRT, TotMs);
+		if (++RTProfN >= 40)
+		{
+			const double Inv = 1.0 / double(RTProfN);
+			UE_LOG(LogMobileBrickGI, Display, TEXT("BRICKGI_RT_PROF n=%u total=%.3f (max=%.3f) voxSetup=%.3f lightAndInit=%.3f fgSetup=%.3f ms"),
+				RTProfN, AccRT * Inv, MaxRT, AccVox * Inv, AccLit * Inv, AccFG * Inv);
+			RTProfN = 0; AccRT = AccVox = AccLit = AccFG = MaxRT = 0.0;
+		}
+	}
 	return OutComp;
 }
 

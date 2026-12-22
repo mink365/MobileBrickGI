@@ -470,6 +470,9 @@ void AddBrickHwVoxelizationPass(
 		ERDGPassFlags::Raster | ERDGPassFlags::NeverMerge,
 		[Scene, &ViewInfo, DispatchBricks, BrickBoxes = MoveTemp(BrickBoxes), UnionBox, WorldOriginCm, NearWorldOriginCm, PreViewTrans, BrickSizeCm, NearBrickSizeCm, NearBrickStartIndex, MinVoxelSizeCm, bDominantAxis, bPerBrickFilter, LocalLargeProxyIds = MoveTemp(LocalLargeProxyIds), LocalBrickBigMasks = MoveTemp(LocalBrickBigMasks), OriginGlobalBrick, OutFallbackGlobalBricks](FDynamicPassMeshDrawListContext* DynamicMeshPassContext)
 		{
+			static const auto* CVarCpuProf = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.BrickGI.CpuProfile"));
+			const bool bCpuProf = (CVarCpuProf && CVarCpuProf->GetValueOnRenderThread() != 0);
+			const uint64 T_Lam0 = bCpuProf ? FPlatformTime::Cycles64() : 0;
 			FBrickHwVoxelMeshProcessor Processor(Scene, Scene->GetFeatureLevel(), &ViewInfo, DynamicMeshPassContext);
 
 			// Spec 021 (Pack 14): Map tracked large-proxy FPrimitiveComponentId -> bit index [0..63] once per pass
@@ -497,6 +500,14 @@ void AddBrickHwVoxelizationPass(
 
 			TArray<FCandidatePrimEntry> CandidatePrims;
 			TArray<FBrickHwVoxelMeshProcessor::FResolvedVoxelBatch> ResolvedBatches;
+			// Spec 026 (P0-3A): Per-pass (MaterialRenderProxy, VFType) shader resolution cache (eliminates redundant TryGetShaders across shared materials!)
+			using FMatVFKey = TPair<const FMaterialRenderProxy*, const FVertexFactoryType*>;
+			struct FCachedResolvedShader
+			{
+				bool bValid = false;
+				FBrickHwVoxelMeshProcessor::FResolvedVoxelBatch Batch;
+			};
+			TMap<FMatVFKey, FCachedResolvedShader, TInlineSetAllocator<32>> ShaderResolveCache;
 			static const FName NameLandscapeVF(TEXT("FLandscapeVertexFactory"));
 			static const FName NameLandscapeFixedGridVF(TEXT("FLandscapeFixedGridVertexFactory"));
 			static const FName NameLandscapeXYOffsetVF(TEXT("FLandscapeXYOffsetVertexFactory"));
@@ -572,7 +583,7 @@ void AddBrickHwVoxelizationPass(
 					}
 				}
 
-				// Pre-resolve shaders ONCE per candidate primitive (eliminates per-brick x per-axis TryGetShaders overhead!)
+				// Spec 024 + 026 (P0-3A): Pre-resolve shaders with per-pass (MaterialRenderProxy, VFType) cache!
 				const int32 ResolvedStart = ResolvedBatches.Num();
 				for (int32 MIdx = 0; MIdx < PrimInfo->StaticMeshes.Num(); ++MIdx)
 				{
@@ -580,10 +591,30 @@ void AddBrickHwVoxelizationPass(
 					{
 						continue;
 					}
-					FBrickHwVoxelMeshProcessor::FResolvedVoxelBatch Resolved;
-					if (Processor.ResolveVoxelMeshBatch(PrimInfo->StaticMeshes[MIdx], MIdx, Resolved))
+					const FStaticMeshBatch& SM = PrimInfo->StaticMeshes[MIdx];
+					if (!SM.bUseForMaterial || !SM.VertexFactory || !SM.MaterialRenderProxy)
 					{
-						ResolvedBatches.Add(Resolved);
+						continue;
+					}
+					const FMatVFKey CacheKey(SM.MaterialRenderProxy, SM.VertexFactory->GetType());
+					if (const FCachedResolvedShader* Cached = ShaderResolveCache.Find(CacheKey))
+					{
+						if (Cached->bValid)
+						{
+							FBrickHwVoxelMeshProcessor::FResolvedVoxelBatch Copy = Cached->Batch;
+							Copy.MeshIdx = MIdx;
+							ResolvedBatches.Add(Copy);
+						}
+					}
+					else
+					{
+						FCachedResolvedShader NewEntry;
+						NewEntry.bValid = Processor.ResolveVoxelMeshBatch(SM, MIdx, NewEntry.Batch);
+						ShaderResolveCache.Add(CacheKey, NewEntry);
+						if (NewEntry.bValid)
+						{
+							ResolvedBatches.Add(NewEntry.Batch);
+						}
 					}
 				}
 				const int32 ResolvedCount = ResolvedBatches.Num() - ResolvedStart;
@@ -629,6 +660,8 @@ void AddBrickHwVoxelizationPass(
 				Entry.ResolvedCount = ResolvedCount;
 				CandidatePrims.Add(Entry);
 			}
+			const uint64 T_AfterScan = bCpuProf ? FPlatformTime::Cycles64() : 0;
+			uint32 SubmittedDraws = 0;
 
 			for (int32 BrickIdx = 0; BrickIdx < DispatchBricks.Num(); ++BrickIdx)
 			{
@@ -692,6 +725,7 @@ void AddBrickHwVoxelizationPass(
 								CurBrickSizeCm,
 								uint32(BrickIdx),
 								Axis);
+							++SubmittedDraws;
 						}
 					}
 				}
@@ -699,6 +733,28 @@ void AddBrickHwVoxelizationPass(
 				if (!bIsNear && bBrickUsedFallback && OutFallbackGlobalBricks)
 				{
 					OutFallbackGlobalBricks->AddUnique(OriginGlobalBrick + Cmd.BrickCoord);
+				}
+			}
+			if (bCpuProf)
+			{
+				const uint64 T_LamEnd = FPlatformTime::Cycles64();
+				static uint32 VoxProfN = 0;
+				static double AccLam = 0.0, AccScan = 0.0, AccBuild = 0.0, MaxLam = 0.0;
+				static uint64 AccDraws = 0, AccCands = 0, AccPrims = 0;
+				const double LamMs = FPlatformTime::ToMilliseconds64(T_LamEnd - T_Lam0);
+				AccLam   += LamMs;
+				AccScan  += FPlatformTime::ToMilliseconds64(T_AfterScan - T_Lam0);
+				AccBuild += FPlatformTime::ToMilliseconds64(T_LamEnd - T_AfterScan);
+				MaxLam    = FMath::Max(MaxLam, LamMs);
+				AccDraws += SubmittedDraws;
+				AccCands += CandidatePrims.Num();
+				AccPrims += NumPrims;
+				if (++VoxProfN >= 40)
+				{
+					const double Inv = 1.0 / double(VoxProfN);
+					UE_LOG(LogTemp, Display, TEXT("BRICKGI_HWVOX_PROF n=%u total=%.3f (max=%.3f) primScan=%.3f buildCmds=%.3f ms | avgPrims=%.0f avgCands=%.1f avgDraws=%.1f"),
+						VoxProfN, AccLam * Inv, MaxLam, AccScan * Inv, AccBuild * Inv, double(AccPrims) * Inv, double(AccCands) * Inv, double(AccDraws) * Inv);
+					VoxProfN = 0; AccLam = AccScan = AccBuild = MaxLam = 0.0; AccDraws = AccCands = AccPrims = 0;
 				}
 			}
 		});

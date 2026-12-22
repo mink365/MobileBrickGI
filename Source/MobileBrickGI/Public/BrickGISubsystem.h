@@ -242,6 +242,7 @@ private:
 
 	// Spec 023 + 024 (Pack 16/17): O(N) partial Top-K window counters + flat 4096-slot active Far metadata (0 TMap::Find & 0 TSet in Stage 4!)
 	int32 FarTopKRemaining = 0;
+	uint32 BackgroundVoxCounter = 0;
 	int32 NearTopKRemaining = 0;
 	struct FActiveFarSlotMeta
 	{
