@@ -89,6 +89,8 @@ struct FBrickGIPoolRDGTextures
 	FRDGBufferRef  ZeroUintBuffer = nullptr;
 	FRDGBufferRef  PersistentTraceIndirectArgs = nullptr;
 	FRDGBufferRef  PersistentNeuralTraceCounter = nullptr;
+	FRDGBufferRef  PersistentLightingFaceCounter = nullptr;
+	FRDGBufferRef  PersistentHwVoxelAccum = nullptr;
 
 	void Reset() { *this = FBrickGIPoolRDGTextures{}; }
 };
@@ -115,6 +117,8 @@ struct FBrickGIGPUPool
 	TRefCountPtr<FRDGPooledBuffer>    ZeroUintBuffer;           // 4-byte persistent zero SRV (avoids per-frame clear pass)
 	TRefCountPtr<FRDGPooledBuffer>    PersistentTraceIndirectArgs; // 3 x 12 B, base trace, mirror, promoted N16 trace
 	TRefCountPtr<FRDGPooledBuffer>    PersistentNeuralTraceCounter; // 2 x 4 B, base and promoted probe counts
+	TRefCountPtr<FRDGPooledBuffer>    PersistentLightingFaceCounter; // Spec 025 (P0-3B): 2 x 4 B [0]=atomic, [1]=latched count
+	TRefCountPtr<FRDGPooledBuffer>    PersistentHwVoxelAccum;       // Spec 025 (P0-3A): self-cleared 32-brick HW voxel accum (0 ClearBuffer!)
 
 	// Per-view heap-stable temporal history (prevents TMap rehash or mid-graph resets from invalidating queued RDG extraction addresses!)
 	TMap<const void*, TSharedPtr<FBrickGIViewHistory>> ViewHistories;
@@ -168,6 +172,8 @@ struct FBrickGIGPUPool
 		ZeroUintBuffer.SafeRelease();
 		PersistentTraceIndirectArgs.SafeRelease();
 		PersistentNeuralTraceCounter.SafeRelease();
+		PersistentLightingFaceCounter.SafeRelease();
+		PersistentHwVoxelAccum.SafeRelease();
 		ReleaseAllHistories(0);
 		for (TSharedPtr<FBrickGIViewHistory>& Hist : RetiredGraphHistories)
 		{

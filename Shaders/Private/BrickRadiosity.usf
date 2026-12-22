@@ -59,6 +59,9 @@ float3 WorldOriginCm;
 float  VoxelSizeCm;
 float3 FaceWorldOriginCm;
 float  FaceVoxelSizeCm;
+float3 NearFaceWorldOriginCm;
+float  NearFaceVoxelSizeCm;
+uint   NearBrickStartIndex;
 float3 SkyAmbientColor;
 float  SkyIntensity;
 uint   NumLightingBricks;
@@ -88,7 +91,7 @@ void BrickRadiosityCS(
 	uint3 GroupId : SV_GroupID,
 	uint3 GroupThreadId : SV_GroupThreadID)
 {
-	uint TotalFaces = min(LightingFaceCounterSRV[0], MaxLightingFaces);
+	uint TotalFaces = min(LightingFaceCounterSRV[1], MaxLightingFaces);
 	uint fy         = GroupThreadId.y;
 	uint Idx        = GroupId.x * 8u + fy;
 	uint Lane       = GroupThreadId.x;
@@ -300,7 +303,7 @@ void BrickRadiosityCS(
 [numthreads(64, 1, 1)]
 void BrickRadiosityScatterCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 {
-	uint TotalFaces = min(LightingFaceCounterSRV[0], MaxLightingFaces);
+	uint TotalFaces = min(LightingFaceCounterSRV[1], MaxLightingFaces);
 	uint Idx = DispatchThreadId.x;
 	if (Idx >= TotalFaces)
 	{
@@ -330,7 +333,7 @@ void BrickUnifiedLightingCS(
 	uint3 GroupId : SV_GroupID,
 	uint3 GroupThreadId : SV_GroupThreadID)
 {
-	uint TotalFaces = min(LightingFaceCounterSRV[0], MaxLightingFaces);
+	uint TotalFaces = min(LightingFaceCounterSRV[1], MaxLightingFaces);
 	uint fy         = GroupThreadId.y;
 	uint Idx        = GroupId.x * 8u + fy;
 	uint Lane       = GroupThreadId.x;
@@ -358,16 +361,19 @@ void BrickUnifiedLightingCS(
 			uint3 LocalVoxel = UnpackLightingFaceLocalVoxel(Item);
 			uint3 BrickCoord = UnpackLightingFaceBrickCoord(Item);
 			uint  BrickIdx   = UnpackLightingFaceBrickIndex(Item);
+			bool  bIsNearFace = (BrickIdx >= NearBrickStartIndex);
+			float3 CurFaceOrigin = bIsNearFace ? NearFaceWorldOriginCm : FaceWorldOriginCm;
+			float  CurFaceVoxel  = bIsNearFace ? NearFaceVoxelSizeCm   : FaceVoxelSizeCm;
 
 			uint3  GlobalVoxel   = BrickCoord * BRICK_VOXEL_DIM + LocalVoxel;
-			float3 VoxelCenterCm = FaceWorldOriginCm + (float3(GlobalVoxel) + 0.5) * FaceVoxelSizeCm;
+			float3 VoxelCenterCm = CurFaceOrigin + (float3(GlobalVoxel) + 0.5) * CurFaceVoxel;
 			uint   PackedAlbedo  = BrickVisFacesAlbedo.Load(int3(Texel, 0));
 			bhalf3 Albedo        = UnpackAlbedoR5G6B5Half(PackedAlbedo);
 			float3 Normal        = float3(UnpackNormalOct16Half(BrickVisFacesNormal.Load(int3(Texel, 0))));
 			float3 Emissive      = ((PackedAlbedo >> 27u) != 0u) ? UnpackEmissiveRGBE16(PackedAlbedo) : float3(0.0, 0.0, 0.0);
 			bool   bSubsurface   = (EnableFoliageTranslucency != 0u) && IsVisFaceSubsurface(PackedAlbedo);
 			float3 FaceDir       = kFaceNormals[FaceIdx];
-			float3 RayOrigin     = VoxelCenterCm + FaceDir * (VoxelSizeCm * 0.62);
+			float3 RayOrigin     = VoxelCenterCm + FaceDir * (CurFaceVoxel * 0.62);
 
 			uint ClampedLights = min(NumLights, 64u);
 			uint ValidLo = (ClampedLights >= 32u) ? 0xFFFFFFFFu : ((ClampedLights > 0u) ? ((1u << ClampedLights) - 1u) : 0u);

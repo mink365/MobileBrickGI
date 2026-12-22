@@ -164,6 +164,9 @@ void BrickCompactLightingFacesCS(
 void BrickBuildIndirectArgsCS()
 {
 	uint TotalFaces = min(RWLightingFaceCounter[0], MaxLightingFaces);
+	// Spec 025 (P0-3B): Latch TotalFaces into slot [1] and reset live atomic counter [0] = 0 (eliminates ClearBuffer pass!)
+	RWLightingFaceCounter[1] = TotalFaces;
+	RWLightingFaceCounter[0] = 0u;
 	// Slot 0 (offset 0): 64 faces / ThreadGroup (BrickDirectLightingCS, BrickRadiosityScatterCS)
 	RWIndirectDispatchArgs[0] = (TotalFaces + 63u) >> 6u;
 	RWIndirectDispatchArgs[1] = 1u;
@@ -180,7 +183,7 @@ Buffer<uint> LightingFaceCounterSRV;
 [numthreads(64, 1, 1)]
 void BrickDirectLightingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 {
-	uint TotalFaces = min(LightingFaceCounterSRV[0], MaxLightingFaces);
+	uint TotalFaces = min(LightingFaceCounterSRV[1], MaxLightingFaces);
 	uint Idx = DispatchThreadId.x;
 	if (Idx >= TotalFaces)
 	{

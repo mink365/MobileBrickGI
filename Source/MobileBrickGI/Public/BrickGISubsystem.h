@@ -240,6 +240,59 @@ private:
 	uint64 LastFailedFarEvictFrame = 0;
 	FVector3f LastFailedFarEvictCamPos = FVector3f(FLT_MAX, FLT_MAX, FLT_MAX);
 
+	// Spec 023 + 024 (Pack 16/17): O(N) partial Top-K window counters + flat 4096-slot active Far metadata (0 TMap::Find & 0 TSet in Stage 4!)
+	int32 FarTopKRemaining = 0;
+	int32 NearTopKRemaining = 0;
+	struct FActiveFarSlotMeta
+	{
+		FIntVector3 Key = FIntVector3::ZeroValue;
+		uint64 LastLitFrame = 0;
+		uint32 AllocationGen = 0;
+		uint32 AtlasBiasPacked = 0;
+		uint16 PageCount = 0;
+		uint16 ActiveListIdx = 0xFFFFu;
+		uint8  bVoxelized = 0;
+		uint8  bDirty = 0;
+	};
+	TArray<FActiveFarSlotMeta> FarSlotMeta;
+	TArray<uint16> ActiveFarSlots;
+	void RegisterActiveFarSlot(const FIntVector3& Key, const FBrickRecord& Rec);
+	void UnregisterActiveFarSlot(const FBrickRecord& Rec);
+	void SyncActiveFarSlotState(const FBrickRecord& Rec);
+
+	// Spec 024 (Pack 17 P0-2): 32x32 XY spatial grid over TrackedPrimitives + cached LargeProxy table (O(1) brick overlap + fused BigProxyMask!)
+	static constexpr int32 PrimGridDim = 32;
+	struct FCachedPrimEntry
+	{
+		TWeakObjectPtr<UStaticMeshComponent> Comp;
+		const FBrickGIPrimitiveState* State = nullptr;
+		FBox WorldBounds;
+		int32 CachedMeshTris = 0;
+		int8  LargeProxyBit = -1;
+		uint8 bIsInstanced = 0;
+	};
+	struct FCachedLandscapeEntry
+	{
+		TWeakObjectPtr<UPrimitiveComponent> Comp;
+		const FBrickGILandscapeHeightCache* Cache = nullptr;
+		int8 LargeProxyBit = -1;
+	};
+	bool bPrimGridDirty = true;
+	FVector2D PrimGridMinXY = FVector2D::ZeroVector;
+	FVector2D PrimGridInvCellXY = FVector2D(1.0, 1.0);
+	TArray<FCachedPrimEntry> CachedPrimEntries;
+	TArray<FCachedLandscapeEntry> CachedLandscapeEntries;
+	TArray<uint32> CachedLargeProxyPrimIds;
+	TArray<int32> PrimGridCellHeads;
+	TArray<int32> PrimGridCellIndices;
+	TArray<uint32> PrimVisitGen;
+	uint32 CurrentPrimQueryGen = 0u;
+	void RebuildPrimitiveSpatialGrid();
+	void ForEachPrimitiveInBox(const FBox& QueryBox, TFunctionRef<void(const FCachedPrimEntry&)> Callback);
+	bool QueryBrickGeometryAndBigMask(const FBox& QueryBox, float PadZCm, bool bNeedTriEstimate, int32& OutEstTris, uint64& OutBigMask);
+	// Spec 025 (P0-2): Persistent reusable dirty-brick set (0 heap allocations on 59/60 steady-state frames!)
+	TSet<FIntVector3> ReusableDirtyBrickSet;
+
 	mutable FCriticalSection UploadLock;
 	TSharedPtr<FBrickGIFrameUpload> LatestUpload;
 };

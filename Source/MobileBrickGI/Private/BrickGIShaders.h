@@ -45,7 +45,7 @@ public:
 	SHADER_USE_PARAMETER_STRUCT(FBrickVoxelResolveCS, FGlobalShader);
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
-		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint32>, TempVoxelAccumSRV)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint32>, RWTempVoxelAccum)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FTempVoxelFace>, RWTempBrickFaces)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FUintVector2>, RWTempBrickSolidMask)
 		SHADER_PARAMETER(uint32, NumDispatchBricks)
@@ -92,9 +92,13 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint32>, RWBrickBitMask)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint2>, RWBrickVoxelBitMask)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWByteAddressBuffer, RWBrickGroupBitMask)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint32>, RWNearBrickTexture)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWByteAddressBuffer, RWNearBrickGroupBitMask)
 		SHADER_PARAMETER(uint32, NumDispatchBricks)
 		SHADER_PARAMETER(uint32, WriteLegacyMasks)
 		SHADER_PARAMETER(uint32, GroupShiftXY)
+		SHADER_PARAMETER(uint32, NearBrickStartIndex)
+		SHADER_PARAMETER(uint32, NearGroupShiftXY)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -121,6 +125,7 @@ public:
 		SHADER_PARAMETER(uint32, NumDispatchBricks)
 		SHADER_PARAMETER(uint32, WriteLegacyMasks)
 		SHADER_PARAMETER(uint32, HasTempSolidMask)
+		SHADER_PARAMETER(uint32, FuseFixHoles)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return true; }
@@ -381,6 +386,9 @@ public:
 		SHADER_PARAMETER(float, VoxelSizeCm)
 		SHADER_PARAMETER(FVector3f, FaceWorldOriginCm)
 		SHADER_PARAMETER(float, FaceVoxelSizeCm)
+		SHADER_PARAMETER(FVector3f, NearFaceWorldOriginCm)
+		SHADER_PARAMETER(float, NearFaceVoxelSizeCm)
+		SHADER_PARAMETER(uint32, NearBrickStartIndex)
 		SHADER_PARAMETER(FVector3f, SkyAmbientColor)
 		SHADER_PARAMETER(float, SkyIntensity)
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)

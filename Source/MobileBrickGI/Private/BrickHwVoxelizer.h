@@ -25,4 +25,8 @@ void AddBrickHwVoxelizationPass(
 	bool bSkipEmptyWrites,
 	TArray<FIntVector3>* OutFallbackGlobalBricks = nullptr,
 	const TArray<uint32>* LargeProxyPrimIds = nullptr,
-	const TArray<uint64>* BrickBigProxyMasks = nullptr);
+	const TArray<uint64>* BrickBigProxyMasks = nullptr,
+	uint32 NearBrickStartIndex = UINT32_MAX,
+	const FVector3f& NearWorldOriginCm = FVector3f::ZeroVector,
+	float NearVoxelSizeCm = 0.0f,
+	FRDGBufferRef PersistentHwVoxelAccumBuf = nullptr);

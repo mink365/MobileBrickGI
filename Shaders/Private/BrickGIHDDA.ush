@@ -274,10 +274,12 @@ FBrickGIHit TraceBrickHDDA(
 		RayDir.z >= 0.0 ? 1u : 0u);
 
 	// Packed register cache: CachedSubKey (1 uint: 8+8+6 bits) + CachedAtlasPacked (1 uint: 6+6 bits) + CachedSubMask (uint2)
-	// = only 4 VGPRs (down from 8 VGPRs!), with hit face resolution hoisted cleanly outside the loop!
+	// + Spec 024 (P1-2): CachedGroupKey + CachedGroupMask eliminates ~70% of redundant ByteAddressBuffer::Load2 calls inside active BrickGroups!
 	uint  CachedSubKey      = 0xFFFFFFFFu;
 	uint  CachedAtlasPacked = INVALID_ATLAS_BIAS;
 	uint2 CachedSubMask     = uint2(0u, 0u);
+	uint  CachedGroupKey    = 0xFFFFFFFFu;
+	uint2 CachedGroupMask   = uint2(0u, 0u);
 	bool  bHitVoxel         = false;
 	uint3 HitVoxelU         = uint3(0u, 0u, 0u);
 
@@ -307,9 +309,16 @@ FBrickGIHit TraceBrickHDDA(
 
 			if (!bHaveBrick)
 			{
-				// Level 2: BrickGroup (32 voxels = 16m, Shift = 5, single 64-bit ByteAddressBuffer::Load2)
+				// Level 2: BrickGroup (32 voxels = 16m, Shift = 5, register-cached 64-bit ByteAddressBuffer::Load2)
 				uint3 GroupCoord = VoxelU >> 5u;
-				uint2 GroupMask  = LoadBrickGroupMask(BrickGroupBitMaskBuf, GroupCoord);
+				uint  GroupKey   = GroupCoord.x | (GroupCoord.y << 8u) | (GroupCoord.z << 16u);
+				uint2 GroupMask  = CachedGroupMask;
+				if (GroupKey != CachedGroupKey)
+				{
+					GroupMask       = LoadBrickGroupMask(BrickGroupBitMaskBuf, GroupCoord);
+					CachedGroupKey  = GroupKey;
+					CachedGroupMask = GroupMask;
+				}
 				if (!AnyBit64(GroupMask))
 				{
 					StepShift = 5u;

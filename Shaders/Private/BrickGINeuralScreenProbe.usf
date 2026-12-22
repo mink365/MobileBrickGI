@@ -843,7 +843,15 @@ void TraceNeuralScreenProbesCS(
 		float3 RayRadiance = float3(0.0, 0.0, 0.0);
 		bool   bScreenHit  = false;
 
-		if (HasScreenTrace != 0u)
+		// Spec 023 (Pack 16): Distant horizon probes well outside the GI MapBox skip ScreenTrace + HDDA directly
+		float3 FarMapExtent = float3(float(WORLD_BRICKS_XY * BRICK_VOXEL_DIM), float(WORLD_BRICKS_XY * BRICK_VOXEL_DIM), float(WORLD_BRICKS_Z * BRICK_VOXEL_DIM)) * VoxelSizeCm;
+		bool bOutsideFarBox = any(WorldPos < WorldOriginCm - 1600.0) || any(WorldPos > WorldOriginCm + FarMapExtent + 1600.0);
+		if (bOutsideFarBox)
+		{
+			RayRadiance = BrickGISkyRadiance(RayDir, SkyAmbientColor) * SkyIntensity;
+			bScreenHit = true;
+		}
+		else if (HasScreenTrace != 0u)
 		{
 			float  InvPreExp     = rcp(max(PreExposure, 1e-4));
 			float  RayJitter     = frac(SpatialShift.x + TempShift.y + float(RayIdx) * 0.61803399);
@@ -1478,6 +1486,7 @@ groupshared bhalf3 GsIntCurGI[8][8];
 groupshared int    GsTileMinQ[3];
 groupshared int    GsTileMaxQ[3];
 groupshared uint   GsTileCapCount;
+groupshared uint   GsTileHasSurface;
 groupshared uint   GsTileCapIndices[16];
 
 // Spec 021/022 (Pack 14/15): Tile-culled analytical cone-capsule indirect shadowing for up to 64 nearby NPCs.
@@ -1539,6 +1548,14 @@ void IntegrateNeuralScreenProbesCS(
 	uint3 GroupThreadId : SV_GroupThreadID,
 	uint  GroupIndex : SV_GroupIndex)
 {
+	uint2 GIPx          = DispatchThreadId.xy;
+	bool  bInBounds     = all(GIPx < GIMapSize);
+	uint2 ViewSize      = uint2(ViewRectMinSize.zw);
+	uint2 LocalFullPx   = min(GIPx << HalfResShift, ViewSize - 1u);
+	uint2 PixelPos      = uint2(ViewRectMinSize.xy) + LocalFullPx;
+	float DeviceZ       = bInBounds ? SceneDepthTex.Load(int3(PixelPos, 0)).r : 0.0;
+	bool  bValidSurface = bInBounds && (DeviceZ > 1e-6);
+
 	int2 GroupCenterProbe = int2(GroupId.xy >> (1u - HalfResShift));
 	if (GroupIndex == 0u)
 	{
@@ -1548,10 +1565,19 @@ void IntegrateNeuralScreenProbesCS(
 		GsTileMinQ[0] = 2147483647; GsTileMinQ[1] = 2147483647; GsTileMinQ[2] = 2147483647;
 		GsTileMaxQ[0] = -2147483647; GsTileMaxQ[1] = -2147483647; GsTileMaxQ[2] = -2147483647;
 		GsTileCapCount = 0u;
+		GsTileHasSurface = 0u;
 	}
+	GroupMemoryBarrierWithGroupSync();
+
+	// Spec 024 (P1-2): 100%-sky-tile fast skip (uniform-flow safe for FXC PCD3D_ES3_1).
+	if (bValidSurface)
+	{
+		InterlockedOr(GsTileHasSurface, 1u);
+	}
+	GroupMemoryBarrierWithGroupSync();
 
 	// First 9 threads cooperatively preload & unpack the exact 3x3 probe neighborhood!
-	if (GroupIndex < 9u)
+	if (GsTileHasSurface != 0u && GroupIndex < 9u)
 	{
 		uint ly = (GroupIndex >= 6u) ? 2u : ((GroupIndex >= 3u) ? 1u : 0u);
 		uint lx = GroupIndex - ly * 3u;
@@ -1588,14 +1614,6 @@ void IntegrateNeuralScreenProbesCS(
 		}
 	}
 	GroupMemoryBarrierWithGroupSync();
-
-	uint2 GIPx          = DispatchThreadId.xy;
-	bool  bInBounds     = all(GIPx < GIMapSize);
-	uint2 ViewSize      = uint2(ViewRectMinSize.zw);
-	uint2 LocalFullPx   = min(GIPx << HalfResShift, ViewSize - 1u);
-	uint2 PixelPos      = uint2(ViewRectMinSize.xy) + LocalFullPx;
-	float DeviceZ       = bInBounds ? SceneDepthTex.Load(int3(PixelPos, 0)).r : 0.0;
-	bool  bValidSurface = bInBounds && (DeviceZ > 1e-6);
 
 	bhalf3 CurGI          = bhalf3(0.0, 0.0, 0.0);
 	bhalf3 CurSpec        = bhalf3(0.0, 0.0, 0.0);
@@ -1745,8 +1763,8 @@ void IntegrateNeuralScreenProbesCS(
 				ClipToCamRelWorld, ViewRectMinSize, PixelToNDCScaleBias, FrameIndex,
 				ShortRangeAORadius, ShortRangeAOIntensity, ShortAO, EvalNormH);
 #endif
-			// Spec 021 (Pack 14): Analytical NPC/character capsule indirect soft shadowing along BentNormal
-			bhalf  CapsuleOcc   = ComputeBrickGICapsuleIndirectOcclusion(RelPos, float3(EvalNormH), CapsuleShadowStrength);
+			// Spec 021 + 024: Skip capsule occlusion completely when tile has 0 overlapping capsules
+			bhalf  CapsuleOcc   = (GsTileCapCount > 0u) ? ComputeBrickGICapsuleIndirectOcclusion(RelPos, float3(EvalNormH), CapsuleShadowStrength) : bhalf(1.0);
 			bhalf  CombinedAO   = ShortAO * CapsuleOcc;
 			// Exact Model C 17D Neural Diffuse (evaluated once per probe in Pass 3) + 1st-order directional Bent Normal modulation
 			// + Spec 018 Multi-Bounce Colored AO!
@@ -1849,9 +1867,8 @@ void IntegrateNeuralScreenProbesCS(
 		return;
 	}
 
-	// Branchless 3x3 LDS variance-clamped temporal denoise with Neural Probe TempDelta reactivity!
-	float2 PostNDC  = NeuralPixelPosToNDCFast(PixelPos);
-	float4 PrevClip = mul(float4(PostNDC, DeviceZ, 1.0), ClipToPrevClip);
+	// Branchless 3x3 LDS variance-clamped temporal denoise with Neural Probe TempDelta reactivity (reuses NDC!)
+	float4 PrevClip = mul(float4(NDC, DeviceZ, 1.0), ClipToPrevClip);
 	bhalf3 FinalGI  = CurGI;
 
 	if (PrevClip.w > 1e-4)

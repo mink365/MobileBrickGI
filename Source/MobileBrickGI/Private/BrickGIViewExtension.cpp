@@ -571,7 +571,9 @@ FBrickGIPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextures(FRDGBuilder& 
 		GPUPool.BrickVisFacesLighting.IsValid() &&
 		GPUPool.ZeroUintBuffer.IsValid() &&
 		GPUPool.PersistentTraceIndirectArgs.IsValid() &&
-		GPUPool.PersistentNeuralTraceCounter.IsValid();
+		GPUPool.PersistentNeuralTraceCounter.IsValid() &&
+		GPUPool.PersistentLightingFaceCounter.IsValid() &&
+		GPUPool.PersistentHwVoxelAccum.IsValid();
 
 	if (bHasValidPool && !bForceClear)
 	{
@@ -590,6 +592,8 @@ FBrickGIPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextures(FRDGBuilder& 
 		Out.ZeroUintBuffer              = GraphBuilder.RegisterExternalBuffer(GPUPool.ZeroUintBuffer,         TEXT("BrickGI.ZeroUintBuffer"));
 		Out.PersistentTraceIndirectArgs  = GraphBuilder.RegisterExternalBuffer(GPUPool.PersistentTraceIndirectArgs, TEXT("BrickGI.PersistentTraceIndirectArgs"));
 		Out.PersistentNeuralTraceCounter = GraphBuilder.RegisterExternalBuffer(GPUPool.PersistentNeuralTraceCounter, TEXT("BrickGI.PersistentNeuralTraceCounter"));
+		Out.PersistentLightingFaceCounter = GraphBuilder.RegisterExternalBuffer(GPUPool.PersistentLightingFaceCounter, TEXT("BrickGI.PersistentLightingFaceCounter"));
+		Out.PersistentHwVoxelAccum        = GraphBuilder.RegisterExternalBuffer(GPUPool.PersistentHwVoxelAccum, TEXT("BrickGI.PersistentHwVoxelAccum"));
 		GraphState.PoolTex = Out;
 		return Out;
 	}
@@ -675,6 +679,10 @@ FBrickGIPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextures(FRDGBuilder& 
 	// Preserve the Pack 6 offsets: base traces, mirror tiles, then Pack 7 N16 promotions.
 	Out.PersistentTraceIndirectArgs  = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateIndirectDesc<FRHIDispatchIndirectParameters>(3), TEXT("BrickGI.PersistentTraceIndirectArgs"));
 	Out.PersistentNeuralTraceCounter = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 2), TEXT("BrickGI.PersistentNeuralTraceCounter"));
+	// Spec 025 (P0-3A & P0-3B): Self-cleared persistent buffers eliminate per-frame ClearBuffer passes & RDG size churn!
+	Out.PersistentLightingFaceCounter = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 2), TEXT("BrickGI.PersistentLightingFaceCounter"));
+	constexpr uint32 PersistentHwAccumBricks = 32u;
+	Out.PersistentHwVoxelAccum = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), PersistentHwAccumBricks * 512u * 6u * 7u), TEXT("BrickGI.PersistentHwVoxelAccum"));
 
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.BrickGroupBitMask), 0u);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.BrickTexture),      uint32(BrickGIConstants::InvalidAtlasBias));
@@ -691,6 +699,8 @@ FBrickGIPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextures(FRDGBuilder& 
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.ZeroUintBuffer, PF_R32_UINT), 0u);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.PersistentTraceIndirectArgs, PF_R32_UINT), 0u);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.PersistentNeuralTraceCounter, PF_R32_UINT), 0u);
+	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.PersistentLightingFaceCounter, PF_R32_UINT), 0u);
+	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.PersistentHwVoxelAccum, PF_R32_UINT), 0u);
 
 	GraphBuilder.QueueBufferExtraction(Out.BrickGroupBitMask,           &GPUPool.BrickGroupBitMask);
 	GraphBuilder.QueueTextureExtraction(Out.BrickTexture,               &GPUPool.BrickTexture);
@@ -707,6 +717,8 @@ FBrickGIPoolRDGTextures FBrickGIViewExtension::AcquirePoolTextures(FRDGBuilder& 
 	GraphBuilder.QueueBufferExtraction(Out.ZeroUintBuffer,              &GPUPool.ZeroUintBuffer);
 	GraphBuilder.QueueBufferExtraction(Out.PersistentTraceIndirectArgs,  &GPUPool.PersistentTraceIndirectArgs);
 	GraphBuilder.QueueBufferExtraction(Out.PersistentNeuralTraceCounter, &GPUPool.PersistentNeuralTraceCounter);
+	GraphBuilder.QueueBufferExtraction(Out.PersistentLightingFaceCounter, &GPUPool.PersistentLightingFaceCounter);
+	GraphBuilder.QueueBufferExtraction(Out.PersistentHwVoxelAccum,       &GPUPool.PersistentHwVoxelAccum);
 
 	GPUPool.MemoryStats.BrickGroupBitMaskBytes = GroupMaskBytes;
 	GPUPool.MemoryStats.BrickTextureBytes      = CalcTexBytes(BrickTexDesc);
@@ -879,6 +891,8 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	FRDGBufferRef  ZeroUintBuffer              = PoolTex.ZeroUintBuffer;
 	FRDGBufferRef  PersistentTraceIndirectArgs  = PoolTex.PersistentTraceIndirectArgs;
 	FRDGBufferRef  PersistentNeuralTraceCounter = PoolTex.PersistentNeuralTraceCounter;
+	FRDGBufferRef  PersistentLightingFaceCounter = PoolTex.PersistentLightingFaceCounter;
+	FRDGBufferRef  PersistentHwVoxelAccum        = PoolTex.PersistentHwVoxelAccum;
 
 	const FVector3f SkyCol(Upload->SkyAmbientColor.R, Upload->SkyAmbientColor.G, Upload->SkyAmbientColor.B);
 	const float SkyIntensity = CVarBrickGISkyIntensity.GetValueOnRenderThread();
@@ -893,8 +907,8 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	// ========================================================================
 	TArray<FBrickGIDispatchBrickGPU> NewlyVoxelizedForLighting;
 	uint64 LastCoordInvalidatingFrame = 0;
-	// Pack 10 P1: Track latest clear/voxelize frame per AtlasSlot and BrickCoord so queued lighting uploads
-	// can never dispatch a stale BrickCoord or reused AtlasBiasPacked slot!
+	// Pack 10 P1 + Spec 025 (P0-2): Only allocate/populate cross-frame stale-slot TMaps when >1 upload is queued (0 allocs on 1:1 steady-state!)
+	const bool bNeedCrossFrameStaleMaps = (QueuedMutations.Num() > 1 || QueuedLighting.Num() > 1);
 	TMap<uint32, uint64> LastSlotMutatedFrame;
 	TMap<FIntVector3, uint64> LastCoordMutatedFrame;
 	for (const TSharedPtr<FBrickGIFrameUpload>& Mut : QueuedMutations)
@@ -907,19 +921,22 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 		{
 			LastCoordInvalidatingFrame = FMath::Max(LastCoordInvalidatingFrame, Mut->FrameIndex);
 		}
-		for (const FBrickGIClearBrickGPU& Clr : Mut->BricksToClear)
+		if (bNeedCrossFrameStaleMaps)
 		{
-			uint64& SlotF = LastSlotMutatedFrame.FindOrAdd(Clr.AtlasBiasPacked, 0u);
-			SlotF = FMath::Max(SlotF, Mut->FrameIndex);
-			uint64& CoordF = LastCoordMutatedFrame.FindOrAdd(Clr.BrickCoord, 0u);
-			CoordF = FMath::Max(CoordF, Mut->FrameIndex);
-		}
-		for (const FBrickGIDispatchBrickGPU& Vox : Mut->BricksToVoxelize)
-		{
-			uint64& SlotF = LastSlotMutatedFrame.FindOrAdd(Vox.AtlasBiasPacked, 0u);
-			SlotF = FMath::Max(SlotF, Mut->FrameIndex);
-			uint64& CoordF = LastCoordMutatedFrame.FindOrAdd(Vox.BrickCoord, 0u);
-			CoordF = FMath::Max(CoordF, Mut->FrameIndex);
+			for (const FBrickGIClearBrickGPU& Clr : Mut->BricksToClear)
+			{
+				uint64& SlotF = LastSlotMutatedFrame.FindOrAdd(Clr.AtlasBiasPacked, 0u);
+				SlotF = FMath::Max(SlotF, Mut->FrameIndex);
+				uint64& CoordF = LastCoordMutatedFrame.FindOrAdd(Clr.BrickCoord, 0u);
+				CoordF = FMath::Max(CoordF, Mut->FrameIndex);
+			}
+			for (const FBrickGIDispatchBrickGPU& Vox : Mut->BricksToVoxelize)
+			{
+				uint64& SlotF = LastSlotMutatedFrame.FindOrAdd(Vox.AtlasBiasPacked, 0u);
+				SlotF = FMath::Max(SlotF, Mut->FrameIndex);
+				uint64& CoordF = LastCoordMutatedFrame.FindOrAdd(Vox.BrickCoord, 0u);
+				CoordF = FMath::Max(CoordF, Mut->FrameIndex);
+			}
 		}
 
 		// 1A. Brick Reprojection when camera exceeds MapBox (SIGGRAPH 2024 p.24)
@@ -982,34 +999,113 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 
 		// 1C. Incremental Voxelization (Spec 006 3-Axis HW Raster OR Compute Triangle-AABB) + FixHoles + VisFaceCompact
 		const FScene* RenderScene = (ViewInfo.Family && ViewInfo.Family->Scene) ? ViewInfo.Family->Scene->GetRenderScene() : nullptr;
+		// Spec 019 + 023: Reproject Near clipmap BEFORE unified Far+Near HwVoxelize so both cascades write freshly reprojected tables in ONE pass!
+		if (Mut->bHasNearCascade && bNeedNearCascade && Mut->NearReprojection.bNeedsReprojection)
+		{
+			RDG_EVENT_SCOPE(GraphBuilder, "BrickGI.NearCascadeReproject");
+			FRDGTextureRef TmpNearTex = GraphBuilder.CreateTexture(NearBrickTexture->Desc, TEXT("BrickGI.TmpNearBrickTexture"));
+			FRDGBufferRef TmpNearMask = GraphBuilder.CreateBuffer(NearBrickGroupBitMask->Desc, TEXT("BrickGI.TmpNearGroupMask"));
+			{
+				auto* Params = GraphBuilder.AllocParameters<FBrickReprojectTextureCS::FParameters>();
+				Params->SrcBrickTexture = NearBrickTexture;
+				Params->DstBrickTexture = GraphBuilder.CreateUAV(TmpNearTex);
+				Params->BrickShift = Mut->NearReprojection.BrickShift;
+				Params->GridBricksDim = FUintVector3(BrickGIConstants::NearBricksXY, BrickGIConstants::NearBricksXY, BrickGIConstants::NearBricksZ);
+				TShaderMapRef<FBrickReprojectTextureCS> CS(ShaderMap);
+				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("ReprojectNearBrickTexture"), CS, Params,
+					FIntVector(BrickGIConstants::NearBricksXY / 4, BrickGIConstants::NearBricksXY / 4, BrickGIConstants::NearBricksZ / 4));
+			}
+			{
+				auto* Params = GraphBuilder.AllocParameters<FBrickReprojectGroupMaskCS::FParameters>();
+				Params->SrcBrickGroupBitMask = GraphBuilder.CreateSRV(NearBrickGroupBitMask);
+				Params->DstBrickGroupBitMask = GraphBuilder.CreateUAV(TmpNearMask);
+				Params->BrickShift = Mut->NearReprojection.BrickShift;
+				Params->GridGroupsDim = FUintVector3(BrickGIConstants::NearGroupsXY, BrickGIConstants::NearGroupsXY, BrickGIConstants::NearGroupsZ);
+				Params->GroupShiftXY = 3u;
+				TShaderMapRef<FBrickReprojectGroupMaskCS> CS(ShaderMap);
+				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("ReprojectNearGroupBitMask"), CS, Params,
+					FIntVector(BrickGIConstants::NearGroupsXY / 4, BrickGIConstants::NearGroupsXY / 4, BrickGIConstants::NearGroupsZ / 4));
+			}
+			AddCopyTexturePass(GraphBuilder, TmpNearTex, NearBrickTexture);
+			AddCopyBufferPass(GraphBuilder, NearBrickGroupBitMask, TmpNearMask);
+		}
+
+		// Spec 023 (Pack 16): Unified Far + Near Dual-Cascade HwVoxelize + Fused FixHoles-in-VisFaceCompact!
+		// Eliminates all 7 separate NearCascadeVoxelize passes, TempFacesB buffer, FixHoles pass, and 2nd RT Scene->Primitives scan.
 		const bool bRunHwVox = Mut->bHwVoxelize && (RenderScene != nullptr);
-		if (!Mut->BricksToVoxelize.IsEmpty() && !Mut->BrickPageTable.IsEmpty() && (bRunHwVox || !Mut->VoxelizerTriangles.IsEmpty()))
+		const bool bHasFarVox = !Mut->BricksToVoxelize.IsEmpty() && !Mut->BrickPageTable.IsEmpty() && (bRunHwVox || !Mut->VoxelizerTriangles.IsEmpty());
+		const bool bHasNearVox = bRunHwVox && Mut->bHasNearCascade && bNeedNearCascade && !Mut->NearBricksToVoxelize.IsEmpty() && !Mut->NearBrickPageTable.IsEmpty();
+		if (bHasFarVox || bHasNearVox)
 		{
 			RDG_EVENT_SCOPE(GraphBuilder, "BrickGI.VoxelizeAndCompact");
 
-			const uint32 NumBricks = uint32(Mut->BricksToVoxelize.Num());
+			const uint32 NumFarBricks = bHasFarVox ? uint32(Mut->BricksToVoxelize.Num()) : 0u;
+			const uint32 NumNearBricks = bHasNearVox ? uint32(Mut->NearBricksToVoxelize.Num()) : 0u;
+			const uint32 NumBricks = NumFarBricks + NumNearBricks;
+			const uint32 NearBrickStartIdx = bHasNearVox ? NumFarBricks : UINT32_MAX;
+
+			TArray<FBrickGIDispatchBrickGPU> CombinedVoxBricks;
+			TArray<uint32> CombinedVoxPageTable;
+			TArray<uint64> CombinedVoxBigMasks;
+			const TArray<FBrickGIDispatchBrickGPU>* VoxBricksPtr = nullptr;
+			const TArray<uint32>* VoxPageTablePtr = nullptr;
+			const TArray<uint64>* VoxBigMasksPtr = nullptr;
+			if (bHasFarVox && !bHasNearVox)
+			{
+				VoxBricksPtr = &Mut->BricksToVoxelize;
+				VoxPageTablePtr = &Mut->BrickPageTable;
+				VoxBigMasksPtr = &Mut->FarBrickBigProxyMasks;
+			}
+			else if (!bHasFarVox && bHasNearVox)
+			{
+				VoxBricksPtr = &Mut->NearBricksToVoxelize;
+				VoxPageTablePtr = &Mut->NearBrickPageTable;
+				VoxBigMasksPtr = &Mut->NearBrickBigProxyMasks;
+			}
+			else
+			{
+				CombinedVoxBricks.Reserve(int32(NumBricks));
+				CombinedVoxBricks.Append(Mut->BricksToVoxelize);
+				const uint32 FarPageOffset = uint32(Mut->BrickPageTable.Num());
+				for (FBrickGIDispatchBrickGPU NearCmd : Mut->NearBricksToVoxelize)
+				{
+					NearCmd.PageTableStart += FarPageOffset;
+					CombinedVoxBricks.Add(NearCmd);
+				}
+				CombinedVoxPageTable.Reserve(Mut->BrickPageTable.Num() + Mut->NearBrickPageTable.Num());
+				CombinedVoxPageTable.Append(Mut->BrickPageTable);
+				CombinedVoxPageTable.Append(Mut->NearBrickPageTable);
+				if (Mut->FarBrickBigProxyMasks.Num() == int32(NumFarBricks) && Mut->NearBrickBigProxyMasks.Num() == int32(NumNearBricks))
+				{
+					CombinedVoxBigMasks.Reserve(int32(NumBricks));
+					CombinedVoxBigMasks.Append(Mut->FarBrickBigProxyMasks);
+					CombinedVoxBigMasks.Append(Mut->NearBrickBigProxyMasks);
+				}
+				VoxBricksPtr = &CombinedVoxBricks;
+				VoxPageTablePtr = &CombinedVoxPageTable;
+				VoxBigMasksPtr = &CombinedVoxBigMasks;
+			}
+
 			const uint32 TotalTempFaces = NumBricks * 512u * 6u;
 
 			FRDGBufferRef DispatchBuf = CreateStructuredBuffer(
 				GraphBuilder, TEXT("BrickGI.DispatchBricks"),
 				sizeof(FBrickGIDispatchBrickGPU), NumBricks,
-				Mut->BricksToVoxelize.GetData(), NumBricks * sizeof(FBrickGIDispatchBrickGPU));
+				VoxBricksPtr->GetData(), NumBricks * sizeof(FBrickGIDispatchBrickGPU));
 
 			FRDGBufferRef PageTableBuf = CreateStructuredBuffer(
 				GraphBuilder, TEXT("BrickGI.BrickPageTable"),
-				sizeof(uint32), Mut->BrickPageTable.Num(),
-				Mut->BrickPageTable.GetData(), Mut->BrickPageTable.Num() * sizeof(uint32));
+				sizeof(uint32), VoxPageTablePtr->Num(),
+				VoxPageTablePtr->GetData(), VoxPageTablePtr->Num() * sizeof(uint32));
 
-			// Pack 4: Compact 8-byte FTempVoxelFace (6x smaller than 48B float4x3 -> -83% dynamic voxelization DRAM!)
+			// Pack 4 + Spec 023: Only TempFacesA needed when fusing FixHoles into VisFaceCompact (-50% temp voxel DRAM & zero FixHoles pass!)
 			FRDGBufferRef TempFacesA = GraphBuilder.CreateBuffer(
 				FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector2), TotalTempFaces), TEXT("BrickGI.TempFacesA"));
-			FRDGBufferRef TempFacesB = GraphBuilder.CreateBuffer(
-				FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector2), TotalTempFaces), TEXT("BrickGI.TempFacesB"));
 			FRDGBufferRef PageCursorBuf = GraphBuilder.CreateBuffer(
 				FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), NumBricks), TEXT("BrickGI.PageCursor"));
 
-			// Pack 6 P0-4: Per-subblock 64-bit TempBrickSolidMask (64 B/brick) lets Resolve/FixHoles/VisFaceCompact skip ~85-90% empty voxels!
 			const bool bUseTempSolidMask = bRunHwVox && !bNeedLegacyHDDA;
+			const bool bFuseFixHoles = bUseTempSolidMask;
 			FRDGBufferRef TempBrickSolidMaskBuf = nullptr;
 			if (bRunHwVox)
 			{
@@ -1021,15 +1117,19 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 					GraphBuilder,
 					RenderScene,
 					ViewInfo,
-					Mut->BricksToVoxelize,
+					*VoxBricksPtr,
 					Mut->WorldOriginCm,
 					Mut->VoxelSizeCm,
 					TempFacesA,
 					TempBrickSolidMaskBuf,
 					bUseTempSolidMask,
-					&FallbackGlobalBricks,
+					bHasFarVox ? &FallbackGlobalBricks : nullptr,
 					&Mut->LargeProxyPrimIds,
-					&Mut->FarBrickBigProxyMasks);
+					VoxBigMasksPtr,
+					NearBrickStartIdx,
+					Mut->NearWorldOriginCm,
+					Mut->NearVoxelSizeCm,
+					PersistentHwVoxelAccum);
 				if (ViewWorld && !FallbackGlobalBricks.IsEmpty())
 				{
 					FScopeLock Lock(&DataLock);
@@ -1064,8 +1164,12 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 					FIntVector(2, 2, int32(NumBricks * 2u)));
 			}
 
-			// FixHoles + eliminate interior occluded faces (including cross-brick boundary seams!)
+			// Legacy standalone FixHoles only when CPU triangle voxelizer or legacy HDDAOpt=0 is active
+			FRDGBufferRef CompactInputFaces = TempFacesA;
+			if (!bFuseFixHoles)
 			{
+				FRDGBufferRef TempFacesB = GraphBuilder.CreateBuffer(
+					FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector2), TotalTempFaces), TEXT("BrickGI.TempFacesB"));
 				auto* Params = GraphBuilder.AllocParameters<FBrickFixHolesCS::FParameters>();
 				Params->DispatchBricks = GraphBuilder.CreateSRV(DispatchBuf);
 				Params->TempBrickFacesIn = GraphBuilder.CreateSRV(TempFacesA);
@@ -1079,9 +1183,10 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				TShaderMapRef<FBrickFixHolesCS> CS(ShaderMap);
 				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("FixHoles"), CS, Params,
 					FIntVector(2, 2, int32(NumBricks * 2u)));
+				CompactInputFaces = TempFacesB;
 			}
 
-			// Prepare BrickTexture, per-brick PageTableTex & BitMasks (6 UAVs -> ES3.1 safe)
+			// Prepare Far + Near BrickTexture, per-brick PageTableTex & GroupBitMask in ONE pass (8 UAVs <= ES3.1 limit!)
 			{
 				auto* Params = GraphBuilder.AllocParameters<FBrickPrepareCompactCS::FParameters>();
 				Params->DispatchBricks = GraphBuilder.CreateSRV(DispatchBuf);
@@ -1092,19 +1197,23 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				Params->RWBrickBitMask = GraphBuilder.CreateUAV(BrickBitMask);
 				Params->RWBrickVoxelBitMask = GraphBuilder.CreateUAV(BrickVoxelBitMask);
 				Params->RWBrickGroupBitMask = GraphBuilder.CreateUAV(BrickGroupBitMask);
+				Params->RWNearBrickTexture = GraphBuilder.CreateUAV(NearBrickTexture);
+				Params->RWNearBrickGroupBitMask = GraphBuilder.CreateUAV(NearBrickGroupBitMask);
 				Params->NumDispatchBricks = NumBricks;
 				Params->WriteLegacyMasks = WriteLegacyMasks;
 				Params->GroupShiftXY = 5u;
+				Params->NearBrickStartIndex = NearBrickStartIdx;
+				Params->NearGroupShiftXY = 3u;
 				TShaderMapRef<FBrickPrepareCompactCS> CS(ShaderMap);
 				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("PrepareCompact"), CS, Params,
 					FIntVector(FMath::DivideAndRoundUp(int32(NumBricks), 64), 1, 1));
 			}
 
-			// VisFaceCompact into 8x8 pre-allocated pages + fused 64-bit Leaf VoxelBitMask (Pack 4: 7 UAVs <= 8 ES3.1 limit!)
+			// VisFaceCompact (+ fused FixHoles via 64B LDS TempBrickSolidMask) into 8x8 pages (7 UAVs <= 8 ES3.1 limit!)
 			{
 				auto* Params = GraphBuilder.AllocParameters<FBrickVisFaceCompactCS::FParameters>();
 				Params->DispatchBricks = GraphBuilder.CreateSRV(DispatchBuf);
-				Params->TempBrickFaces = GraphBuilder.CreateSRV(TempFacesB);
+				Params->TempBrickFaces = GraphBuilder.CreateSRV(CompactInputFaces);
 				Params->TempBrickSolidMask = GraphBuilder.CreateSRV(TempBrickSolidMaskBuf);
 				Params->BrickPageTable = GraphBuilder.CreateSRV(PageTableBuf);
 				Params->RWBrickPageCursor = GraphBuilder.CreateUAV(PageCursorBuf);
@@ -1117,14 +1226,17 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 				Params->NumDispatchBricks = NumBricks;
 				Params->WriteLegacyMasks = WriteLegacyMasks;
 				Params->HasTempSolidMask = bUseTempSolidMask ? 1u : 0u;
+				Params->FuseFixHoles = bFuseFixHoles ? 1u : 0u;
 				TShaderMapRef<FBrickVisFaceCompactCS> CS(ShaderMap);
 				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("VisFaceCompact"), CS, Params,
 					FIntVector(2, 2, int32(NumBricks * 2u)));
 			}
 
-			// Pack 6 P0-3: Enqueue non-blocking GPU readback of PageCursorBuf to reclaim unused tail VisFace pages!
-			if (ViewWorld && CVarBrickGIReclaimVisFacePages.GetValueOnRenderThread() != 0 &&
-				Mut->BricksToVoxelizeMeta.Num() == int32(NumBricks))
+			// Pack 6 + Spec 025 (P1-1): Throttle PageCursor GPU->CPU readback to every 4th frame while page pool < 75% of active MaxPagesCap
+			const int32 ActiveMaxPages = (PoolPreset == 1) ? (BrickGIConstants::MaxVisFacePages / 2) : BrickGIConstants::MaxVisFacePages;
+			const bool bNeedPageReclaimCopy = (Upload->TotalAllocatedPages >= (ActiveMaxPages * 3) / 4) || ((Upload->FrameIndex & 3ull) == 0ull);
+			if (bHasFarVox && bNeedPageReclaimCopy && ViewWorld && CVarBrickGIReclaimVisFacePages.GetValueOnRenderThread() != 0 &&
+				Mut->BricksToVoxelizeMeta.Num() == int32(NumFarBricks))
 			{
 				for (FPageCursorReadbackSlot& Slot : PageCursorReadbacks)
 				{
@@ -1137,7 +1249,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 						Slot.Meta = Mut->BricksToVoxelizeMeta;
 						Slot.World = ViewWorld;
 						Slot.bInFlight = true;
-						AddEnqueueCopyPass(GraphBuilder, Slot.Readback.Get(), PageCursorBuf, NumBricks * sizeof(uint32));
+						AddEnqueueCopyPass(GraphBuilder, Slot.Readback.Get(), PageCursorBuf, NumFarBricks * sizeof(uint32));
 						break;
 					}
 				}
@@ -1148,7 +1260,7 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			{
 				auto* Params = GraphBuilder.AllocParameters<FBrickBuildBitMasksCS::FParameters>();
 				Params->DispatchBricks = GraphBuilder.CreateSRV(DispatchBuf);
-				Params->TempBrickFaces = GraphBuilder.CreateSRV(TempFacesB);
+				Params->TempBrickFaces = GraphBuilder.CreateSRV(CompactInputFaces);
 				Params->RWBrickBitMask = GraphBuilder.CreateUAV(BrickBitMask);
 				Params->RWBrickVoxelBitMask = GraphBuilder.CreateUAV(BrickVoxelBitMask);
 				Params->NumDispatchBricks = NumBricks;
@@ -1158,122 +1270,9 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 					FIntVector(2, 2, int32(NumBricks * 2u)));
 			}
 
-			NewlyVoxelizedForLighting.Append(Mut->BricksToVoxelize);
-		}
-
-		// Spec 019 (Pack 12): Cascade 0 Near High-Res Clipmap Reprojection + HwVox + VisFaceCompact
-		if (Mut->bHasNearCascade && bNeedNearCascade)
-		{
-			if (Mut->NearReprojection.bNeedsReprojection)
+			if (bHasFarVox)
 			{
-				RDG_EVENT_SCOPE(GraphBuilder, "BrickGI.NearCascadeReproject");
-				FRDGTextureRef TmpNearTex = GraphBuilder.CreateTexture(NearBrickTexture->Desc, TEXT("BrickGI.TmpNearBrickTexture"));
-				FRDGBufferRef TmpNearMask = GraphBuilder.CreateBuffer(NearBrickGroupBitMask->Desc, TEXT("BrickGI.TmpNearGroupMask"));
-				{
-					auto* Params = GraphBuilder.AllocParameters<FBrickReprojectTextureCS::FParameters>();
-					Params->SrcBrickTexture = NearBrickTexture;
-					Params->DstBrickTexture = GraphBuilder.CreateUAV(TmpNearTex);
-					Params->BrickShift = Mut->NearReprojection.BrickShift;
-					Params->GridBricksDim = FUintVector3(BrickGIConstants::NearBricksXY, BrickGIConstants::NearBricksXY, BrickGIConstants::NearBricksZ);
-					TShaderMapRef<FBrickReprojectTextureCS> CS(ShaderMap);
-					FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("ReprojectNearBrickTexture"), CS, Params,
-						FIntVector(BrickGIConstants::NearBricksXY / 4, BrickGIConstants::NearBricksXY / 4, BrickGIConstants::NearBricksZ / 4));
-				}
-				{
-					auto* Params = GraphBuilder.AllocParameters<FBrickReprojectGroupMaskCS::FParameters>();
-					Params->SrcBrickGroupBitMask = GraphBuilder.CreateSRV(NearBrickGroupBitMask);
-					Params->DstBrickGroupBitMask = GraphBuilder.CreateUAV(TmpNearMask);
-					Params->BrickShift = Mut->NearReprojection.BrickShift;
-					Params->GridGroupsDim = FUintVector3(BrickGIConstants::NearGroupsXY, BrickGIConstants::NearGroupsXY, BrickGIConstants::NearGroupsZ);
-					Params->GroupShiftXY = 3u;
-					TShaderMapRef<FBrickReprojectGroupMaskCS> CS(ShaderMap);
-					FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("ReprojectNearGroupBitMask"), CS, Params,
-						FIntVector(BrickGIConstants::NearGroupsXY / 4, BrickGIConstants::NearGroupsXY / 4, BrickGIConstants::NearGroupsZ / 4));
-				}
-				AddCopyTexturePass(GraphBuilder, TmpNearTex, NearBrickTexture);
-				AddCopyBufferPass(GraphBuilder, NearBrickGroupBitMask, TmpNearMask);
-			}
-
-			if (bRunHwVox && !Mut->NearBricksToVoxelize.IsEmpty() && !Mut->NearBrickPageTable.IsEmpty())
-			{
-				RDG_EVENT_SCOPE(GraphBuilder, "BrickGI.NearCascadeVoxelize");
-				const uint32 NumNearBricks = uint32(Mut->NearBricksToVoxelize.Num());
-				const uint32 TotalNearFaces = NumNearBricks * 512u * 6u;
-				FRDGBufferRef NearDispatchBuf = CreateStructuredBuffer(
-					GraphBuilder, TEXT("BrickGI.NearDispatchBricks"),
-					sizeof(FBrickGIDispatchBrickGPU), NumNearBricks,
-					Mut->NearBricksToVoxelize.GetData(), NumNearBricks * sizeof(FBrickGIDispatchBrickGPU));
-				FRDGBufferRef NearPageTableBuf = CreateStructuredBuffer(
-					GraphBuilder, TEXT("BrickGI.NearBrickPageTable"),
-					sizeof(uint32), Mut->NearBrickPageTable.Num(),
-					Mut->NearBrickPageTable.GetData(), Mut->NearBrickPageTable.Num() * sizeof(uint32));
-				FRDGBufferRef NearTempA = GraphBuilder.CreateBuffer(
-					FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector2), TotalNearFaces), TEXT("BrickGI.NearTempFacesA"));
-				FRDGBufferRef NearTempB = GraphBuilder.CreateBuffer(
-					FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector2), TotalNearFaces), TEXT("BrickGI.NearTempFacesB"));
-				FRDGBufferRef NearSolidMask = GraphBuilder.CreateBuffer(
-					FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector2), NumNearBricks * 8u), TEXT("BrickGI.NearTempSolidMask"));
-				FRDGBufferRef NearPageCursor = GraphBuilder.CreateBuffer(
-					FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), NumNearBricks), TEXT("BrickGI.NearPageCursor"));
-
-				AddBrickHwVoxelizationPass(
-					GraphBuilder, RenderScene, ViewInfo,
-					Mut->NearBricksToVoxelize, Mut->NearWorldOriginCm, Mut->NearVoxelSizeCm,
-					NearTempA, NearSolidMask, !bNeedLegacyHDDA, nullptr,
-					&Mut->LargeProxyPrimIds, &Mut->NearBrickBigProxyMasks);
-
-				{
-					auto* Params = GraphBuilder.AllocParameters<FBrickFixHolesCS::FParameters>();
-					Params->DispatchBricks = GraphBuilder.CreateSRV(NearDispatchBuf);
-					Params->TempBrickFacesIn = GraphBuilder.CreateSRV(NearTempA);
-					Params->TempBrickSolidMask = GraphBuilder.CreateSRV(NearSolidMask);
-					Params->BrickTexture = NearBrickTexture;
-					Params->BrickVoxelBitMask = BrickVoxelBitMask;
-					Params->RWTempBrickFacesOut = GraphBuilder.CreateUAV(NearTempB);
-					Params->NumDispatchBricks = NumNearBricks;
-					Params->HasTempSolidMask = 1u;
-					Params->GridBricksDim = FUintVector3(BrickGIConstants::NearBricksXY, BrickGIConstants::NearBricksXY, BrickGIConstants::NearBricksZ);
-					TShaderMapRef<FBrickFixHolesCS> CS(ShaderMap);
-					FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("NearFixHoles"), CS, Params,
-						FIntVector(2, 2, int32(NumNearBricks * 2u)));
-				}
-				{
-					auto* Params = GraphBuilder.AllocParameters<FBrickPrepareCompactCS::FParameters>();
-					Params->DispatchBricks = GraphBuilder.CreateSRV(NearDispatchBuf);
-					Params->BrickPageTable = GraphBuilder.CreateSRV(NearPageTableBuf);
-					Params->RWBrickPageCursor = GraphBuilder.CreateUAV(NearPageCursor);
-					Params->RWBrickTexture = GraphBuilder.CreateUAV(NearBrickTexture);
-					Params->RWBrickPageTableTex = GraphBuilder.CreateUAV(BrickPageTableTex);
-					Params->RWBrickBitMask = GraphBuilder.CreateUAV(BrickBitMask);
-					Params->RWBrickVoxelBitMask = GraphBuilder.CreateUAV(BrickVoxelBitMask);
-					Params->RWBrickGroupBitMask = GraphBuilder.CreateUAV(NearBrickGroupBitMask);
-					Params->NumDispatchBricks = NumNearBricks;
-					Params->WriteLegacyMasks = WriteLegacyMasks;
-					Params->GroupShiftXY = 3u;
-					TShaderMapRef<FBrickPrepareCompactCS> CS(ShaderMap);
-					FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("NearPrepareCompact"), CS, Params,
-						FIntVector(FMath::DivideAndRoundUp(int32(NumNearBricks), 64), 1, 1));
-				}
-				{
-					auto* Params = GraphBuilder.AllocParameters<FBrickVisFaceCompactCS::FParameters>();
-					Params->DispatchBricks = GraphBuilder.CreateSRV(NearDispatchBuf);
-					Params->TempBrickFaces = GraphBuilder.CreateSRV(NearTempB);
-					Params->TempBrickSolidMask = GraphBuilder.CreateSRV(NearSolidMask);
-					Params->BrickPageTable = GraphBuilder.CreateSRV(NearPageTableBuf);
-					Params->RWBrickPageCursor = GraphBuilder.CreateUAV(NearPageCursor);
-					Params->RWBrickOpacityAtlas = GraphBuilder.CreateUAV(BrickOpacityAtlas);
-					Params->RWBrickMappingAtlas = GraphBuilder.CreateUAV(BrickMappingAtlas);
-					Params->RWBrickVisFacesAlbedo = GraphBuilder.CreateUAV(VisFacesAlbedo);
-					Params->RWBrickVisFacesNormal = GraphBuilder.CreateUAV(VisFacesNormal);
-					Params->RWBrickVisFacesLighting = GraphBuilder.CreateUAV(VisFacesLighting);
-					Params->RWBrickVoxelBitMask = GraphBuilder.CreateUAV(BrickVoxelBitMask);
-					Params->NumDispatchBricks = NumNearBricks;
-					Params->WriteLegacyMasks = WriteLegacyMasks;
-					Params->HasTempSolidMask = 1u;
-					TShaderMapRef<FBrickVisFaceCompactCS> CS(ShaderMap);
-					FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("NearVisFaceCompact"), CS, Params,
-						FIntVector(2, 2, int32(NumNearBricks * 2u)));
-				}
+				NewlyVoxelizedForLighting.Append(Mut->BricksToVoxelize);
 			}
 		}
 	}
@@ -1284,16 +1283,20 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 	// while filtering out any BrickCoord / AtlasBiasPacked slot mutated by a newer clear/revoxelize.
 	// ========================================================================
 	TArray<FBrickGIDispatchBrickGPU> CombinedLightBricks;
+	uint64 SeenLightSlotBits[64] = {};
+	TSet<FIntVector3> SeenLightCoords;
+	SeenLightCoords.Reserve(128);
 	auto AppendUniqueLightBrick = [&](const FBrickGIDispatchBrickGPU& Cmd)
 	{
-		const bool bAlready = CombinedLightBricks.ContainsByPredicate([&](const FBrickGIDispatchBrickGPU& E)
+		const uint32 Slot = (Cmd.AtlasBiasPacked & 0x3Fu) | (((Cmd.AtlasBiasPacked >> 16u) & 0x3Fu) << 6u);
+		const uint64 Mask = 1ull << (Slot & 63u);
+		if ((SeenLightSlotBits[Slot >> 6u] & Mask) != 0ull || SeenLightCoords.Contains(Cmd.BrickCoord))
 		{
-			return E.BrickCoord == Cmd.BrickCoord || E.AtlasBiasPacked == Cmd.AtlasBiasPacked;
-		});
-		if (!bAlready)
-		{
-			CombinedLightBricks.Add(Cmd);
+			return;
 		}
+		SeenLightSlotBits[Slot >> 6u] |= Mask;
+		SeenLightCoords.Add(Cmd.BrickCoord);
+		CombinedLightBricks.Add(Cmd);
 	};
 	// Always prioritize newly voxelized bricks first (fresh AtlasBiasPacked & PageCount).
 	for (int32 ni = NewlyVoxelizedForLighting.Num() - 1; ni >= 0; --ni)
@@ -1312,13 +1315,16 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			}
 			for (const FBrickGIDispatchBrickGPU& Cmd : LitUp->BricksToLight)
 			{
-				if (const uint64* SlotMutF = LastSlotMutatedFrame.Find(Cmd.AtlasBiasPacked))
+				if (bNeedCrossFrameStaleMaps)
 				{
-					if (*SlotMutF > LitUp->FrameIndex) continue;
-				}
-				if (const uint64* CoordMutF = LastCoordMutatedFrame.Find(Cmd.BrickCoord))
-				{
-					if (*CoordMutF > LitUp->FrameIndex) continue;
+					if (const uint64* SlotMutF = LastSlotMutatedFrame.Find(Cmd.AtlasBiasPacked))
+					{
+						if (*SlotMutF > LitUp->FrameIndex) continue;
+					}
+					if (const uint64* CoordMutF = LastCoordMutatedFrame.Find(Cmd.BrickCoord))
+					{
+						if (*CoordMutF > LitUp->FrameIndex) continue;
+					}
 				}
 				AppendUniqueLightBrick(Cmd);
 			}
@@ -1391,10 +1397,26 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			SafeLights.GetData(), SafeLights.Num() * sizeof(FBrickGILightGPU));
 	}
 
-	if (bRunFarLighting)
+	// Spec 024 (P1-1): Always route Near-only frames through unified BrickGI.LightingInjection too (0 NearCascadeLighting fallback!)
+	const bool bEnableRadiosityPre = (CVarBrickGIRadiosity.GetValueOnRenderThread() != 0);
+	const bool bCanMergeNearLighting = bRunNearLighting && bEnableRadiosityPre && (CVarBrickGIUnifiedLighting.GetValueOnRenderThread() != 0);
+	if (bRunFarLighting || bCanMergeNearLighting)
 	{
 		{
 			RDG_EVENT_SCOPE(GraphBuilder, "BrickGI.LightingInjection");
+
+			if (!bRunFarLighting)
+			{
+				CombinedLightBricks.Reset();
+			}
+			uint32 MergedNearStartIndex = 0xFFFFFFFFu;
+			if (bCanMergeNearLighting)
+			{
+				// Spec 023 + 024: Fuse Far + Near (or Near-only) cascade lighting into ONE unified pass!
+				MergedNearStartIndex = uint32(CombinedLightBricks.Num());
+				CombinedLightBricks.Append(Upload->NearBricksToLight);
+				bRunNearLighting = false;
+			}
 
 			const uint32 NumLightBricks = uint32(CombinedLightBricks.Num());
 			uint32 MaxLightingFaces = 0u;
@@ -1411,13 +1433,15 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 
 			FRDGBufferRef LightsBuf = SharedLightsBuf;
 
-			// Spec 015 (Pack 8): Compute exact 64-bit Per-Brick Light Culling Mask (AABB vs Attenuation Sphere)
+			// Spec 015 + 023: Compute exact 64-bit Per-Brick Light Culling Mask (Far + merged Near in one loop)
 			const bool bUsePerBrickLightMask = (CVarBrickGIPerBrickLightCulling.GetValueOnRenderThread() != 0);
 			const int32 ActiveLightCount = FMath::Min(Upload->Lights.Num(), 64);
 			TArray<FUintVector2> BrickLightMasks;
 			BrickLightMasks.SetNumUninitialized(NumLightBricks);
 			const float BrickCellCm = Upload->VoxelSizeCm * float(BrickGIConstants::BrickVoxelDim);
-			const float MarginCm = Upload->VoxelSizeCm * 0.75f; // Matches RayOrigin 0.62*VoxelSize outward bias
+			const float MarginCm = Upload->VoxelSizeCm * 0.75f;
+			const float NearBrickCellCm = Upload->NearVoxelSizeCm * float(BrickGIConstants::BrickVoxelDim);
+			const float NearMarginCm = Upload->NearVoxelSizeCm * 0.75f;
 			for (uint32 b = 0u; b < NumLightBricks; ++b)
 			{
 				if (!bUsePerBrickLightMask || ActiveLightCount == 0)
@@ -1425,15 +1449,19 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 					BrickLightMasks[b] = FUintVector2(0xFFFFFFFFu, 0xFFFFFFFFu);
 					continue;
 				}
+				const bool bIsNearBrick = (b >= MergedNearStartIndex);
+				const FVector3f& CurOrigin = bIsNearBrick ? Upload->NearWorldOriginCm : Upload->WorldOriginCm;
+				const float CurCellCm = bIsNearBrick ? NearBrickCellCm : BrickCellCm;
+				const float CurMarginCm = bIsNearBrick ? NearMarginCm : MarginCm;
 				const FIntVector3& BC = CombinedLightBricks[b].BrickCoord;
 				const FVector3f BMin(
-					Upload->WorldOriginCm.X + float(BC.X) * BrickCellCm - MarginCm,
-					Upload->WorldOriginCm.Y + float(BC.Y) * BrickCellCm - MarginCm,
-					Upload->WorldOriginCm.Z + float(BC.Z) * BrickCellCm - MarginCm);
+					CurOrigin.X + float(BC.X) * CurCellCm - CurMarginCm,
+					CurOrigin.Y + float(BC.Y) * CurCellCm - CurMarginCm,
+					CurOrigin.Z + float(BC.Z) * CurCellCm - CurMarginCm);
 				const FVector3f BMax(
-					Upload->WorldOriginCm.X + float(BC.X + 1) * BrickCellCm + MarginCm,
-					Upload->WorldOriginCm.Y + float(BC.Y + 1) * BrickCellCm + MarginCm,
-					Upload->WorldOriginCm.Z + float(BC.Z + 1) * BrickCellCm + MarginCm);
+					CurOrigin.X + float(BC.X + 1) * CurCellCm + CurMarginCm,
+					CurOrigin.Y + float(BC.Y + 1) * CurCellCm + CurMarginCm,
+					CurOrigin.Z + float(BC.Z + 1) * CurCellCm + CurMarginCm);
 
 				uint32 MaskLo = 0u;
 				uint32 MaskHi = 0u;
@@ -1466,8 +1494,8 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			// Pack 4: Compact 8-byte FLightingFaceItem (uint2, -50% bandwidth across all 4 lighting passes!)
 			FRDGBufferRef LightingFacesBuf = GraphBuilder.CreateBuffer(
 				FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector2), MaxLightingFaces), TEXT("BrickGI.LightingFaces"));
-			FRDGBufferRef FaceCounterBuf = GraphBuilder.CreateBuffer(
-				FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1), TEXT("BrickGI.LightingFaceCounter"));
+			// Spec 025 (P0-3B): Persistent self-resetting 2-uint counter ([0]=atomic reset in BuildIndirectArgs, [1]=latched count -> 0 ClearBuffer!)
+			FRDGBufferRef FaceCounterBuf = PersistentLightingFaceCounter;
 			// 2 indirect slots: Slot 0 = 64 faces/group (Direct/Scatter), Slot 1 = 8 faces/group (8-lane/face Radiosity!)
 			FRDGBufferRef IndirectArgsBuf = GraphBuilder.CreateBuffer(
 				FRDGBufferDesc::CreateIndirectDesc<FRHIDispatchIndirectParameters>(2), TEXT("BrickGI.LightingIndirectArgs"));
@@ -1475,8 +1503,6 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			// Spec 016 (Pack 9): Optional AsyncCompute queue overlap for Stage 2 LightingInjection
 			const bool bUseAsyncLighting = (CVarBrickGIAsyncComputeLighting.GetValueOnRenderThread() != 0) && GSupportsEfficientAsyncCompute;
 			const ERDGPassFlags LightingPassFlags = bUseAsyncLighting ? ERDGPassFlags::AsyncCompute : ERDGPassFlags::Compute;
-
-			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FaceCounterBuf, PF_R32_UINT), 0u, LightingPassFlags);
 
 			// Compact valid visible faces of scheduled bricks (Pack 5: 64-bit BrickVoxelBitMask skips 85-92% empty MappingAtlas reads!)
 			{
@@ -1557,6 +1583,9 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 					Params->VoxelSizeCm = Upload->VoxelSizeCm;
 					Params->FaceWorldOriginCm = Upload->WorldOriginCm;
 					Params->FaceVoxelSizeCm = Upload->VoxelSizeCm;
+					Params->NearFaceWorldOriginCm = Upload->NearWorldOriginCm;
+					Params->NearFaceVoxelSizeCm = Upload->NearVoxelSizeCm;
+					Params->NearBrickStartIndex = MergedNearStartIndex;
 					Params->SkyAmbientColor = SkyCol;
 					Params->SkyIntensity = SkyIntensity;
 					Params->View = ViewInfo.ViewUniformBuffer;
@@ -1775,11 +1804,9 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 
 		FRDGBufferRef NearFacesBuf = GraphBuilder.CreateBuffer(
 			FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector2), MaxNearFaces), TEXT("BrickGI.NearLightingFaces"));
-		FRDGBufferRef NearCounterBuf = GraphBuilder.CreateBuffer(
-			FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1), TEXT("BrickGI.NearLightingFaceCounter"));
+		FRDGBufferRef NearCounterBuf = PersistentLightingFaceCounter;
 		FRDGBufferRef NearIndirectBuf = GraphBuilder.CreateBuffer(
 			FRDGBufferDesc::CreateIndirectDesc<FRHIDispatchIndirectParameters>(2), TEXT("BrickGI.NearLightingIndirectArgs"));
-		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(NearCounterBuf, PF_R32_UINT), 0u, NearLightingFlags);
 
 		{
 			auto* Params = GraphBuilder.AllocParameters<FBrickCompactLightingFacesCS::FParameters>();
@@ -1839,6 +1866,9 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 			Params->VoxelSizeCm = Upload->VoxelSizeCm;
 			Params->FaceWorldOriginCm = Upload->NearWorldOriginCm;
 			Params->FaceVoxelSizeCm = Upload->NearVoxelSizeCm;
+			Params->NearFaceWorldOriginCm = Upload->NearWorldOriginCm;
+			Params->NearFaceVoxelSizeCm = Upload->NearVoxelSizeCm;
+			Params->NearBrickStartIndex = 0xFFFFFFFFu;
 			Params->SkyAmbientColor = SkyCol;
 			Params->SkyIntensity = SkyIntensity;
 			Params->View = ViewInfo.ViewUniformBuffer;
@@ -2429,10 +2459,6 @@ FBrickGIViewExtension::FPendingCompositeData FBrickGIViewExtension::ExecuteBrick
 					const FVector4f& W1 = Upload->ShadowCapsules[c * 2u + 1u];
 					Params->CapsuleShadowData[c * 2u]      = FVector4f(W0.X - CamOriginWorld.X, W0.Y - CamOriginWorld.Y, W0.Z - CamOriginWorld.Z, W0.W);
 					Params->CapsuleShadowData[c * 2u + 1u] = FVector4f(W1.X - CamOriginWorld.X, W1.Y - CamOriginWorld.Y, W1.Z - CamOriginWorld.Z, W1.W);
-				}
-				for (uint32 c = NumCapsules * 2u; c < 128u; ++c)
-				{
-					Params->CapsuleShadowData[c] = FVector4f::Zero();
 				}
 				FIntegrateNeuralScreenProbesCS::FPermutationDomain Perm;
 				Perm.Set<FIntegrateNeuralScreenProbesCS::FNormalDecodeModeDim>(FMath::Clamp<int32>(int32(NormalDecodeMode), 0, 2));

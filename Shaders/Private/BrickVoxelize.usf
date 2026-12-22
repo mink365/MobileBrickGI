@@ -177,7 +177,7 @@ void BrickVoxelizeTrianglesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 // accumulators -> FTempVoxelFace + 64-bit LDS TempBrickSolidMask (64 B/brick),
 // skipping ~85-90% empty voxel global writes when SkipEmptyWrites != 0!
 // ============================================================================
-Buffer<uint> TempVoxelAccumSRV;
+RWBuffer<uint> RWTempVoxelAccum;
 RWStructuredBuffer<uint2> RWTempBrickSolidMask;
 uint SkipEmptyWrites;
 uint HwVoxDominantAxis;
@@ -211,7 +211,7 @@ void BrickVoxelResolveCS(
 		[unroll]
 		for (uint f = 0u; f < 6u; ++f)
 		{
-			uint RawWord3 = TempVoxelAccumSRV[(BaseFace + f) * 7u + 3u];
+			uint RawWord3 = RWTempVoxelAccum[(BaseFace + f) * 7u + 3u];
 			uint C = RawWord3 & 0x7FFFFFFFu;
 			FaceCounts[f] = C;
 			if ((RawWord3 & 0x80000000u) != 0u)
@@ -221,6 +221,10 @@ void BrickVoxelResolveCS(
 			if (C > 0u)
 			{
 				bAnySolid = true;
+			}
+			else if (RawWord3 != 0u)
+			{
+				RWTempVoxelAccum[(BaseFace + f) * 7u + 3u] = 0u;
 			}
 		}
 
@@ -274,9 +278,20 @@ void BrickVoxelResolveCS(
 		if (Count > 0u)
 		{
 			uint Base = (BaseFace + f) * 7u;
-			uint W0   = TempVoxelAccumSRV[Base + 0u];
-			uint W1   = TempVoxelAccumSRV[Base + 1u];
-			uint W2   = TempVoxelAccumSRV[Base + 2u];
+			uint W0   = RWTempVoxelAccum[Base + 0u];
+			uint W1   = RWTempVoxelAccum[Base + 1u];
+			uint W2   = RWTempVoxelAccum[Base + 2u];
+			uint W4   = RWTempVoxelAccum[Base + 4u];
+			uint W5   = RWTempVoxelAccum[Base + 5u];
+			uint W6   = RWTempVoxelAccum[Base + 6u];
+			// Spec 025 (P0-3A): Self-clear persistent HwVoxelAccum inline in L1 cache (eliminates per-frame ClearBuffer pass!)
+			RWTempVoxelAccum[Base + 0u] = 0u;
+			RWTempVoxelAccum[Base + 1u] = 0u;
+			RWTempVoxelAccum[Base + 2u] = 0u;
+			RWTempVoxelAccum[Base + 3u] = 0u;
+			RWTempVoxelAccum[Base + 4u] = 0u;
+			RWTempVoxelAccum[Base + 5u] = 0u;
+			RWTempVoxelAccum[Base + 6u] = 0u;
 			float InvScale = rcp(float(Count) * 63.0);
 			float3 Albedo = float3(
 				float(W0 & 0xFFFFu) * InvScale,
@@ -290,9 +305,9 @@ void BrickVoxelResolveCS(
 			// Sub-voxel area conservation for emissive props (dominant-axis 2x2 = ~4 frags/face; legacy 3-axis = ~6 frags/face)
 			float EmisCoverage = saturate(float(Count) * ((HwVoxDominantAxis != 0u) ? 0.25 : 0.17));
 			float3 Emissive = float3(
-				float(TempVoxelAccumSRV[Base + 4u]) * InvEmisScale,
-				float(TempVoxelAccumSRV[Base + 5u]) * InvEmisScale,
-				float(TempVoxelAccumSRV[Base + 6u]) * InvEmisScale) * EmisCoverage;
+				float(W4) * InvEmisScale,
+				float(W5) * InvEmisScale,
+				float(W6) * InvEmisScale) * EmisCoverage;
 
 			float NLenSq = dot(Norm, Norm);
 			Norm = (NLenSq > 1e-4) ? (Norm * rsqrt(NLenSq)) : kFaceNormals[f];

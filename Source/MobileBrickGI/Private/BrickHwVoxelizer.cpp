@@ -263,6 +263,88 @@ public:
 		return false;
 	}
 
+	// Spec 024 (Pack 17): Pre-resolved shader & material submission (eliminates redundant TryGetShaders across Brick x Axis loops)
+	struct FResolvedVoxelBatch
+	{
+		int32 MeshIdx = 0;
+		const FMaterialRenderProxy* MaterialRenderProxy = nullptr;
+		const FMaterial* Material = nullptr;
+		TMeshProcessorShaders<FBrickHwVoxelVS, FBrickHwVoxelPS> PassShaders;
+		FMeshDrawCommandSortKey SortKey = FMeshDrawCommandSortKey::Default;
+		bool bUsedFallback = false;
+	};
+
+	bool ResolveVoxelMeshBatch(const FMeshBatch& RESTRICT MeshBatch, int32 MeshIdx, FResolvedVoxelBatch& OutResolved) const
+	{
+		if (!MeshBatch.bUseForMaterial || !MeshBatch.VertexFactory)
+		{
+			return false;
+		}
+		const FVertexFactoryType* VFType = MeshBatch.VertexFactory->GetType();
+		const FMaterialRenderProxy* MaterialRenderProxy = MeshBatch.MaterialRenderProxy;
+		const FMaterialRenderProxy* OriginalProxy = MaterialRenderProxy;
+		while (MaterialRenderProxy)
+		{
+			const FMaterial* Material = MaterialRenderProxy->GetMaterialNoFallback(FeatureLevel);
+			if (Material && ShouldCompileBrickHwVoxelShaders(Material->GetMaterialDomain(), Material->GetBlendMode(), VFType))
+			{
+				FMaterialShaderTypes ShaderTypes;
+				ShaderTypes.AddShaderType<FBrickHwVoxelVS>();
+				ShaderTypes.AddShaderType<FBrickHwVoxelPS>();
+				FMaterialShaders Shaders;
+				if (Material->TryGetShaders(ShaderTypes, VFType, Shaders))
+				{
+					TMeshProcessorShaders<FBrickHwVoxelVS, FBrickHwVoxelPS> PassShaders;
+					Shaders.TryGetVertexShader(PassShaders.VertexShader);
+					Shaders.TryGetPixelShader(PassShaders.PixelShader);
+					if (PassShaders.VertexShader.IsValid() && PassShaders.PixelShader.IsValid())
+					{
+						OutResolved.MeshIdx = MeshIdx;
+						OutResolved.MaterialRenderProxy = MaterialRenderProxy;
+						OutResolved.Material = Material;
+						OutResolved.PassShaders = PassShaders;
+						OutResolved.SortKey = CalculateMeshStaticSortKey(PassShaders.VertexShader, PassShaders.PixelShader);
+						OutResolved.bUsedFallback = (MaterialRenderProxy != OriginalProxy);
+						return true;
+					}
+				}
+			}
+			MaterialRenderProxy = MaterialRenderProxy->GetFallback(FeatureLevel);
+		}
+		return false;
+	}
+
+	void AddPreResolvedVoxelMeshBatch(
+		const FMeshBatch& RESTRICT MeshBatch,
+		const FResolvedVoxelBatch& Resolved,
+		const FPrimitiveSceneProxy* RESTRICT PrimitiveSceneProxy,
+		const FVector3f& BrickOriginTranslatedCm,
+		float BrickSizeCm,
+		uint32 BrickSlotIndex,
+		uint32 AxisIndex)
+	{
+		FBrickVoxelShaderElementData ShaderElementData;
+		ShaderElementData.InitializeMeshMaterialData(ViewIfDynamicMeshCommand, PrimitiveSceneProxy, MeshBatch, -1, false);
+		ShaderElementData.BrickOriginTranslatedCm = BrickOriginTranslatedCm;
+		ShaderElementData.BrickSizeCm = BrickSizeCm;
+		ShaderElementData.BrickSlotIndex = BrickSlotIndex;
+		ShaderElementData.AxisIndex = AxisIndex;
+
+		BuildMeshDrawCommands(
+			MeshBatch,
+			~0ull,
+			PrimitiveSceneProxy,
+			*Resolved.MaterialRenderProxy,
+			*Resolved.Material,
+			PassDrawRenderState,
+			Resolved.PassShaders,
+			FM_Solid,
+			CM_None,
+			Resolved.SortKey,
+			EMeshPassFeatures::Default,
+			ShaderElementData);
+	}
+
 private:
 	FMeshPassProcessorRenderState PassDrawRenderState;
 };
@@ -282,7 +364,11 @@ void AddBrickHwVoxelizationPass(
 	bool bSkipEmptyWrites,
 	TArray<FIntVector3>* OutFallbackGlobalBricks,
 	const TArray<uint32>* LargeProxyPrimIds,
-	const TArray<uint64>* BrickBigProxyMasks)
+	const TArray<uint64>* BrickBigProxyMasks,
+	uint32 NearBrickStartIndex,
+	const FVector3f& NearWorldOriginCm,
+	float NearVoxelSizeCm,
+	FRDGBufferRef PersistentHwVoxelAccumBuf)
 {
 	const uint32 NumDispatchBricks = uint32(DispatchBricks.Num());
 	if (!Scene || NumDispatchBricks == 0u)
@@ -293,14 +379,24 @@ void AddBrickHwVoxelizationPass(
 	RDG_EVENT_SCOPE(GraphBuilder, "BrickGI.HwVoxelize3Axis");
 
 	const float BrickSizeCm = VoxelSizeCm * float(BrickGIConstants::BrickVoxelDim);
+	const float EffectiveNearVoxelCm = (NearVoxelSizeCm > 0.0f) ? NearVoxelSizeCm : (VoxelSizeCm * 0.5f);
+	const float NearBrickSizeCm = EffectiveNearVoxelCm * float(BrickGIConstants::BrickVoxelDim);
+	const float MinVoxelSizeCm = (NearBrickStartIndex < NumDispatchBricks) ? FMath::Min(VoxelSizeCm, EffectiveNearVoxelCm) : VoxelSizeCm;
 	const uint32 TotalFaces = NumDispatchBricks * 512u * 6u;
-	// Pack 6 P0-4: Compact 7-uint fixed-point accumulators (-30% buffer & clear, -43% fragment atomics!)
+	// Pack 6 P0-4 + Spec 025 (P0-3A): Reuse self-cleared persistent HwVoxelAccum (0 ClearBuffer pass, 0 RDG size churn!)
 	const uint32 TotalAccumUints = TotalFaces * 7u;
-
-	FRDGBufferRef TempVoxelAccumBuf = GraphBuilder.CreateBuffer(
-		FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), TotalAccumUints),
-		TEXT("BrickGI.HwVoxelAccum"));
-	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(TempVoxelAccumBuf, PF_R32_UINT), 0u);
+	FRDGBufferRef TempVoxelAccumBuf = nullptr;
+	if (PersistentHwVoxelAccumBuf && PersistentHwVoxelAccumBuf->Desc.NumElements >= TotalAccumUints)
+	{
+		TempVoxelAccumBuf = PersistentHwVoxelAccumBuf;
+	}
+	else
+	{
+		TempVoxelAccumBuf = GraphBuilder.CreateBuffer(
+			FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), TotalAccumUints),
+			TEXT("BrickGI.HwVoxelAccum"));
+		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(TempVoxelAccumBuf, PF_R32_UINT), 0u);
+	}
 
 	// Tiny 16x16 dummy RT (256 bytes, 2x2 super-sampled per 8x8 brick slice -> zero ColorWrite bandwidth!)
 	constexpr int32 RasterDim = 16;
@@ -333,13 +429,17 @@ void AddBrickHwVoxelizationPass(
 	FBox UnionBox(ForceInit);
 	TArray<FBox> BrickBoxes;
 	BrickBoxes.Reserve(DispatchBricks.Num());
-	for (const FBrickGIDispatchBrickGPU& Cmd : DispatchBricks)
+	for (int32 i = 0; i < DispatchBricks.Num(); ++i)
 	{
+		const FBrickGIDispatchBrickGPU& Cmd = DispatchBricks[i];
+		const bool bIsNear = (uint32(i) >= NearBrickStartIndex);
+		const FVector3f& CurOrigin = bIsNear ? NearWorldOriginCm : WorldOriginCm;
+		const double CurBrickSize = double(bIsNear ? NearBrickSizeCm : BrickSizeCm);
 		const FVector BMin(
-			double(WorldOriginCm.X) + double(Cmd.BrickCoord.X) * double(BrickSizeCm),
-			double(WorldOriginCm.Y) + double(Cmd.BrickCoord.Y) * double(BrickSizeCm),
-			double(WorldOriginCm.Z) + double(Cmd.BrickCoord.Z) * double(BrickSizeCm));
-		const FBox Box(BMin - FVector(5.0), BMin + FVector(double(BrickSizeCm) + 5.0));
+			double(CurOrigin.X) + double(Cmd.BrickCoord.X) * CurBrickSize,
+			double(CurOrigin.Y) + double(Cmd.BrickCoord.Y) * CurBrickSize,
+			double(CurOrigin.Z) + double(Cmd.BrickCoord.Z) * CurBrickSize);
+		const FBox Box(BMin - FVector(5.0), BMin + FVector(CurBrickSize + 5.0));
 		BrickBoxes.Add(Box);
 		UnionBox += Box;
 	}
@@ -368,7 +468,7 @@ void AddBrickHwVoxelizationPass(
 		RDG_EVENT_NAME("HwVoxelize3AxisRaster"),
 		RasterRect,
 		ERDGPassFlags::Raster | ERDGPassFlags::NeverMerge,
-		[Scene, &ViewInfo, DispatchBricks, BrickBoxes = MoveTemp(BrickBoxes), UnionBox, WorldOriginCm, PreViewTrans, BrickSizeCm, VoxelSizeCm, bDominantAxis, bPerBrickFilter, LocalLargeProxyIds = MoveTemp(LocalLargeProxyIds), LocalBrickBigMasks = MoveTemp(LocalBrickBigMasks), OriginGlobalBrick, OutFallbackGlobalBricks](FDynamicPassMeshDrawListContext* DynamicMeshPassContext)
+		[Scene, &ViewInfo, DispatchBricks, BrickBoxes = MoveTemp(BrickBoxes), UnionBox, WorldOriginCm, NearWorldOriginCm, PreViewTrans, BrickSizeCm, NearBrickSizeCm, NearBrickStartIndex, MinVoxelSizeCm, bDominantAxis, bPerBrickFilter, LocalLargeProxyIds = MoveTemp(LocalLargeProxyIds), LocalBrickBigMasks = MoveTemp(LocalBrickBigMasks), OriginGlobalBrick, OutFallbackGlobalBricks](FDynamicPassMeshDrawListContext* DynamicMeshPassContext)
 		{
 			FBrickHwVoxelMeshProcessor Processor(Scene, Scene->GetFeatureLevel(), &ViewInfo, DynamicMeshPassContext);
 
@@ -383,30 +483,55 @@ void AddBrickHwVoxelizationPass(
 				}
 			}
 
-			// Spec 021 (Pack 14): Pre-cache TargetLODIdx, AxisMask (incl. Landscape Z-only pruning), and BigProxyBitIndex ONCE!
+			// Spec 021 + 024 + 025 (P0-1): Exact per-brick AABB pre-filter + 32-bit BrickHitMask BEFORE chasing PrimInfo/ResolveVoxelMeshBatch!
 			struct FCandidatePrimEntry
 			{
-				int32 PrimIdx = 0;
-				int32 TargetLODIdx = 0;
+				const FPrimitiveSceneInfo* PrimInfo = nullptr;
+				FBox CachedBox;
+				uint32 BrickHitMask = ~0u;
 				uint32 AxisMask = 7u;
 				int32 BigProxyBitIndex = -1;
+				int32 ResolvedStart = 0;
+				int32 ResolvedCount = 0;
 			};
 
 			TArray<FCandidatePrimEntry> CandidatePrims;
+			TArray<FBrickHwVoxelMeshProcessor::FResolvedVoxelBatch> ResolvedBatches;
 			static const FName NameLandscapeVF(TEXT("FLandscapeVertexFactory"));
 			static const FName NameLandscapeFixedGridVF(TEXT("FLandscapeFixedGridVertexFactory"));
 			static const FName NameLandscapeXYOffsetVF(TEXT("FLandscapeXYOffsetVertexFactory"));
 			static const FName NameISMVF(TEXT("FInstancedStaticMeshVertexFactory"));
 
+			const int32 NumDispatchBricksInt = BrickBoxes.Num();
+			const bool bUseBrickHitMask = (NumDispatchBricksInt <= 32);
 			const int32 NumPrims = Scene->Primitives.Num();
-			CandidatePrims.Reserve(FMath::Min(NumPrims, 256));
+			CandidatePrims.Reserve(FMath::Min(NumPrims, 128));
+			ResolvedBatches.Reserve(FMath::Min(NumPrims * 2, 256));
 			for (int32 PrimIdx = 0; PrimIdx < NumPrims; ++PrimIdx)
 			{
 				const FBoxSphereBounds& Bounds = Scene->PrimitiveBounds[PrimIdx].BoxSphereBounds;
-				// Spec 022 (Pack 15): Cheap AABB rejection FIRST before chasing PrimInfo/Proxy/VertexFactory pointers!
-				if (!Bounds.GetBox().Intersect(UnionBox))
+				const FBox PrimBox = Bounds.GetBox();
+				// Spec 022 (Pack 15): Cheap UnionBox AABB rejection FIRST!
+				if (!PrimBox.Intersect(UnionBox))
 				{
 					continue;
+				}
+				// Spec 025 (P0-1): Exact per-brick AABB mask BEFORE chasing PrimInfo/Proxy/TryGetShaders (eliminates scattered UnionBox false positives!)
+				uint32 BrickHitMask = ~0u;
+				if (bUseBrickHitMask)
+				{
+					BrickHitMask = 0u;
+					for (int32 bi = 0; bi < NumDispatchBricksInt; ++bi)
+					{
+						if (PrimBox.Intersect(BrickBoxes[bi]))
+						{
+							BrickHitMask |= (1u << uint32(bi));
+						}
+					}
+					if (BrickHitMask == 0u)
+					{
+						continue;
+					}
 				}
 				const FPrimitiveSceneInfo* PrimInfo = Scene->Primitives[PrimIdx];
 				if (!PrimInfo || !PrimInfo->Proxy || PrimInfo->StaticMeshes.IsEmpty())
@@ -434,44 +559,54 @@ void AddBrickHwVoxelizationPass(
 					continue;
 				}
 
+				// Spec 024 (Pack 17): Use coarsest available LOD (MaxAvailLOD) for 25-50cm voxelization -> fewer sections & vertices!
 				const FPrimitiveSceneProxy* Proxy = PrimInfo->Proxy;
 				const int32 FirstLODIdx = Proxy->GetCurrentFirstLODIdx_RenderThread();
-				int32 MaxAvailLOD = FirstLODIdx;
-				for (int32 MIdx = 0; MIdx < PrimInfo->StaticMeshes.Num(); ++MIdx)
-				{
-					const int32 BatchLOD = PrimInfo->StaticMeshRelevances[MIdx].GetLODIndex();
-					if (BatchLOD >= FirstLODIdx && BatchLOD > MaxAvailLOD)
-					{
-						MaxAvailLOD = BatchLOD;
-					}
-				}
-				const int32 DesiredLOD = FMath::Min(MaxAvailLOD, FirstLODIdx + 2);
 				int32 TargetLODIdx = FirstLODIdx;
 				for (int32 MIdx = 0; MIdx < PrimInfo->StaticMeshes.Num(); ++MIdx)
 				{
 					const int32 BatchLOD = PrimInfo->StaticMeshRelevances[MIdx].GetLODIndex();
-					if (BatchLOD >= FirstLODIdx && BatchLOD <= DesiredLOD && BatchLOD > TargetLODIdx)
+					if (BatchLOD >= FirstLODIdx && BatchLOD > TargetLODIdx)
 					{
 						TargetLODIdx = BatchLOD;
 					}
 				}
 
-				// Spec 016 + 021: Flat-AABB + Landscape Z-axis pruning (-67% redundant orthogonal draws!)
+				// Pre-resolve shaders ONCE per candidate primitive (eliminates per-brick x per-axis TryGetShaders overhead!)
+				const int32 ResolvedStart = ResolvedBatches.Num();
+				for (int32 MIdx = 0; MIdx < PrimInfo->StaticMeshes.Num(); ++MIdx)
+				{
+					if (PrimInfo->StaticMeshRelevances[MIdx].GetLODIndex() != TargetLODIdx)
+					{
+						continue;
+					}
+					FBrickHwVoxelMeshProcessor::FResolvedVoxelBatch Resolved;
+					if (Processor.ResolveVoxelMeshBatch(PrimInfo->StaticMeshes[MIdx], MIdx, Resolved))
+					{
+						ResolvedBatches.Add(Resolved);
+					}
+				}
+				const int32 ResolvedCount = ResolvedBatches.Num() - ResolvedStart;
+				if (ResolvedCount == 0)
+				{
+					continue;
+				}
+
+				// Spec 016 + 021 + 024: Slab/wall & Landscape dominant-axis pruning (-67% redundant orthogonal draws!)
 				uint32 AxisMask = 7u;
 				if (bDominantAxis)
 				{
 					if (bIsLandscapeVF)
 					{
-						// Heightfield terrain is predominantly Z-facing -> Z-axis projection captures continuous ground surface at 1/3 draw cost!
 						AxisMask = 4u;
 					}
 					else
 					{
 						const FVector Ext = Bounds.BoxExtent;
-						const double ThinThresh = double(VoxelSizeCm) * 0.25;
-						if (Ext.X < ThinThresh && Ext.X < 0.08 * FMath::Min(Ext.Y, Ext.Z))      { AxisMask = 1u; }
-						else if (Ext.Y < ThinThresh && Ext.Y < 0.08 * FMath::Min(Ext.X, Ext.Z)) { AxisMask = 2u; }
-						else if (Ext.Z < ThinThresh && Ext.Z < 0.08 * FMath::Min(Ext.X, Ext.Y)) { AxisMask = 4u; }
+						const double ThinThresh = double(MinVoxelSizeCm) * 0.65;
+						if (Ext.X < ThinThresh && Ext.X < 0.14 * FMath::Min(Ext.Y, Ext.Z))      { AxisMask = 1u; }
+						else if (Ext.Y < ThinThresh && Ext.Y < 0.14 * FMath::Min(Ext.X, Ext.Z)) { AxisMask = 2u; }
+						else if (Ext.Z < ThinThresh && Ext.Z < 0.14 * FMath::Min(Ext.X, Ext.Y)) { AxisMask = 4u; }
 					}
 				}
 
@@ -485,49 +620,63 @@ void AddBrickHwVoxelizationPass(
 				}
 
 				FCandidatePrimEntry Entry;
-				Entry.PrimIdx = PrimIdx;
-				Entry.TargetLODIdx = TargetLODIdx;
+				Entry.PrimInfo = PrimInfo;
+				Entry.CachedBox = PrimBox;
+				Entry.BrickHitMask = BrickHitMask;
 				Entry.AxisMask = AxisMask;
 				Entry.BigProxyBitIndex = BigBit;
+				Entry.ResolvedStart = ResolvedStart;
+				Entry.ResolvedCount = ResolvedCount;
 				CandidatePrims.Add(Entry);
 			}
 
 			for (int32 BrickIdx = 0; BrickIdx < DispatchBricks.Num(); ++BrickIdx)
 			{
 				const FBrickGIDispatchBrickGPU& Cmd = DispatchBricks[BrickIdx];
+				const bool bIsNear = (uint32(BrickIdx) >= NearBrickStartIndex);
+				const FVector3f& CurOrigin = bIsNear ? NearWorldOriginCm : WorldOriginCm;
+				const float CurBrickSizeCm = bIsNear ? NearBrickSizeCm : BrickSizeCm;
 				const FBox& BrickBox = BrickBoxes[BrickIdx];
+				const uint32 BrickBit = bUseBrickHitMask ? (1u << uint32(BrickIdx)) : 0u;
 				const uint64 BrickBigMask = bPerBrickFilter ? LocalBrickBigMasks[BrickIdx] : ~0ull;
 				const FVector3f BrickOriginTranslatedCm(
-					WorldOriginCm.X + float(Cmd.BrickCoord.X) * BrickSizeCm + PreViewTrans.X,
-					WorldOriginCm.Y + float(Cmd.BrickCoord.Y) * BrickSizeCm + PreViewTrans.Y,
-					WorldOriginCm.Z + float(Cmd.BrickCoord.Z) * BrickSizeCm + PreViewTrans.Z);
+					CurOrigin.X + float(Cmd.BrickCoord.X) * CurBrickSizeCm + PreViewTrans.X,
+					CurOrigin.Y + float(Cmd.BrickCoord.Y) * CurBrickSizeCm + PreViewTrans.Y,
+					CurOrigin.Z + float(Cmd.BrickCoord.Z) * CurBrickSizeCm + PreViewTrans.Z);
 				bool bBrickUsedFallback = false;
 
 				for (const FCandidatePrimEntry& Entry : CandidatePrims)
 				{
+					// Spec 025 (P0-1): Single bit-test replaces per-brick AABB intersection!
+					if (bUseBrickHitMask)
+					{
+						if ((Entry.BrickHitMask & BrickBit) == 0u)
+						{
+							continue;
+						}
+					}
+					else if (!Entry.CachedBox.Intersect(BrickBox))
+					{
+						continue;
+					}
+
 					// Spec 021 (Pack 14): O(1) exact GameThread CSR / HeightBand filter skips non-intersecting HISM/ISM & Landscape quadrants!
 					if (Entry.BigProxyBitIndex >= 0 && (BrickBigMask & (1ull << uint32(Entry.BigProxyBitIndex))) == 0ull)
 					{
 						continue;
 					}
 
-					const FBoxSphereBounds& Bounds = Scene->PrimitiveBounds[Entry.PrimIdx].BoxSphereBounds;
-					if (!Bounds.GetBox().Intersect(BrickBox))
-					{
-						continue;
-					}
-
-					const FPrimitiveSceneInfo* PrimInfo = Scene->Primitives[Entry.PrimIdx];
+					const FPrimitiveSceneInfo* PrimInfo = Entry.PrimInfo;
 					const FPrimitiveSceneProxy* Proxy = PrimInfo->Proxy;
 
-					for (int32 MeshIdx = 0; MeshIdx < PrimInfo->StaticMeshes.Num(); ++MeshIdx)
+					for (int32 r = 0; r < Entry.ResolvedCount; ++r)
 					{
-						const FStaticMeshBatchRelevance& Rel = PrimInfo->StaticMeshRelevances[MeshIdx];
-						if (Rel.GetLODIndex() != Entry.TargetLODIdx)
+						const FBrickHwVoxelMeshProcessor::FResolvedVoxelBatch& Resolved = ResolvedBatches[Entry.ResolvedStart + r];
+						const FStaticMeshBatch& StaticMesh = PrimInfo->StaticMeshes[Resolved.MeshIdx];
+						if (Resolved.bUsedFallback)
 						{
-							continue;
+							bBrickUsedFallback = true;
 						}
-						const FStaticMeshBatch& StaticMesh = PrimInfo->StaticMeshes[MeshIdx];
 						// Submit active orthogonal axes (X, Y, Z) with zero Geometry Shader!
 						for (uint32 Axis = 0u; Axis < 3u; ++Axis)
 						{
@@ -535,22 +684,19 @@ void AddBrickHwVoxelizationPass(
 							{
 								continue;
 							}
-							if (Processor.AddVoxelMeshBatch(
+							Processor.AddPreResolvedVoxelMeshBatch(
 								StaticMesh,
-								~0ull,
+								Resolved,
 								Proxy,
 								BrickOriginTranslatedCm,
-								BrickSizeCm,
+								CurBrickSizeCm,
 								uint32(BrickIdx),
-								Axis))
-							{
-								bBrickUsedFallback = true;
-							}
+								Axis);
 						}
 					}
 				}
 
-				if (bBrickUsedFallback && OutFallbackGlobalBricks)
+				if (!bIsNear && bBrickUsedFallback && OutFallbackGlobalBricks)
 				{
 					OutFallbackGlobalBricks->AddUnique(OriginGlobalBrick + Cmd.BrickCoord);
 				}
@@ -561,7 +707,7 @@ void AddBrickHwVoxelizationPass(
 	{
 		FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(ViewInfo.GetFeatureLevel());
 		auto* ResolveParams = GraphBuilder.AllocParameters<FBrickVoxelResolveCS::FParameters>();
-		ResolveParams->TempVoxelAccumSRV    = GraphBuilder.CreateSRV(TempVoxelAccumBuf, PF_R32_UINT);
+		ResolveParams->RWTempVoxelAccum     = GraphBuilder.CreateUAV(TempVoxelAccumBuf, PF_R32_UINT);
 		ResolveParams->RWTempBrickFaces     = GraphBuilder.CreateUAV(TempBrickFacesBuf);
 		ResolveParams->RWTempBrickSolidMask = GraphBuilder.CreateUAV(TempBrickSolidMaskBuf);
 		ResolveParams->NumDispatchBricks    = NumDispatchBricks;
