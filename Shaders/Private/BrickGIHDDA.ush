@@ -913,6 +913,24 @@ FBrickGIHit TraceBrickHDDA_Near(
 	return Result;
 }
 
+// Exact voxel-exit normal bias (ALU-only, 0 texture loads):
+// Guarantees RayOrigin always clears the surface's own Far-cascade voxel along WorldNorm
+// even when an axis-aligned floor/wall sits near frac=0.02 inside its voxel cell, while
+// capping at 1.12 voxels so 1-voxel thin walls never leak.
+float3 ComputeBrickGIRayOrigin(float3 WorldPos, float3 WorldNorm, float3 RayDir, float3 WorldOriginCm, float VoxelSizeCm)
+{
+	float  InvVox       = rcp(VoxelSizeCm);
+	float3 SelfFracV    = frac((WorldPos - WorldNorm * (VoxelSizeCm * 0.02) - WorldOriginCm) * InvVox);
+	float3 ExitAxisV    = float3(
+		WorldNorm.x >  0.01 ? (1.0 - SelfFracV.x) : (WorldNorm.x < -0.01 ? SelfFracV.x : 1.0),
+		WorldNorm.y >  0.01 ? (1.0 - SelfFracV.y) : (WorldNorm.y < -0.01 ? SelfFracV.y : 1.0),
+		WorldNorm.z >  0.01 ? (1.0 - SelfFracV.z) : (WorldNorm.z < -0.01 ? SelfFracV.z : 1.0));
+	float3 AbsNormV     = max(abs(WorldNorm), float3(1e-4, 1e-4, 1e-4));
+	float  SelfExitV    = min(ExitAxisV.x * rcp(AbsNormV.x), min(ExitAxisV.y * rcp(AbsNormV.y), ExitAxisV.z * rcp(AbsNormV.z)));
+	float  NormalBiasCm = max(0.65, min(SelfExitV + 0.08, 1.12)) * VoxelSizeCm;
+	return WorldPos + WorldNorm * NormalBiasCm + RayDir * (VoxelSizeCm * 0.10);
+}
+
 FBrickGIHit TraceBrickHDDA_Cascaded(
 	float3 WorldOriginRayCm,
 	float3 RayDir,

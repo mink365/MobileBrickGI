@@ -4494,7 +4494,7 @@ void UBrickGISubsystem::Tick(float DeltaTime)
 			LastNearSortCamFwd = CamForward;
 		}
 
-		const int32 MaxNearVoxPerFrame = FMath::Clamp(CVarBrickGIBricksPerFrame.GetValueOnGameThread() / 2, 2, 12);
+		const int32 MaxNearVoxPerFrame = FMath::Clamp(CVarBrickGIBricksPerFrame.GetValueOnGameThread() / 2, 2, 32);
 		int32 NearVoxCount = 0;
 		while (!NearCandidateBricks.IsEmpty() && NearVoxCount < MaxNearVoxPerFrame)
 		{

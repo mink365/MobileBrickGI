@@ -929,7 +929,7 @@ void TraceNeuralScreenProbesCS(
 
 		if (!bScreenHit)
 		{
-			float3 RayOrigin = WorldPos + WorldNorm * (VoxelSizeCm * 0.65) + RayDir * (VoxelSizeCm * 0.10);
+			float3 RayOrigin = ComputeBrickGIRayOrigin(WorldPos, WorldNorm, RayDir, WorldOriginCm, VoxelSizeCm);
 			// Spec 022 (Pack 15): Spatiotemporal IGN dither smoothly feathers Cascade 0 Near -> Cascade 1 Far border
 			float CascadeDither = frac(52.9829189 * frac(dot(float2(ProbeCoord) + float2(float(FrameIndex & 15u), float((FrameIndex >> 4u) & 15u)) * 3.17, float2(0.06711056, 0.00583715))));
 			FBrickGIHit Hit = TraceBrickHDDA_Cascaded(
@@ -1153,14 +1153,17 @@ void TraceNeuralScreenProbesCS(
 			if (UseNeuralKPCN != 0u)
 			{
 				bhalf3 Gate    = EvalNeuralTemporalGate(bhalf4(t0, t1, t2, t3), bhalf4(t4, t5, bhalf(0.0), bhalf(0.0)));
-				// QuarterRate-aligned floor (0.38 DC / 0.32 Dir) matches Pack 5 Radiosity convergence (T55-T0 < 1.0)
-				// while FullRate keeps a smoother 0.22 / 0.16 floor since every probe updates every frame!
-				bhalf FloorL0  = (QuarterRate != 0u) ? bhalf(0.38) : bhalf(0.22);
-				bhalf FloorDir = (QuarterRate != 0u) ? bhalf(0.32) : bhalf(0.16);
-				AlphaL0        = max(Gate.x, FloorL0);
-				AlphaDir       = max(Gate.y, FloorDir);
+				// Anti-jitter dual-regime cap: smooth continuous motion stays damped (0.26..0.44) to suppress QuarterRate MC boiling,
+				// while true step light-switches (t0 > 1.4) still unlock full Neural Gate snap up to 0.85!
+				bhalf StepSnap = smoothstep(bhalf(1.2), bhalf(2.4), t0);
+				bhalf MaxL0    = lerp(bhalf(0.44), bhalf(0.85), StepSnap);
+				bhalf MaxDir   = lerp(bhalf(0.34), bhalf(0.75), StepSnap);
+				bhalf FloorL0  = (QuarterRate != 0u) ? bhalf(0.26) : bhalf(0.16);
+				bhalf FloorDir = (QuarterRate != 0u) ? bhalf(0.20) : bhalf(0.12);
+				AlphaL0        = clamp(Gate.x, FloorL0, MaxL0);
+				AlphaDir       = clamp(Gate.y, FloorDir, MaxDir);
 				FireflyFactor  = Gate.z;
-				ChangeSignal   = bhalf(saturate((float(Gate.x) - 0.40) * 2.5));
+				ChangeSignal   = bhalf(saturate((float(AlphaL0) - 0.36) * 2.2));
 			}
 			else
 			{
@@ -1910,9 +1913,10 @@ void IntegrateNeuralScreenProbesCS(
 				bhalf CurLum   = dot(CurGI,       LumW);
 				bhalf PrevLum  = dot(ClampedHist, LumW);
 				bhalf PxDiff   = abs(CurLum - PrevLum) * rcp(max(max(CurLum, PrevLum), bhalf(0.05)));
-				// Fuse pixel jump with Probe-Space Neural TempDelta to snap instantly on light switches!
-				bhalf CombinedDiff = max(PxDiff, ProbeTempDelta * bhalf(0.85));
-				bhalf EffAlpha     = lerp(bhalf(saturate(TemporalAlpha)), bhalf(0.65), smoothstep(bhalf(0.45), bhalf(1.05), CombinedDiff));
+				// Fuse pixel jump with Probe-Space Neural TempDelta: smooth on continuous motion, snappy on true light switches
+				bhalf CombinedDiff = max(PxDiff, ProbeTempDelta * bhalf(0.75));
+				bhalf MotionAlpha  = lerp(bhalf(saturate(TemporalAlpha)), bhalf(0.34), smoothstep(bhalf(0.35), bhalf(0.95), CombinedDiff));
+				bhalf EffAlpha     = lerp(MotionAlpha, bhalf(0.62), smoothstep(bhalf(1.15), bhalf(2.0), CombinedDiff));
 				FinalGI = lerp(ClampedHist, CurGI, EffAlpha);
 			}
 		}
@@ -2110,13 +2114,17 @@ void TraceNeuralMirrorSpecCS(
 			uint2  GIMapMax    = GIMapSize - 1u;
 			uint2  HZBMax      = max(MiniHZBMip1Size, uint2(1u, 1u)) - 1u;
 			uint2  ViewMinU    = uint2(ViewRectMinSize.xy);
-			uint2  MaxLocalPx  = ViewSize - 1u;
-			float  PrevDist    = 4.0;
+			uint2  MaxLocalPx     = ViewSize - 1u;
+			float  PrevDist       = 4.0;
+			float  PrevDepthDiff  = -1e5;
+			float  PrevScreenLinZ = 0.0;
+			float2 PrevHitUV      = float2(0.5, 0.5);
+			bool   bPrevValid     = false;
 
 			[loop]
-			for (uint st = 0u; st < 12u; ++st)
+			for (uint st = 0u; st < 16u; ++st)
 			{
-				float  u     = (float(st) + 0.5) * (1.0 / 12.0);
+				float  u     = (float(st) + 0.5) * (1.0 / 16.0);
 				float  Dist  = 4.0 + 850.0 * (u * u);
 				float3 UVH   = StartUVH + DirUVH * Dist;
 				if (UVH.z <= 10.0) break;
@@ -2126,13 +2134,14 @@ void TraceNeuralMirrorSpecCS(
 				uint2 HitHalfPx = min(uint2(HitUV * GIMapSizeF), GIMapMax);
 
 				// Spec 016: Closest-Z Mini-HZB coarse empty-space skip (exact 4x4 half-res shift >> 2 matches Mip1 builder at all resolutions)
-				if (HasMiniHZB != 0u)
+				if (HasMiniHZB != 0u && !bPrevValid)
 				{
 					uint2 HZBPx = min(HitHalfPx >> 2u, HZBMax);
 					float BlockMinZ = MiniHZBMip1Tex.Load(int3(HZBPx, 0));
 					if (UVH.z < BlockMinZ - max(4.0, BlockMinZ * 0.008))
 					{
-						PrevDist = Dist;
+						PrevDist   = Dist;
+						bPrevValid = false;
 						continue;
 					}
 				}
@@ -2140,17 +2149,26 @@ void TraceNeuralMirrorSpecCS(
 				float ScreenLinZ = HalfResLinearDepthTex.Load(int3(HitHalfPx, 0));
 				if (ScreenLinZ <= 1e-3)
 				{
-					PrevDist = Dist;
+					PrevDist   = Dist;
+					bPrevValid = false;
 					continue;
 				}
 				float DepthDiff   = UVH.z - ScreenLinZ;
 				float MinDiff     = max(2.5, ScreenLinZ * 0.004);
-				float ThicknessCm = clamp(ScreenLinZ * 0.048, 16.0, 46.0);
-				if (DepthDiff > MinDiff && DepthDiff < ThicknessCm)
+				float StepStride  = max(Dist - PrevDist, 4.0);
+				float ThicknessCm = max(clamp(ScreenLinZ * 0.048, 16.0, 46.0), StepStride * 0.95);
+				bool  bDirectHit  = (DepthDiff > MinDiff && DepthDiff < ThicknessCm);
+				// Back-to-front crossing for rays marching toward camera (e.g. teapot reflecting foreground sphere/bunny), guarded against self-hits
+				bool  bBackCross  = (!bDirectHit && st >= 3u && PrevDist >= 28.0 && DirUVH.z < -0.05 && bPrevValid && abs(PrevScreenLinZ - LinearDepth) > 35.0 && PrevDepthDiff > MinDiff && PrevDepthDiff < max(ThicknessCm, 130.0) && DepthDiff <= MinDiff);
+				if (bDirectHit || bBackCross)
 				{
+					if (bBackCross)
+					{
+						HitUV = PrevHitUV;
+					}
 					uint2  HitLocalPx = min(uint2(HitUV * ViewRectMinSize.zw), MaxLocalPx);
 					uint2  HitPx      = ViewMinU + HitLocalPx;
-					float  HitDist    = Dist;
+					float  HitDist    = bBackCross ? PrevDist : Dist;
 
 					// 2-step full-res binary refinement for pixel-sharp mirror reflections (still 0 matmuls!)
 					float Lo = PrevDist;
@@ -2172,9 +2190,12 @@ void TraceNeuralMirrorSpecCS(
 								{
 									float MZ = NeuralConvertDeviceZToLinear(MDz);
 									float MD = MidUVH.z - MZ;
-									if (MD > max(2.0, MZ * 0.003) && MD < ThicknessCm)
+									bool  bMidHit = bBackCross
+										? (MD > max(2.0, MZ * 0.003) && MD < max(ThicknessCm, 130.0))
+										: (MD > max(2.0, MZ * 0.003) && MD < ThicknessCm);
+									if (bMidHit)
 									{
-										Hi         = Mid;
+										if (bBackCross) { Lo = Mid; } else { Hi = Mid; }
 										HitDist    = Mid;
 										HitUV      = MidUV;
 										HitLocalPx = MPxLocal;
@@ -2182,7 +2203,7 @@ void TraceNeuralMirrorSpecCS(
 									}
 									else
 									{
-										Lo = Mid;
+										if (bBackCross) { Hi = Mid; } else { Lo = Mid; }
 									}
 								}
 							}
@@ -2217,7 +2238,11 @@ void TraceNeuralMirrorSpecCS(
 					bScreenHit    = true;
 					break;
 				}
-				PrevDist = Dist;
+				PrevDist       = Dist;
+				PrevDepthDiff  = DepthDiff;
+				PrevScreenLinZ = ScreenLinZ;
+				PrevHitUV      = HitUV;
+				bPrevValid     = true;
 			}
 		}
 
@@ -2227,7 +2252,19 @@ void TraceNeuralMirrorSpecCS(
 		bool   bVoxelHit    = false;
 		if (!bScreenHit || EdgeFade < 0.99)
 		{
-			float3 RayOrigin = WorldPos + WorldNorm * (VoxelSizeCm * 1.15) + R * (VoxelSizeCm * 0.30);
+			// Zero-extra-ray IGN voxel-boundary dither: purely spatial when MirrorTemporalReuse=0 (eliminates temporal sparkle!), spatiotemporal when reuse=1
+			float2 TempOff  = (UseMirrorTemporalReuse != 0u) ? float2(float(FrameIndex & 63u) * 5.588238, float(FrameIndex & 63u) * 3.141593) : float2(0.0, 0.0);
+			float2 JitterPx = float2(GIPx) + TempOff;
+			float  Ign1     = frac(52.9829189 * frac(dot(JitterPx, float2(0.06711056, 0.00583715))));
+			float  Ign2     = frac(52.9829189 * frac(dot(JitterPx + float2(17.0, 31.0), float2(0.06711056, 0.00583715))));
+			float3 UpAxis   = (abs(R.z) < 0.92) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+			float3 Tang1    = normalize(cross(UpAxis, R));
+			float3 Tang2    = cross(R, Tang1);
+			float  JitAmp   = VoxelSizeCm * (0.55 + Roughness * 2.8);
+			float3 VoxJit   = (Tang1 * (Ign1 - 0.5) + Tang2 * (Ign2 - 0.5)) * JitAmp;
+			// Keep jitter on the front side of WorldNorm so it never causes self-intersection
+			VoxJit          = VoxJit - WorldNorm * min(dot(VoxJit, WorldNorm), 0.0);
+			float3 RayOrigin = WorldPos + WorldNorm * (VoxelSizeCm * 1.15) + R * (VoxelSizeCm * 0.30) + VoxJit;
 			FBrickGIHit Hit = TraceBrickHDDA_Cascaded(
 				RayOrigin, R, 8000.0,
 				WorldOriginCm, VoxelSizeCm,
@@ -2354,6 +2391,39 @@ void TraceNeuralMirrorSpecCS(
 				NW = NW * NW;
 				NW = NW * NW; // pow(dot, 8) preserves sharp geometry edges
 				if (NW > bhalf(0.05))
+				{
+					bhalf3 NR = GsMirRad[LP.x][LP.y];
+					AccRad  += NR * NW;
+					AccW    += NW;
+					BoxMin   = min(BoxMin, NR);
+					BoxMax   = max(BoxMax, NR);
+					DistSum += GsMirHitDist[LP.x][LP.y] * float(NW);
+					DistW   += float(NW);
+				}
+			}
+		}
+	}
+
+	// Extra on-chip LDS +/-2 ring ONLY for off-screen voxel fallback pixels (MyFlag == 2u): 0 global reads, softens IGN voxel dither cleanly!
+	if (MyFlag == 2u)
+	{
+		static const int2 WideOffs[8] = {
+			int2(-2,  0), int2( 2,  0), int2( 0, -2), int2( 0,  2),
+			int2(-2, -2), int2( 2, -2), int2(-2,  2), int2( 2,  2)
+		};
+		[unroll]
+		for (uint k = 0u; k < 8u; ++k)
+		{
+			int2 LP = int2(GroupThreadId.xy) + WideOffs[k];
+			if (all(LP >= int2(0, 0)) && all(LP <= int2(7, 7)))
+			{
+				uint NF = GsMirFlag[LP.x][LP.y];
+				if (NF != 2u) continue;
+				bhalf ND = saturate(dot(MyNormH, GsMirNorm[LP.x][LP.y]));
+				bhalf NW = ND * ND;
+				NW = NW * NW;
+				NW = NW * NW * bhalf(0.75);
+				if (NW > bhalf(0.04))
 				{
 					bhalf3 NR = GsMirRad[LP.x][LP.y];
 					AccRad  += NR * NW;

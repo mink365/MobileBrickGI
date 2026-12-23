@@ -1836,9 +1836,8 @@ void TraceScreenProbesHDDACS(
 
 	if (!bScreenHit)
 	{
-		// Keep ray origin bias strictly < 1 voxel width (0.65 normal + 0.10 ray) and disable Step-0 skip
-		// so probes near 1-voxel (50cm) thin walls and corners never punch through into exterior SkyLight!
-		float3 RayOrigin = WorldPos + WorldNorm * (VoxelSizeCm * 0.65) + RayDir * (VoxelSizeCm * 0.10);
+		// Exact voxel-exit normal bias clears axis-aligned surfaces' own voxel without leaking through thin walls
+		float3 RayOrigin = ComputeBrickGIRayOrigin(WorldPos, WorldNorm, RayDir, WorldOriginCm, VoxelSizeCm);
 
 #if BRICKGI_TRACE_FAST_PATH
 		const uint MaxHDDASteps = 44u;

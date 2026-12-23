@@ -323,7 +323,7 @@ void TraceBrickGISpecularCS(
 		// Stage 2: VoxelRT HDDA off-screen reflection fallback (never turns black like pure SSR!)
 		if (!bScreenHit)
 		{
-			float3 RayOrigin = WorldPos + WorldNorm * (VoxelSizeCm * 0.65) + RayDir * (VoxelSizeCm * 0.10);
+			float3 RayOrigin = ComputeBrickGIRayOrigin(WorldPos, WorldNorm, RayDir, WorldOriginCm, VoxelSizeCm);
 			FBrickGIHit Hit = TraceBrickHDDA(
 				RayOrigin, RayDir, 8000.0,
 				WorldOriginCm, VoxelSizeCm, 32u,
